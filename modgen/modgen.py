@@ -1443,6 +1443,129 @@ def _flag_on(v):
     return str(v).strip().lower() in ("1", "on", "true", "yes", "开")
 
 
+# ---- 自定义 UI 贴图本地导入（缺口4）：UGCMapResourceImport 的三步本地导入通道 ----
+# 与 UI 编辑器「上传图片 → 本地选图」完全同一条链路：PrepareImportTask → (PNG 放到 task.pngFilePath)
+# → PickPicTaskFileOk → PickPicTaskSetNameOk。只把原生 Windows 选图弹窗换成由 Python 直接拷贝 PNG。
+UI_IMG_LIST_LUA = r"""
+local mgr = UGCGetInst("UGCMapResourceMgr")
+if not mgr then return "ERR\tNO_MGR" end
+local cm = mgr:GetCurMap()
+if not cm then return "ERR\tNO_MAP" end
+local ok, list = pcall(function() return cm:GetInfosByAssetType(UgcAssetType.TEXTURE) end)
+if not ok then return "ERR\tLIST_FAILED\t" .. tostring(list) end
+local out = {}
+for _, info in ipairs(list or {}) do
+  out[#out + 1] = table.concat({ tostring(info.id), tostring(info.name or ""), tostring(info.width or 0),
+                                 tostring(info.height or 0), tostring(info.resourceSize or 0) }, "\t")
+end
+return "OK\t" .. table.concat(out, "\n")
+"""
+
+UI_IMG_PREP_LUA = r"""
+local imp = UGCGetInst("UGCMapResourceImport")
+if not imp then return "ERR\tNO_IMPORT" end
+local ok, task = pcall(function() return imp:PrepareImportTask(UgcAssetType.TEXTURE) end)
+if not ok or type(task) ~= "table" then return "ERR\tPREPARE_FAILED\t" .. tostring(task) end
+task.folderIndex = 0
+task.pngFilePath = task.filePath .. ".png"
+task.gifFilePath = task.filePath .. ".gif"
+task.fromPicSelector = true
+task.callBack = function(status, t) _G.__mg_img_cb = status end
+_G.__mg_img_task = task
+_G.__mg_img_cb = nil
+return "OK\t" .. tostring(task.filePath) .. "\t" .. tostring(task.logicId)
+"""
+
+UI_IMG_START_LUA = r"""
+local g = _G.__mg_img_task
+if not g then return "ERR\tNO_TASK" end
+local imp = UGCGetInst("UGCMapResourceImport")
+if not imp then return "ERR\tNO_IMPORT" end
+_G.__mg_img_cb = nil
+imp._pickUpPicTask = g
+local ok, err = pcall(function() imp:PickPicTaskFileOk() end)
+if not ok then return "ERR\tSTART_FAILED\t" .. tostring(err) end
+return "OK\t" .. tostring(_G.__mg_img_cb)
+"""
+
+UI_IMG_STATUS_LUA = r"""
+local g = _G.__mg_img_task
+if not g then return "ERR\tNO_TASK" end
+return "OK\t" .. tostring(_G.__mg_img_cb) .. "\t" .. tostring(g.width) .. "\t" .. tostring(g.height) .. "\t" .. tostring(g.name)
+"""
+
+UI_IMG_NAME_LUA = r"""
+local g = _G.__mg_img_task
+if not g then return "ERR\tNO_TASK" end
+local imp = UGCGetInst("UGCMapResourceImport")
+if not imp then return "ERR\tNO_IMPORT" end
+_G.__mg_img_cb = nil
+local ok, err = pcall(function() imp:PickPicTaskSetNameOk(%s) end)
+if not ok then return "ERR\tNAME_FAILED\t" .. tostring(err) end
+return "OK\t" .. tostring(_G.__mg_img_cb) .. "\t" .. tostring(g.logicId)
+"""
+
+UI_IMG_SETTLE_LUA = r"""
+local mgr = UGCGetInst("UGCMapResourceMgr")
+if not mgr then return "ERR\tNO_MGR" end
+local ok, err = pcall(function() mgr:SaveCurMap() end)
+return "OK\t" .. tostring(ok) .. "\t" .. tostring(err)
+"""
+
+# PickUpPicStatus（luascript/ugc/resource/ugcmapresourceimport.lua 实测 dump）
+IMG_STATUS_HINT = {
+    "0": "成功", "1": "待命名", "2": "完成", "3": "取消/没选到文件", "4": "图片内容已存在(md5 重复)",
+    "5": "图片加载失败", "6": "文件太大", "7": "宽高不符合要求", "8": "图片正在上传",
+    "9": "贴图宽高异常", "10": "总容量超限", "11": "已有导入任务在跑", "12": "不是音效文件",
+    "13": "CubeMap 尺寸错误",
+}
+
+
+def _to_int(v):
+    try:
+        return int(float(v))
+    except Exception:
+        return None
+
+
+def _parse_img_list(txt):
+    """解析 UI_IMG_LIST_LUA 返回：OK\\tid\\tname\\tw\\th\\tsize(\\n 多行)。"""
+    if not isinstance(txt, str) or not txt.startswith("OK\t"):
+        return None
+    rows = []
+    for line in txt[3:].split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        rows.append({"id": parts[0].strip(), "name": parts[1].strip(), "width": _to_int(parts[2]),
+                     "height": _to_int(parts[3]), "size": _to_int(parts[4])})
+    return rows
+
+
+def _game_home_dir(owid=None):
+    """迷你世界用户数据根（= %APPDATA%\\miniworddata*\\data 的上一级）。
+    global Lua 里 gFunc_* 的 stdio 路径与 task.filePath（"data/ugc/resource/assets/pic/temp/xxx.uasset"）
+    都以这层为根；优先挑含 w<owid> 的，其次含 ugc 的。"""
+    import glob as _glob
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    datas = [p for p in _glob.glob(os.path.join(base, "miniworddata*", "data")) if os.path.isdir(p)]
+    if not datas:
+        return None
+    owid = owid or DEFAULT_OWID
+    for p in datas:
+        if os.path.isdir(os.path.join(p, "w%s" % owid)):
+            return os.path.dirname(p)
+    for p in datas:
+        if os.path.isdir(os.path.join(p, "ugc")):
+            return os.path.dirname(p)
+    return os.path.dirname(datas[0])
+
+
+# =========================================================================== #
+# cmd_ui：UI 编辑器（开发3.0 CustomUI）的工程 / 节点 / 交互 / 贴图操作
+# =========================================================================== #
 async def cmd_ui(b, args):
     act = args.ui_cmd or "list"
 
@@ -1483,6 +1606,109 @@ async def cmd_ui(b, args):
         return {"ok": bool(uiid), "uiid": uiid, "name": args.name, "template": args.template,
                 "opened_editor": r.get("opened_editor"), "kept_open": r.get("kept_open"),
                 "node_count": (r.get("ui_template") or {}).get("node_count"), "result": r}
+
+    if act == "img-list":
+        rows = _parse_img_list(await b.lua(UI_IMG_LIST_LUA))
+        if rows is None:
+            return {"ok": False, "action": "img-list", "error": "读取地图图片库失败"}
+        for r in rows:
+            r["resId"] = "8_" + r["id"]
+        return {"ok": True, "action": "img-list", "count": len(rows), "images": rows}
+
+    if act == "img-import":
+        if not args.png:
+            return {"ok": False, "error": "ui img-import 需要 --png <本地图片路径>"}
+        src = os.path.abspath(os.path.expanduser(args.png))
+        if not os.path.isfile(src):
+            return {"ok": False, "error": "找不到图片文件: %s" % src}
+        home = _game_home_dir()
+        if not home:
+            return {"ok": False, "error": "找不到迷你世界数据目录（%APPDATA%\\miniworddata*\\data）"}
+        st = await get_state(b)
+        if st != "true":
+            ok, steps = await ensure_editor(b)
+            if not ok:
+                return {"ok": False, "error": "需要先在编辑器里（当前 state=%s）" % st, "steps": steps}
+        before = _parse_img_list(await b.lua(UI_IMG_LIST_LUA))
+        if before is None:
+            return {"ok": False, "action": "img-import", "stage": "list", "error": "读取地图图片库失败（当前不在世界/编辑器上下文？）"}
+        before_ids = {r["id"] for r in before}
+        # 第1步：PrepareImportTask 建任务，拿到 data/ugc/.../temp/s_xxx.uasset 这个相对路径
+        pre = await b.lua(UI_IMG_PREP_LUA)
+        if not (isinstance(pre, str) and pre.startswith("OK\t")):
+            return {"ok": False, "action": "img-import", "stage": "prepare", "error": "PrepareImportTask 失败: %s" % str(pre)[:200]}
+        pp = pre.split("\t")
+        rel = pp[1].strip() if len(pp) > 1 else ""
+        if not rel:
+            return {"ok": False, "action": "img-import", "stage": "prepare", "error": "PrepareImportTask 没返回 filePath: %s" % str(pre)[:200]}
+        # 第2步：Python 直接把 PNG 拷到 <数据根>\<task.filePath>.png（等价于弹窗选图的 ON_IMAGE_PICKED）
+        dst = os.path.join(home, rel.replace("/", os.sep) + ".png")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(src, dst)
+        start = await b.lua(UI_IMG_START_LUA)
+        if not (isinstance(start, str) and start.startswith("OK\t")):
+            return {"ok": False, "action": "img-import", "stage": "start", "error": "PickPicTaskFileOk 失败: %s" % str(start)[:200]}
+        # 等异步回调：cb=1(NeedName) 才进入命名；其余非 0 值是失败
+        cb, w, h = "", "", ""
+        for _ in range(40):
+            stat = await b.lua(UI_IMG_STATUS_LUA)
+            if isinstance(stat, str) and stat.startswith("OK\t"):
+                sp = stat.split("\t")
+                cb = sp[1].strip() if len(sp) > 1 else ""
+                w = sp[2].strip() if len(sp) > 2 else ""
+                h = sp[3].strip() if len(sp) > 3 else ""
+                if cb in IMG_STATUS_HINT:
+                    break
+            await asyncio.sleep(0.25)
+        if cb != "1":
+            return {"ok": False, "action": "img-import", "stage": "import", "status": cb,
+                    "error": "导入未到命名阶段（status=%s %s）" % (cb or "?", IMG_STATUS_HINT.get(cb, "未知状态"))}
+        # 第3步：命名入库（PickPicTaskSetNameOk → 加密落盘 + 写进当前地图资源表）
+        name = args.name or ("ui_" + os.path.splitext(os.path.basename(src))[0])
+        named = await b.lua(UI_IMG_NAME_LUA % lua_str(name))
+        if not (isinstance(named, str) and named.startswith("OK\t")):
+            return {"ok": False, "action": "img-import", "stage": "name", "error": "PickPicTaskSetNameOk 失败: %s" % str(named)[:200]}
+        nparts = named.split("\t")
+        final_cb = nparts[1].strip() if len(nparts) > 1 else ""
+        logic_id = nparts[2].strip() if len(nparts) > 2 else ""
+        if final_cb != "0":
+            return {"ok": False, "action": "img-import", "stage": "name", "status": final_cb,
+                    "error": "图片入库失败（status=%s %s）" % (final_cb or "?", IMG_STATUS_HINT.get(final_cb, "未知状态"))}
+        # 入库后资源表里的 id 会先短暂等于 logicId，随后才变成正式 id（s_<uin>_<serverId>，= 落盘文件名）；
+        # 必须等它稳定，否则把 8_<logicId> 写进节点编辑器解析不了（画布不刷新）。
+        ent, settled, iters = None, False, 0
+        for i in range(40):  # 最多 ~10s
+            iters = i + 1
+            after = _parse_img_list(await b.lua(UI_IMG_LIST_LUA)) or []
+            fresh = [r for r in after if r["id"] not in before_ids]
+            cand = [r for r in fresh if r["name"] == name] or fresh
+            if cand:
+                ent = cand[-1]
+                if ent["id"] != logic_id:
+                    settled = True
+                    break
+            if i == 4:       # ~1s 还没变：催一次地图资源保存
+                try:
+                    await b.lua(UI_IMG_SETTLE_LUA)
+                except Exception:
+                    pass
+            await asyncio.sleep(0.25)
+        if ent is None:
+            return {"ok": False, "action": "img-import", "stage": "lookup", "logicId": logic_id,
+                    "error": "入库后在地图图片库里没找到新图片"}
+        res_id = "8_" + ent["id"]
+        out = {"ok": True, "action": "img-import", "source": src, "name": ent["name"], "id": ent["id"],
+               "resId": res_id, "width": ent["width"], "height": ent["height"], "size": ent["size"],
+               "logicId": logic_id, "idSettled": settled, "settleIters": iters, "tempPng": dst}
+        if args.uiid and args.node:
+            r = await b.call("ui_set", {"target": "node", "uiid": args.uiid, "node_id": args.node,
+                                        "props": {"resId": res_id}})
+            out["node"] = args.node
+            out["applied"] = r.get("applied")
+            if not args.no_save:
+                sv = await b.call("ui_project", {"action": "save", "uiid": args.uiid})
+                out["saved"] = sv.get("saved")
+        return out
 
     uiid = getattr(args, "uiid", None)
     if not uiid:
@@ -2330,6 +2556,16 @@ def build_parser():
     add_out(us.add_parser("templates", help="列出内置模板名"))
     add_out(us.add_parser("types", help="列出 UI 元素类型名"))
 
+    uii = us.add_parser("img-import", help="本地图片 → 地图图片资源（自定义 UI 贴图；UI 编辑器「上传图片→本地选图」同一条本地导入通道，全程无弹窗）")
+    uii.add_argument("--png", required=True, help="本地 PNG/GIF 绝对路径")
+    uii.add_argument("--name", default=None, help="图片资源名（默认 ui_<文件名>）")
+    uii.add_argument("--uiid", default=None, help="可选：导入后直接挂到该 UI 工程的节点")
+    uii.add_argument("--node", default=None, help="配合 --uiid：挂到的节点 id")
+    uii.add_argument("--no-save", action="store_true", help="配合 --uiid/--node：改完不保存 UI 工程")
+    add_out(uii)
+
+    add_out(us.add_parser("img-list", help="列出地图图片库（isLocal 本地图片 + 官方图片）：id/name/宽高/大小 → resId=8_<id>"))
+
     ui_img = us.add_parser("images", help="官方 UI 图库（list_editor_catalog ui_image，1279 张）")
     ui_img.add_argument("--category", default=None)
     ui_img.add_argument("--name-contains", dest="name_contains", default=None)
@@ -2391,6 +2627,12 @@ def _modgen_summary(args, out):
             return "UI 保存 %s saved=%s" % (getattr(args, "uiid", ""), out.get("saved"))
         if sub == "delete":
             return "删 UI 工程 %s" % getattr(args, "uiid", "")
+        if sub == "img-import":
+            return "UI 贴图导入 %s → id=%s resId=%s%s" % (
+                os.path.basename(str(getattr(args, "png", "") or "")), out.get("id"), out.get("resId"),
+                ("（挂到节点 %s，saved=%s）" % (out.get("node"), out.get("saved"))) if out.get("node") else "")
+        if sub == "img-list":
+            return "地图图片 %s 张" % (out.get("count") or 0)
         if sub in ("templates", "types"):
             return "UI %s %d 项" % (sub, len(out.get(sub) or []))
         return "UI %s %s" % (sub, json.dumps(out, ensure_ascii=False)[:120])

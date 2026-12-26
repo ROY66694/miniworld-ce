@@ -1018,6 +1018,8 @@ modgen.py ui list [--include-templates]                      列 UI 工程（uii
 modgen.py ui templates                                       内置模板名（UI_TEMPLATES）
 modgen.py ui types                                           14 种元素类型
 modgen.py ui images [--category C] [--name-contains S] [--limit N] [--offset N]   官方 UI 图库
+modgen.py ui img-list                                       地图图片库（本地导入图 + 官方图）→ id / name / resId(8_<id>)
+modgen.py ui img-import --png F [--name N] [--uiid U --node N] [--no-save]   本地 PNG/GIF → 地图图片资源（无弹窗，可顺手挂节点）
 modgen.py ui create --name N [--template T] [--open-editor] [--keep-open] [--no-bind]
 modgen.py ui tree   --uiid U [--json]                        打印节点树（自动 open_editor 兜底）
 modgen.py ui add    --uiid U --type T [--parent P] [--name N] [--attrs JSON] [--children JSON|@file]
@@ -1054,7 +1056,7 @@ modgen.py ui delete --uiid U --confirm                       删工程（delete_
 | 1 | UI 工程 → 模组包/发布 | ✅ | `modgen modpack create --prefab <uiid>` 直接认 UI 工程（uiid 或工程名）→ 产出 `.mod`（`res_list=[uiid]`），`modpack show/delete` 正常 |
 | 2 | 按钮点击 → Lua 回调 | ⚠️ 半通 | 注册通（`AddTriggerEvent(TriggerEvent.UIButtonClick/UIBtnClick/UIButtonTouchBegin)` 均 ok）；第二轮已能把 hit 打到我们按钮上（隐掉 10 个挡路 BG frame），但 fgui `simulateClick` / `dispatchEvent(13)` 仍不触发 → 原生 C++ 派发未证实；详见 §2 |
 | 3 | 运行时动态改 UI 属性 | ✅ | `CustomUI:SetText/SetFontSize/SetColor/SetTexture/SetPosition/SetSize/SetAlpha/RotateElement/HideElement/ShowElement` 全部 true（fgui snapshot 核验 `_2` rect 变 240x32 text='RUNTIME-TEXT-OK'）；**`CustomUI:GetSize` 不存在**（脚本导出表里是 `getSize`） |
-| 4 | 自定义 UI 贴图导入 | ❌ | 走「资源中心-自定义图片」云上传（`ResourceCenterCustomPicMgrInterface:OnUploadPicForPicSelector(resClass, folderIndex)` / `ResourceDataManager:SelectUploadPicFile`），无本地文件→resId 的纯脚本通道；见 §4 |
+| 4 | 自定义 UI 贴图导入 | ✅ | 本地导入通道走 `UGCMapResourceImport`（PrepareImportTask → PNG 放到 task.pngFilePath → PickPicTaskFileOk → PickPicTaskSetNameOk），已封装 `ui img-import` / `ui img-list`；resId = `8_` + 稳定后的 info.id；见 §4 |
 | 5 | 节点删除/复制/改名 | ✅ | 改名 `ui set props{name}`；删节点 `ui del-node --confirm`（`delete_asset kind=ui_node` → `{removed:true,nodecount}`）；复制 `ui dup`（`UIEditorModel:CopyNodeInfoToPasteboard` + `PasteNode`，见 §5） |
 | 6 | 锚点/对齐/多分辨率 | ✅ | `ui_set` **不支持** relation/IsPer；走 global-Lua 直调 `UIEditorNodeData:SetRelation(i,idx)/SetSizeRelation(n)/SetNodePivot(x,y)/Set{PosX,PosY,Width,Height}IsPer(bool)`，已封装 `ui anchor` |
 | 7 | 持久化回读 | ✅ | save → close → 重开 → 读树：改名/relation [2,2]/pivot/sizeRelation/angle/IsPer 全部保留，删掉的节点不再出现 |
@@ -1103,13 +1105,28 @@ CustomUI:SetSize(uin, UIID, NODE, 240, 32)
 - 注意：`Player:GetHostUin()`（=1422646183）与 `OpenUIView` 的 objid 一致，不是 `GetLocalPlayerUin` 之类；`CustomUI:GetSize` 不存在。
 - 视觉核验：`fgui snapshot` 里节点名是生成的（`<uiid>_10` 之类），**不是**编辑器里起的 `btn_tap`；`name_path` 里有原 id 路径可对：`FGUI_STRATA_BACKGROUND/DeveloperUIRoot//<uiid>/<uiid>_1/<uiid>_10`。
 
-### 4. 缺口4：自定义 UI 贴图（没通，记下线索）
+### 4. 缺口4：自定义 UI 贴图导入（✅ 已打通并封装 `ui img-import` / `ui img-list`）
 
-- 自定义图片是资源中心「云端上传」条目：`ui/mobile/mvc/resource/resourcehelper/resourceservice.lua`
-  - `uploadedCustomPicList`、上限 50 张（`uploadCustomPicMaxLimit`）、总空间 52428800 B、`CUSTOM_PIC_TYPE`、`PUBLIC_LIB/MAP_LIB`
-  - 上传入口：`ResourceCenterCustomPicMgrInterface:OnUploadPicForPicSelector(resClass, folderIndex)`（UI 选择器 `uieditorpicselector/*` 调）、`ResourceDataManager:SelectUploadPicFile(callback)`（弹文件选择框）
-  - 上传成功回调才 `SetResourceID/AddUploadedCustomPic/SetFileStatus(filePath,91)`
-- `create_asset` 的 kind 只有 skybox|filter|emitter|material|effect；`list_editor_catalog ui_image` 只能读官方图库（1279 张）。→ **纯脚本无本地→resId 通道**；要么驱动图片选择器 UI（含系统文件对话框），要么之后逆向其网络协议。
+**结论（推翻上一轮「只有云上传」的判断）**：UI 编辑器「上传图片 → 本地选图」在开发3.0 世界走的是**地图图片资源本地导入**通道（不是云上传），入口 `UGCMapResourceImport`（`luascript/ugc/resource/ugcmapresourceimport.lua` L21-38）。
+
+- 编辑器路径：图片选择器首格「+」→ `PicSelectorNode:OnClickItem` → `ResourceCenterCustomPicMgrInterface:OnUploadPicForPicSelector(resClass, folderIndex)` → `CurWorldIsTool3()` 为真 → `UGCMapResourceImport:ImportNewResource(transData)` → `StartPickUpPicTask` = `PrepareImportTask(UgcAssetType.TEXTURE)` → 原生 `showImagePicker` 弹 Windows 选图框 → `ON_IMAGE_PICKED` → `PickPicTaskFileOk()` → 输入名 → `PickPicTaskSetNameOk(name)`。
+- 关键：**唯一要人工的只是 Windows 选图弹窗**。跳过办法 = Python 直接把 PNG 拷到 `task.filePath .. ".png"`，再依次调 `PickPicTaskFileOk()` / `PickPicTaskSetNameOk(name)`，全程无弹窗。
+  - 数据根：`%APPDATA%\miniworddata110\data` 的**上一级** `%APPDATA%\miniworddata110\`（`task.filePath` 形如 `data/ugc/resource/assets/pic/temp/s_xxx.uasset`，相对这层）。`task.pngFilePath = task.filePath .. ".png"`。
+- 三步细节（global Lua，task 挂 `_G` 跨 exec_lua 调用保留）：
+  1. `imp = UGCGetInst("UGCMapResourceImport"); task = imp:PrepareImportTask(UgcAssetType.TEXTURE)` → `task.filePath` / `task.logicId`
+  2. 填 `task.folderIndex=0; task.pngFilePath=task.filePath..".png"; task.gifFilePath=task.filePath..".gif"; task.fromPicSelector=true; task.callBack=function(status,t) _G.__mg_img_cb=status end`；`imp._pickUpPicTask=task`；`imp:PickPicTaskFileOk()` → 回调 `status=1(NeedName)`，同时 `task.width/height` 已填好
+  3. `imp:PickPicTaskSetNameOk(name)` → 回调 `status=0(Succ)`；`UGCMapResourceMgr:EncryptFile` 落盘 `<pic>\<id>.uasset` + `curMap:AddNewResource(logicId, TEXTURE, task)`
+- `PickUpPicStatus` 常量（实测 dump）：Succ=0, NeedName=1, Complete=2, PickNothing=3, FileMd5Exist=4, FileLoadFail=5, FileSizeError=6, FileWidthHeightError=7 …
+- ⚠ **id 不稳定窗口**：入库后 `curMap:GetInfosByAssetType(TEXTURE)` 里新条目的 `id` 一开始**等于 logicId**（`s_<uin>_<counter>`），约 0.5~1s 后才变成正式 `s_<uin>_<serverId>`（= 落盘文件名）。节点 resId 必须用稳定后的：`resId = "8_" .. info.id`（`DEVUI_ICONRES_TYPE_CUSTOMPIC=8`，与 prefab 材质 `8_` 同规则）。封装里轮询等 `id != logicId`（最多 10s，~1s 时催一次 `mgr:SaveCurMap()`）；写早了编辑器画布不刷新。
+- 实测（世界 83491291913127 / 工程 `7723553000199543719-9366` / 节点 `_1`）：连续导入三张 `g18_ui_pic`(`s_1422646183_599132844939583491`)、`g18_ui_pic2`(`s_1422646183_599133985883258880`)、`g18_ui_pic3`(`s_1422646183_599134481317928969`) 全部成功；`ui set --props '{"resId":"8_<id>"}'`（`UIEditorResolver.ScalarSetters.resId="SetIcon"`）→ `ui save` → `shot` 截屏确认编辑器画布 HUD 底图换成了导入的图（紫黄 → 橙黑）。
+- 地图图片库条目字段：`resType=13 / firstClassId=0 / folderIdx=0 / isLocal=true / Status=91`；新导入的 `serverId=<数字>`、`filePath=data/ugc/resource/assets/pic/<id>.uasset`、`desc=大小：… 尺寸：128x128`（老的手工图 `serverId=AssetId://<n>&v=10`）。
+- 已封装：
+  ```
+  modgen.py ui img-list
+  modgen.py ui img-import --png <本地PNG/GIF> [--name 资源名] [--uiid U --node N] [--no-save]
+  ```
+  `img-import` 返回 `{id, resId, name, size, logicId, idSettled, settleIters}`；给了 `--uiid/--node` 会顺手 `SetIcon` + `ui save`。默认资源名 `ui_<文件名>`。失败时按 `status` 给出 `PickUpPicStatus` 含义（如 `4 = 图片内容已存在(md5 重复)`）。
+- 其它同族 API（备查）：`UGCMapResourceMgr` 77 方法（`ImportPicTo / ImportFileTo / ImportZipFileTo / CheckExistMd5 / GenNewLogicId / EncryptFile / GetInfosByAssetType / DeleteAsset / GetResourceInfo`…）；`GetUGCResourceDataMgrInst():GetMapResTypeListByType(13)` 在该上下文返回空表（不可靠，没用）；`gFunc_copyPkgFile(绝对Windows路径, "data/...")` 不工作（返回 false）→ 文件拷贝只能由 Python 侧做。
 
 ### 5. 缺口5：`ui get / ui del-node / ui dup`（都实测过）
 
@@ -1150,6 +1167,7 @@ modgen.py ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|o
 
 ### 9. 本轮新增/改动
 
+- 2026-12-26 晚补：+ `ui img-import / ui img-list`（缺口4 打通；`UI_IMG_*_LUA`、`_parse_img_list / _game_home_dir / IMG_STATUS_HINT`）。
 - `modgen/modgen.py`：`cmd_ui` + `get / del-node / dup / anchor / opt` 五个子命令 + `UI_ANCHOR_LUA / UI_OPT_LUA / UI_DUP_LUA`；`_resolve_prefab_arg` 认 UI 工程 uiid/名字；`_modgen_summary` 补 5 个分支；`ui` 子命令 help 更新。
 - 探针脚本：`modgen/probe_ui_rt.lua`（运行期读/写 CustomUI + 四种触发器注册；print 必须带 display_name `ui_rt2` 才被 `modgen run` grep 到）。
 - 测试残留（没删，等收尾统一清）：UI 工程 `7723553000199543719-9366`（12→11 节点，含 `_11` 重复按钮、`_5` anchor 改过、openShowMouse=true、level=2）；脚本组件 `ui_rt2`（`c77235550918486168719369`）；试玩状态可能仍开着（`modgen state` 看）。

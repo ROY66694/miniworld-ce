@@ -93,6 +93,9 @@ ui anchor --uiid U --node N [--relation-h 1|2|3] [--relation-v 1|2|3] [--size-re
                                           锚点/百分比/轴心（ui_set 不支持这些，必须走这里；改完要 ui save）
 ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|off] [--mask on|off] [--mask-touch on|off] [--level N] [--system-level 0~4]
                                           工程级开关（openShowMouse 默认 false=玩家点不到按钮；level 越大越上层）
+ui img-list                             地图图片库（本地导入图 + 官方图）→ id / name / resId(8_<id>)
+ui img-import --png F [--name N] [--uiid U --node N] [--no-save]
+                                        本地 PNG/GIF → 地图图片资源（= 编辑器「上传图片→本地选图」同一条通道，无弹窗）；给 --uiid/--node 顺手 SetIcon + save
 shot                                    截屏（返回 PNG 路径）
 ```
 
@@ -200,9 +203,10 @@ python <PKG>\scripts\mwctl.py ask "帮我改一下代码 C:\work\x.lua 看到 MY
    - 删单节点：`ui del-node --uiid <U> --node <N> --confirm`
    - 读单节点：`ui get --uiid <U> --node <N>`
    - 工程开关：`ui opt --uiid <U> --open-show-mouse on --level 2`
+   - 自定义贴图（本地图，不用云上传）：`ui img-import --png 我的图.png --name my_icon --uiid <U> --node <texture节点>` → 返回 `resId`（`8_<id>`）已写进节点并 save；看已有图 `ui img-list`。⚠ 导入后资源表 id 约 1s 才从 logicId 稳定成正式 id，命令内部已轮询等（`idSettled:true` 才算稳）
    - 进模组包：`modpack create --name … --prefab <uiid 或工程名>`（`_resolve_prefab_arg` 已认 UI 工程）
 8. 运行期改属性（试玩里 Lua，`CustomUI` 表）：`CustomUI:SetText(uin, UIID, NODE, "…")` / `SetPosition/SetSize/SetColor/SetFontSize/SetTexture/SetAlpha/HideElement/ShowElement/RotateElement/...`，uin=`Player:GetHostUin()`（**没有 `GetSize`**，小写 `getSize` 才在导出表里）。运行时 fgui 节点名会被生成成 `<uiid>_N`，不是编辑器里的 name
-9. ⚠ 两处**没打通**（别当已可用）：① 按钮点击 → Lua 回调：`AddTriggerEvent(TriggerEvent.UIButtonClick/UIBtnClick/UIButtonTouchBegin)` 注册 ok，但 fgui `emit`/`click`/`hit` 模拟都不触发（UI 在 BACKGROUND 层，被试玩工具条 `miniui.Window` 和 `InMapSetMainAutoGen` 挡住 hit；原生派发未证实）。② 自定义 UI 贴图导入：只有云上传通道（资源中心-自定义图片），无本地脚本通道 → 先用 `ui images` 官方图库（1279 张）
+9. ⚠ 还差一处**没打通**（别当已可用）：① 按钮点击 → Lua 回调：`AddTriggerEvent(TriggerEvent.UIButtonClick/UIBtnClick/UIButtonTouchBegin)` 注册 ok，但 fgui `emit`/`click`/`hit` 模拟都不触发（UI 在 BACKGROUND 层，被试玩工具条 `miniui.Window` 和 `InMapSetMainAutoGen` 挡住 hit；原生派发未证实）。（② 自定义 UI 贴图导入 ✅ 已通：`ui img-import` 走 `UGCMapResourceImport` 本地导入通道，见上文第 1 条）
 - 细节 & 实测：`references/NOTES.md` ⑯ ⑰ 节
 
 ## 5. AI 干了什么（actlog 操作日志）

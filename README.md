@@ -93,6 +93,9 @@ $mg = '<PKG>\modgen\modgen.py'
 & $py $mg ui del-node --uiid <uiid> --node <节点id> --confirm
 & $py $mg ui opt --uiid <uiid> --open-show-mouse on --level 2
 & $py $mg modpack create --name MyUiMod --prefab <uiid或工程名> --desc "带自定义 UI 的模组"
+# 自定义 UI 贴图：本地 PNG → 地图图片资源（= 编辑器「上传图片→本地选图」同一条通道，无弹窗），可顺手设到节点并保存
+& $py $mg ui img-import --png C:\work\icon.png --name my_icon --uiid <uiid> --node <texture节点id>
+& $py $mg ui img-list
 
 # 看 AI 干了什么
 & $py $tools\actlog_report.py --open      # → modgen/logs/timeline.html
