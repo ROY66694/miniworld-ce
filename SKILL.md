@@ -1,0 +1,201 @@
+---
+name: miniworld-ce
+description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建模组包(.mod)、放官方蓝图、触发器、用 minidive 读写世界方块；也保留 mwctl.py 的 OCR 读屏点击兜底。当用户要求为迷你世界生成模组/地图/道具/方块/贴图、写或改 Lua 脚本、试玩校验、看日志、发布模组、或直接操控迷你世界时使用。
+---
+
+# 迷你造物引擎 MWCE（miniworld-ce）v1.0 — 迷你世界 AI 模组生成工具链
+
+一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 发布。
+
+**两条控制通道**（默认用第一条；第一条连不上才用第二条）：
+
+| 通道 | 原理 | 何时用 |
+|---|---|---|
+| **modgen**（主力） | mwrc 注入游戏 Lua → miniworld-mcp 把 UGC 3.0 编辑器暴露成 41 个 MCP 工具 → `modgen/modgen.py` 子命令封装。**不点鼠标、不抢焦点** | 默认，一切都走这个 |
+| **mwctl.py**（兜底） | OCR 读屏 + 模拟鼠标点击（自带界面层级地图 `ui` / `what`，0 秒查） | mwrc 连不上 / 没注入 / 只有 UI 能干的事 |
+
+> 下面 `<PKG>` = 本 SKILL.md 所在目录（包根）。PowerShell 里先 `$env:PYTHONUTF8='1'`。
+
+## 0. 路径速记
+
+| 东西 | 路径 |
+|---|---|
+| 主 CLI | `<PKG>\modgen\modgen.py` |
+| python（下称 `<PY>`） | `<PKG>\third_party\mwrc-main\.venv\Scripts\python.exe`（**包内不带 venv**，新机器自建见 README） |
+| 链路 | `<PKG>\mwrc\start.ps1`（起服务 + 注入）· `<PKG>\mwrc\mw.ps1`（`& $mw ping` 等） |
+| 小工具 | `<PKG>\tools\lua.py` `fgs.py` `fgclick.py` `mwcall.py` `minidive_lua.py` `minidive_mcp_call.py` |
+| 日志看板 | `<PKG>\tools\actlog_viewer.ps1`（悬浮窗）· `<PKG>\tools\actlog_report.py`（HTML 时间线） |
+| 全量实测档案 | `<PKG>\references\NOTES.md`（74KB：逆向 + 实测，遇到怪事先去里面搜） |
+
+## 1. 开工前：确认链路活着（3 步）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（11455 WS / 11460 MCP），没连上就注入
+& <PKG>\mwrc\mw.ps1 ping                                       # 回 pong = 通了
+& <PY> <PKG>\modgen\modgen.py state                             # isEditorMode + 世界上的脚本组件
+```
+
+- `start.ps1`：0=ready · 2=`-NoInject` 且没连 · 3=游戏没在跑（`minigameapp.exe`） · 4=注入了但 25s 没连上。
+- 没连上常见原因：游戏没开 / 没进到一个 3.0 世界（要能进编辑器才行） / 上次注入后游戏重启过 → 重跑 `start.ps1` 再注入一次。
+- 注入 = `InjectorAPC.exe + MwrcLoader_mm.dll`（手动映射 PE + QueueUserAPC，绕腾讯 ACE 对 LoadLibrary 的拦截）；每次注入一次性。
+- mwrc 服务端跑着就别重启（`third_party\mwrc-main\logs\` 有日志）。
+
+## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
+
+```
+state                                   isEditorMode + 脚本组件列表
+list                                    列脚本组件（uiid / displayName / runEnv / sourceType）
+check   --script F                      只做静态检查 CheckCmpCode（语法 + 必须 return table）
+run     --script F --name N [--display-name X] [--expect S ...] [--timeout 20]
+        [--keep-playing] [--new] [--owid N] [--out FILE]
+                                        建/更新组件 → 挂世界 → 试玩 → 读调试日志 → 诊断 → 回编辑器
+heal    --script F --name N [--expect S ...] [--rounds 3] [--fixer "<cmd>"] [--workdir D]
+                                        跑失败 → 写 request_roundN.json → 改脚本 → 重试（自修循环）
+delete  --name N | --uiid ID            卸挂 + OnSaveEditData + 删资源索引
+attach  --name N | --uiid ID            重新挂到世界
+cleanup --prefix modgen_                按 displayName 前缀批量删
+trigger --spec S.json [--uiid U | --name N] [--expect S] [--wait 3] [--skip-playtest]
+                                        触发器 spec → 造块串链 → 保存 → 试玩 → 日志验证
+blueprint list [--filter S]             官方蓝图目录
+blueprint place (--name N | --key K) --x X --y Y --z Z [--rotate 90] [--mirror] [--replace-all]
+prefab --action list | tree [--uuid U]
+prefab --action materials [--filter 图片]           已导入图片 → 材质 id（8_s_xxx）
+prefab --action create --name N --material 图片4|8_s_xxx|s_xxx [--kind model|basic] [--no-save]
+texture import --png F [--no-save] [--keep-open]    128/256 PNG → 图片资源 + 自定义方块 prefab + 保存（~12.5s）
+modpack list [--lib all|map]            模组库
+modpack create --name N --prefab U|名字 [--prefab ...] [--desc S]   → data/ugc/mods/<uuid>.mod
+modpack show --uuid U | delete --uuid U
+world info                              玩家坐标 + 世界 token
+world get X Y Z [...]                   读若干方块
+world box X0 Y0 Z0 X1 Y1 Z1 [--top 20]  扫长方体区域 → 方块直方图（验证放置/蓝图是否落盘）
+world set X Y Z id [--data D]           设一格（自动 journal，可 restore）
+world fill X0 Y0 Z0 X1 Y1 Z1 id [--replace] [--dry-run]
+world restore --op OP                  按 operation_id 还原
+shot                                    截屏（返回 PNG 路径）
+```
+
+**退出码**：run / heal / trigger / blueprint / prefab / shot / world / texture / modpack → 0=ok；2=`need_fix`（heal 需要外部修复）；1=失败。`state`/`list`/`check` 恒 0。
+**默认世界 owid = 83491291913127（modgen_test）**——换世界加 `--owid N`（或改 modgen.py 的 DEFAULT_OWID）。
+
+### run 的内部状态机（一次 3.4~4.4 s）
+
+1. `CheckCmpCode` 静态检查（不碰世界）
+2. `WorldRuleMgr.isEditorMode` 判状态；不在编辑器自动回
+3. 按 displayName 找已有组件 → 有则**更新**（`component_code save check=true` → `create_component(uiid, attach_to_world=true)` 重挂）；无则新建（`run_env=only_run`）
+4. `read_debug_log clear=true` 清缓存
+5. fgui 点 `runModel` → 轮询到 `isEditorMode=false`（最多 30s）
+6. 轮询 `read_debug_log(grep=display_name)` 直到 error / `--expect` 全中 / 超时
+7. 自动回编辑器（`--keep-playing` 跳过）
+
+### 诊断（结果里的 diagnosis.phase）
+
+| phase | 含义 / 关键字段 |
+|---|---|
+| `syntax` | CheckCmpCode 失败。message 形如 `[string "CheckCmpCode"]:2: ')' expected near '<eof>'` 或 `脚本返回值不是表` |
+| `runtime` | 试玩期 Log Error：`line`（1-based 脚本行号）、`message`、`errors[]`、`hints[]` |
+| `no_output` | 超时且没有该组件日志 → 查 OnStart / runEnv / grep tag |
+| `expect_missing` | `missing[]` / `got[]` |
+| `not_in_editor` / `ui` / `playtest_not_started` | 界面/状态问题 |
+
+### heal 自修循环
+
+- 不带 `--fixer`：跑一轮失败就退出码 2，并写 `heal_<name>/request_roundN.json`（code / diagnosis / log_messages / errors / steps / expects）→ **给 AI 看 → 改脚本 → 再跑**。
+- 带 `--fixer "cmd"`：失败后执行 `cmd "<request.json>" "<out.lua>"`，读 out.lua 当下一轮代码，直到通过或 `--rounds` 用完。示例 `modgen/demo_fixer.py`。
+- 每轮快照 `heal_<name>/roundN.lua` / `roundN.fixed.lua`，最终 `final.lua`。
+
+## 3. 写迷你世界 Lua 脚本的硬规则（都是踩过坑的）
+
+- 脚本必须 `return Script`（一个 table）。入口 `function Script:OnStart()`；周期 `function Script:OnTick(dt)`。
+- **只有 OnStart + OnTick 会触发**；`OnUpdate` 对脚本组件永不触发。`openFnArgs = { OnStart = true, OnTick = true }`。
+- 组件 run_env 必须是 `only_run`（modgen 已自动设置）；`RunAndEdit` 在试玩里不会启动。
+- 验证一律 `print("纯ASCII大写标记")` + `--expect 标记`（grep 是纯子串；print 里带上 displayName 最稳）。
+- 运行期错误 message 里带 `[string "<uiid>"]:<行号>: <原因>`（行号 = 脚本代码 1-based）。
+- 模板：`<PKG>\modgen\hello_template.lua`。
+- 不确定的 API 先写最小 `return tostring(xxx)` 用 `tools/lua.py -e "..."` 探，**别臆造**（边界见 `references/lua-api.md`）。
+
+## 4. 典型工作流
+
+### A. 一句话 → 可试玩的脚本组件（最常用）
+
+```powershell
+$env:PYTHONUTF8='1'
+$py = '<PKG>\third_party\mwrc-main\.venv\Scripts\python.exe'
+$mg = '<PKG>\modgen\modgen.py'
+& $py $mg run --script C:\work\mod.lua --name my_mod --expect MYMOD-OK
+```
+
+1. 写 `<work>\mod.lua`（`local Script = {}` … `return Script`）
+2. `run … --expect 标记` → 看 stdout JSON 的 `ok` / `diagnosis`
+3. 失败 → 按 diagnosis 改脚本 → 再 run（或 `heal --rounds 3` 让 AI 循环修）
+4. 成功后组件已在世界（已挂）。改代码 = 再 run 同名（幂等更新）。
+
+### B. 贴图 → 自定义方块 prefab → 模组包
+
+1. `texture import --png <128x128.png>` → 返回 prefab uuid（建 图片资源 → 自定义方块 → 材质 → 保存）
+2. `prefab --action materials` 看可用材质（`8_s_xxx`）→ `prefab --action create --name my_block --material 图片4`
+3. `modpack create --name MyMod --prefab <uuid 或名字> --desc "..."` → `data/ugc/mods/<uuid>.mod`
+4. 发布走游戏内「发布」UI（见 NOTES ⑪）
+
+### C. 世界方块（minidive 通道，不依赖 11460）
+
+`world info` → `world get / box` → `world set / fill`（带 journal）→ `world restore --op <id>`
+
+### D. 触发器
+
+`trigger --spec spec.json`（spec: event / actions / expect —— 格式见 NOTES 触发器章节）
+
+### E. 兜底 mwctl（OCR + 鼠标，mwrc 不通时）
+
+```powershell
+python <PKG>\scripts\mwctl.py ui            # 0 秒：当前界面有什么 + 能达成什么
+python <PKG>\scripts\mwctl.py what 看日志    # 目标 → 怎么做
+python <PKG>\scripts\mwctl.py see           # OCR 读屏（1~2s）
+python <PKG>\scripts\mwctl.py ask "帮我改一下代码 C:\work\x.lua 看到 MYMOD-OK"
+```
+
+（依赖 Python + Pillow；界面层级表见 references/ui-tree.md，命令见 references/commands.md）
+
+## 5. AI 干了什么（actlog 操作日志）
+
+- 每个 modgen / tools 命令结束自动往 `modgen/logs/actions.jsonl` 追加一条（tool / cmd / summary / ok / ms）
+- 悬浮窗：`<PKG>\tools\actlog_viewer.cmd`（置顶不抢焦点；托盘图标左键切显示/隐藏；右键菜单：设置…/隐藏/回到右下角/退出；设置窗可调 轮询间隔 / 条数 / 不透明度 / 置顶）
+- HTML 时间线：`<PY> <PKG>\tools\actlog_report.py [--open] [--refresh 5] [--last 200]` → `modgen/logs/timeline.html`
+- 环境变量：`ACTLOG_OFF=1` 不记录；`ACTLOG_CONSOLE=1` 强制终端摘要
+
+## 6. 红线（别做）
+
+- 别直接改 `%APPDATA%\miniworddata110\data\w<owid>\ugc\**` 的 `.script / .uprefab`（加密 ZIP；内存里的世界才是真源）→ 改脚本一律走 `modgen run`
+- **云同步 ≠ 发布**；正式发布必须走游戏内「发布」+ 审核
+- 别并发多个 modgen / mwctl（串行调用）
+- 别重启 / 杀 `minigameapp.exe`（会要重新注入）
+- 别臆造没验证过的 Lua API
+- `--expect` 用纯 ASCII 大写标记
+- 删组件用 `modgen delete / cleanup`，别在游戏里乱点
+- exec_lua 用 `mode=global`（mwrc config 已开 `allow_global_exec:true`；换机器要确认）
+- `world set/fill` 前先 `world get` 备份（journal 在 `modgen` 里，`world restore --op` 可回滚）
+
+## 7. 文档索引（要细节就读）
+
+| 文件 | 内容 |
+|---|---|
+| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog |
+| `references/lua-api.md` | 迷你世界 Lua 脚本 API 边界 + 最小模板 |
+| `references/modgen-pipeline.md` | 六层流水线总览（规格/脚本/触发器/贴图模型/地形建筑/装配发布） |
+| `references/save-generation.md` | 存档/世界 ID/wdesc/云同步/发布 硬事实 |
+| `references/ui-tree.md` | mwctl 界面层级 + 目标地图 |
+| `references/commands.md` | mwctl 全部命令 / 短语 / 退出码 |
+| `references/ui-map.md` | mwctl 坐标系 / 状态探针 / CEF 细节 |
+| `references/workflows.md` | mwctl 12 个配方 + 报错对照 |
+| `references/pitfalls.md` | 5 条死路 + 16 条坑 |
+| `references/direct-channels.md` | 更直接的控制通道（CDP/UIA/日志落盘…） |
+| `references/open-ecosystem.md` | 迷你世界开源生态普查 |
+| `references/mwctl-readme.md` | mwctl v5.1 README |
+
+## 8. 环境事实速记
+
+- 游戏：`E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe` → 进程 `minigameapp.exe`
+- 世界目录：`%APPDATA%\miniworddata110\data\w<owid>\`（`ugc\` 下是 UGC 3.0 工程）
+- mwrc：11455（WS）· miniworld-mcp：11460（MCP，`http://127.0.0.1:11460/mcp`）
+- 测试世界：`modgen_test` owid `83491291913127`（玩家 uin 1422646183）
+- 注入文件：`<PKG>\inject\`（InjectorAPC.exe / MwrcLoader_mm.dll / inject.lua / mwrc_connect.json）；`start.ps1` 默认找 `C:\Users\Roy\mwrc_inject`（`-InjectDir` 可改）
+- 工具脚本跑法：`& <PY> <PKG>\tools\lua.py -e "return 1+1"`（exec_lua 内联）· `tools/fgs.py --screens`（界面列表）· `tools/fgclick.py 4/4/5/0`（按路径点）· `tools/mwcall.py <tool> '<json>'`（任意 MCP 工具）

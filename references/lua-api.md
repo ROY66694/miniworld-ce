@@ -1,0 +1,160 @@
+# 迷你世界 UGC 3.0 · Lua 脚本 API 资料（lua-api）
+
+> 来源说明：迷你世界官方几乎不放脚本文档。本文件内容来自**游戏自带的默认脚本模板**（`scripts/examples/template.lua`，新建脚本时游戏自动填充的那份）逐行整理 + 真机实测验证（`print` → 调试面板日志）。
+> 凡标注「模板」的都是官方模板原文里的写法；标注「实测」的是本工具真机跑通过的；其它没写的 API **不要臆造**——写之前先查模板/游戏内代码补全，拿不准就先用最小 print 脚本验证。
+
+---
+
+## 1. 一个脚本长什么样（框架）
+
+```lua
+local Script = {}
+
+-- 属性定义（会显示在编辑器的组件属性面板里）
+Script.propertys = {
+    varNum = {
+        type = Mini.Number,     -- 类型
+        default = 0,            -- 默认值
+        displayName = "数值",    -- 面板上显示的名字
+    },
+}
+
+-- 开放给别的组件调用的函数（组件事件/函数列表里可见）
+Script.openFnArgs = {
+    --[[ 函数开放配置示例
+    Add = {
+        returnType = Mini.Number,             -- 返回值类型（不填则为无返回值）
+        displayName = "函数别名",              -- 代码块上显示的别名（不填缺省显示函数名）
+        params = {Mini.Number, Mini.Number},  -- 参数类型列表（不填 = 无参数）
+    },
+    ]]
+}
+
+-- 组件启动时调用（入口）
+function Script:OnStart()
+    self.varNum = 100        -- 改属性
+    print(self.varNum)       -- 输出到调试窗口日志
+end
+
+return Script                -- 文件最后必须 return Script
+```
+
+要点：
+- `Script:OnStart()` 里 `self` 是脚本实例；属性用 `self.varNum` 读写。
+- 方法定义用冒号 `function Script:Name(...)`（自带 self）。
+- 语言就是标准 Lua（`--` 注释，`--[[ ]]` 块注释）。
+- 文件编码 UTF-8；本工具从磁盘 `.lua` 灌进游戏编辑器（不走打字）。
+
+---
+
+## 2. 事件 / 回调
+
+| 写法（模板原文） | 说明 |
+|---|---|
+| `self:AddTriggerEvent(TriggerEvent.PlayerClickBlock, self.OnPlayerClickBlock)` | 监听「玩家点击方块」 |
+| `self:AddTriggerEvent(TriggerEvent.PlayerInputKeyDown, self.OnKeyW, KeyCode.W)` | 监听键盘按下快捷键 W；**不传第三个参数 = 同时监听其他所有键**（回调里自己判是哪个键） |
+| `self:AddCustomEvent("msg123", self.OnCustomEvent)` | 监听自定义事件 `"msg123"` |
+| `self:PushCustomEvent("msg123", 1, 2, 3)` | 发送自定义事件（可带最多若干参数） |
+
+回调签名（模板原文）：
+
+```lua
+function Script:OnPlayerClickBlock(event)
+    -- event.eventobjid  点击方块的玩家对象 id
+    -- event.blockid     点击的方块类型
+    -- event.x / event.y / event.z  被点方块坐标
+end
+
+function Script:OnCustomEvent(event, arg1, arg2, arg3)
+    print("收到msg123广播 ", arg1, arg2, arg3)
+end
+
+function Script:OnKeyW()
+    print("按下快捷键w")
+end
+```
+
+已确认存在的枚举/全局名（来自模板）：`TriggerEvent.PlayerClickBlock`、`TriggerEvent.PlayerInputKeyDown`、`KeyCode.W`、`Mini.Number`、`ObjType.Mob`、`RoleAttr.CurHp`、`GameObject`、`Actor`。
+
+---
+
+## 3. 定时器
+
+```lua
+-- 5 秒后执行 1 次
+self:DoTaskInTime(function()
+    print("定时器执行")
+end, 5)
+
+-- 5 秒后开始，每 3 秒执行 1 次，共 10 次（次数不填 = 无限次）
+local task = self:DoPeriodicTask(self.OnPeriodicTask, 3, 5, 10)
+-- task:Pause()    暂停
+-- task:Resume()   恢复
+-- task:Cancel()   取消
+
+function Script:OnPeriodicTask()
+    print("定时器执行")
+end
+```
+
+参数顺序：`DoPeriodicTask(回调, 间隔秒, 延迟秒, 次数)`；`DoTaskInTime(回调, 延迟秒)`。
+
+---
+
+## 4. 世界对象（创建 / 改属性）
+
+```lua
+local objs = GameObject:CreatePrefab(ObjType.Mob, 3400, event.x, event.y + 1, event.z)
+if objs and objs[1] then
+    -- 方式 A：取官方组件直接改字段
+    local hpCmp = objs[1]:GetComponent("HP")     -- 取血量组件
+    if hpCmp then
+        hpCmp.hp = 120
+    end
+    -- 方式 B：Actor 接口改属性
+    Actor:SetAttr(objs[1]:GetId(), RoleAttr.CurHp, 120)
+end
+```
+
+- `GameObject:CreatePrefab(ObjType.Mob, 3400, x, y, z)` 返回对象数组；`3400` 是「嘟嘟鸟」的预制体 id（模板示例）。
+- `objs[1]:GetId()` 取对象 id；`objs[1]:GetComponent("HP")` 取组件。
+- 模板示例是「点方块 → 在上方生成一只嘟嘟鸟 → 血量设 120 → 发自定义事件」。
+
+---
+
+## 5. 日志输出
+
+- `print(...)` 直接进试玩调试面板（面板里显示为 `[时:分:秒.毫秒]Log: 内容`）。
+- 多个参数用逗号/空格分隔，日志里拼成一行。
+- **实测**：`OnStart()` 里 `print("MWCTL-PHRASE-OK")` 或 `print("MWCTL-V3-OK")`，用 `跑脚本 xxx.lua MWCTL-OK` 就能在面板日志里 OCR 命中并校验通过。
+- 建议调试标记用**纯 ASCII 大写+连字符**（如 `MYMOD-OK`、`STEP1-OK`），OCR 抗噪最好；中文日志也能认但有噪声。
+
+---
+
+## 6. 最小可验证脚本模板（照着改最快）
+
+```lua
+local Script = {}
+
+function Script:OnStart()
+    print("MYMOD-OK")
+    self:AddTriggerEvent(TriggerEvent.PlayerClickBlock, self.OnPlayerClickBlock)
+end
+
+function Script:OnPlayerClickBlock(event)
+    print("CLICK", event.x, event.y, event.z, event.blockid)
+end
+
+return Script
+```
+
+验证：保存到 `C:\Users\<你>\AppData\Local\Temp\doubao_cu\xxx.lua` → `python mwctl.py ask 帮我改一下代码 <路径> 看到 MYMOD-OK`。
+
+---
+
+## 7. 编辑器里有的其它入口（没有测过，仅供参考）
+
+- 编辑器顶部菜单：文件（打开/保存/导出/清空）、帮助、调试；左侧是脚本列表/组件栏（`see` 在 editor 态实测能 OCR 出 ~86 行：菜单文字 + 整屏 Lua 代码）。
+- 调试面板（试玩中右上机器人打开）里有「全量监控 / 耗时日志 / 系统日志」分类 —— 本工具 `看日志` 会顺手把「全量监控」打开。
+- 想确认某个 API 存不存在：在编辑器里手打几个字母看有没有补全（本工具没法替你读补全列表）；或者写个只 `print(tostring(SomeName))` 的脚本跑一遍，报错/日志会说话。
+- 其它组件（模型/贴图/触发器/界面）目前**只能走游戏内 UI 手动**，脚本侧无对应的文件导入通道（`.script` 是加密 ZIP）。

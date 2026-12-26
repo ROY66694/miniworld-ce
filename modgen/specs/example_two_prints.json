@@ -1,0 +1,9 @@
+{
+  "_comment": "最简触发器 spec 示例：当游戏创建 → 输出日志 x2。paramid 见 dm:GetBlockDef(id).messages[1].args[j].paramid",
+  "event": {"id": 1020001},
+  "actions": [
+    {"id": 60300001, "args": {"3114": 1, "3115": "cli_hello"}},
+    {"id": 60300001, "args": {"3114": 1, "3115": "cli_second"}}
+  ],
+  "expect": ["cli_hello", "cli_second"]
+}

@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# runtime logs / generated viewer files
+modgen/logs/*.jsonl
+modgen/logs/*.html
+modgen/logs/*.png
+modgen/logs/viewer_settings.json
+*.log
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.idea/
+.vscode/

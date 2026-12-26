@@ -1,0 +1,45 @@
+[project]
+name = "miniworld-mcp"
+version = "3.2.0"
+description = "Mini World MCP plugin - bridges external AI tools to Mini World via MCP protocol"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp==3.4.11",
+    "lupa==2.8",
+    "loguru==0.7.3",
+    "mcp==1.30.0",
+    "websockets==17.4",
+    "watchdog==6.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "mwrc-console",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.4.1",
+    "ruff==0.17.3",
+]
+
+[tool.uv.sources]
+# mwrc-console is the host package; the plugin itself only imports it through
+# mwrc.api at runtime, while tests need it in the development environment.
+mwrc-console = { git = "https://github.com/ReYueY1ng/mwrc", rev = "06fcf57a06b46b0d1696380d5cef6ae441baf223" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "ASYNC", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff.lint.per-file-ignores]
+# Declarative tool table: long description lines are intentional.
+"tool_defs.py" = ["E501"]
+# Owned by later plan todos; rewrite there instead of reformatting here.
+"request_manager.py" = ["ASYNC109", "UP041", "UP045"]

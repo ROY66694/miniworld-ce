@@ -1,0 +1,83 @@
+﻿# start.ps1 - 一键启动 mwrc 服务端并（如需要）把 MWRCClient 注入正在运行的迷你世界
+#
+# 用法：
+#   powershell -ExecutionPolicy Bypass -File .\mwrc\start.ps1
+#   powershell -ExecutionPolicy Bypass -File .\mwrc\start.ps1 -InjectDir 'C:\Users\Roy\mwrc_inject'
+#
+# 说明：注入使用 "手动映射 MwrcLoader + QueueUserAPC"（绕 ACE 的 LoadLibrary 拦截），
+#       依赖 InjectDir 里有 InjectorAPC.exe / MwrcLoader_mm.dll / mwrc_connect.json / inject.lua。
+param(
+    [string]$InjectDir = 'C:\Users\Roy\mwrc_inject',
+    [switch]$NoInject,
+    [switch]$Force
+)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+$root = Split-Path -Parent $PSScriptRoot
+$mwrcMain = Join-Path $root 'third_party\mwrc-main'
+$venv = Join-Path $mwrcMain '.venv\Scripts'
+$mwrcExe = Join-Path $venv 'mwrc.exe'
+$mwPy = Join-Path $PSScriptRoot 'mw.ps1'
+
+function Test-Port([int]$port) {
+    $c = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
+    return [bool]$c
+}
+
+function Test-Bridge {
+    try {
+        $out = & $mwPy ping 2>&1 | Out-String
+        return ($out -match 'pong')
+    } catch { return $false }
+}
+
+Write-Output "[1/3] mwrc 服务端 (11455 WS / 11460 MCP) ..."
+if (-not (Test-Port 11460)) {
+    $log = Join-Path $env:TEMP 'mwrc_server_run.log'
+    $err = Join-Path $env:TEMP 'mwrc_server_err.log'
+    # 关键：stdin 也要重定向（指向空文件）。否则 Console.run() 里 sys.stdin.isatty() 为真，
+    # 会去建 prompt_toolkit PromptSession → NoConsoleScreenBufferError（stdout 被重定向时必炸）。
+    $stdinFile = Join-Path $env:TEMP 'mwrc_stdin_empty.txt'
+    if (-not (Test-Path $stdinFile)) { [IO.File]::WriteAllText($stdinFile, '') }
+    Start-Process -FilePath $mwrcExe -ArgumentList '--no-hotreload' -WorkingDirectory $mwrcMain -WindowStyle Hidden `
+        -RedirectStandardInput $stdinFile -RedirectStandardOutput $log -RedirectStandardError $err | Out-Null
+    for ($i = 0; $i -lt 60; $i++) {
+        Start-Sleep -Milliseconds 250
+        if (Test-Port 11460) { break }
+    }
+    if (Test-Port 11460) { Write-Output "      started (pid " + ((Get-NetTCPConnection -State Listen -LocalPort 11460 | Select-Object -First 1).OwningProcess) + ")" }
+    else { Write-Output "      FAILED to listen on 11460, see $log / $err"; exit 1 }
+} else {
+    Write-Output "      already listening on 11460"
+}
+
+Write-Output "[2/3] 检查游戏连接 (ping) ..."
+if (-not $Force -and (Test-Bridge)) {
+    Write-Output "      bridge already alive"
+    Write-Output "[3/3] ready"
+    exit 0
+}
+if ($NoInject) { Write-Output "      not connected and -NoInject given"; exit 2 }
+
+Write-Output "[2/3] 注入 MWRCClient (APC 手动映射) ..."
+$proc = Get-Process MiniGameApp -ErrorAction SilentlyContinue | Sort-Object StartTime -Descending | Select-Object -First 1
+if (-not $proc) { Write-Output "      MiniGameApp.exe not running"; exit 3 }
+Write-Output ("      target pid " + $proc.Id)
+$inj = Join-Path $InjectDir 'InjectorAPC.exe'
+$dll = Join-Path $InjectDir 'MwrcLoader_mm.dll'
+$loaderLog = Join-Path $InjectDir 'mwrc_loader.log'
+if (Test-Path $loaderLog) { Remove-Item $loaderLog -ErrorAction SilentlyContinue }
+$p = Start-Process -FilePath $inj -ArgumentList @("$($proc.Id)", $dll, '--alert') -WindowStyle Hidden -PassThru -Wait
+Write-Output ("      InjectorAPC exit " + $p.ExitCode)
+if (Test-Path $loaderLog) { Get-Content $loaderLog -Encoding UTF8 | ForEach-Object { "      | $_" } }
+
+Write-Output "[3/3] 等待游戏 Lua 环境消费 payload 并连接 mwrc ... (最多 25s)"
+$ok = $false
+for ($i = 0; $i -lt 50; $i++) {
+    Start-Sleep -Milliseconds 500
+    if (Test-Bridge) { $ok = $true; break }
+}
+if ($ok) { Write-Output "      bridge alive"; exit 0 }
+Write-Output "      not connected yet - check mwrc logs (third_party\mwrc-main\logs) and mwrc_loader.log"
+exit 4

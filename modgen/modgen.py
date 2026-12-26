@@ -1,0 +1,1933 @@
+# -*- coding: utf-8 -*-
+"""modgen.py v2 — 迷你世界 1.61（开发3.0）AI 模组生成闭环 CLI.
+
+子命令（用 mwrc 的 venv python 跑）:
+  state                              打印当前状态：isEditorMode + 世界上的脚本组件
+  list                               列出世界上的脚本组件（uiid / displayName / runEnv / sourceType）
+  check    --script F                只做静态检查：ComponentsMgr:CheckCmpCode（语法 + 必须 return table）
+  run      --script F --name N ...   建/更新组件 → 挂世界并保存 → 试玩 → 读日志 → 自诊断 → 回编辑器
+  heal     --script F --name N ...   run → 诊断 → (自动 fixer 或 人工) → 重试 的自修循环
+  delete   --name N | --uiid ID      干净删除一个脚本组件（卸挂 + OnSaveEditData + 删资源索引）
+  cleanup  --prefix modgen_          按 displayName 前缀批量删除
+  world    info|get|box|set|fill|restore   minidive 世界真值通道：读/写/验证方块（不需要 11460 在线）
+  world    get 212 73 800            读一格；box x0 y0 z0 x1 y1 z1 扫区域直方图
+  world    set 212 73 800 104        放一格（带 journal，可 restore）；fill 批量填；restore --op OP 还原
+  prefab   --action materials [--filter 图片]   列已导入图片 → 材质 id（8_s_xxx）
+  prefab   --action create --name N --material 图片4|8_s_xxx|s_xxx   纯 MCP 秒建带材质自定义方块 prefab
+  prefab   --action list|tree [--uuid U]
+  texture  import --png F             UI 链路：导入 PNG → 新图片资源 → 自定义方块 prefab → 保存（~12.5s）
+  modpack  list [--lib all|map]       列模组库（ModPacksDataManager.modPacksData[2]）
+  modpack  create --name N --prefab U|名字 [--prefab ...] [--desc S]
+                                      直调 modEditorToolInterface:createModForPlayer → data/ugc/mods/<uuid>.mod
+  modpack  show --uuid U              包内资源 uuid 列表（GetModResList）
+  modpack  delete --uuid U            删模组包（DeleteModPack + 列表刷新 + 删 .mod）
+  注：create 会临时给全局 gFunc_copyWritePathFileOrDir 打补丁（本版本它拷文件只建空目录），
+      改用能工作的 gFunc_copyPkgFile，否则包里 prefabs/**/<id>.uprefab 是空目录。
+
+关键机制（详见 NOTES.md，逆向 + 实测得来）:
+  * 脚本组件必须 run_env=only_run（OnlyRun=1），RunAndEdit(3) 在试玩里不会启动
+  * 只驱动 OnStart + OnTick(dt)；OnUpdate 对脚本组件永不触发
+  * 运行期错误 / print 都进 ScriptLog DebugCache，read_debug_log(grep=display_name) 读
+  * error 条目 level_name=="error"，message 里带 [string "<uiid>"]:<行号>: <原因>
+  * 进出试玩：编辑器 fgui "runModel" → 试玩左下角 fgui "m2_EditorBackBtn"
+      → 暂停菜单 fgui "m2_btn_editMap" → 回编辑器
+  * 状态判据：global lua UGCGetInst("WorldRuleMgr").isEditorMode （true=编辑器 false=试玩）
+  * 卸载组件：global lua ComponentsMgr:RemoveComponent(uiid) + WorldRuleMgr:OnSaveEditData()
+      + delete_asset(kind=resource, uuid=uiid, confirm=true)
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+URL = os.environ.get("MW_MCP_URL", "http://127.0.0.1:11460/mcp")
+DEFAULT_OWID = 83491291913127  # world "modgen_test"
+SCRIPT_TAG = "modgen"
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------- #
+# transport
+# --------------------------------------------------------------------------- #
+class ToolError(RuntimeError):
+    def __init__(self, tool, code, message):
+        super().__init__("%s [%s] %s" % (tool, code, message))
+        self.tool = tool
+        self.code = code
+        self.message = message
+
+
+class Bridge:
+    def __init__(self, session):
+        self.s = session
+
+    async def raw(self, name, args, timeout=180.0):
+        res = await asyncio.wait_for(self.s.call_tool(name, args), timeout=timeout)
+        texts = [getattr(c, "text", None) for c in res.content]
+        texts = [t for t in texts if t is not None]
+        sc = getattr(res, "structuredContent", None)
+        return bool(res.isError), "\n".join(texts), sc
+
+    async def call(self, name, args):
+        err, text, sc = await self.raw(name, args)
+        if err:
+            raise ToolError(name, "TOOL_ERROR", (text or "")[:900])
+        if isinstance(sc, dict):
+            if sc.get("success") is False:
+                e = sc.get("error") or {}
+                raise ToolError(name, e.get("code") or "ERROR",
+                                e.get("message") or json.dumps(sc, ensure_ascii=False)[:600])
+            if "result" in sc:
+                return sc["result"]
+            return sc
+        try:
+            return json.loads(text)
+        except Exception:
+            return {"_text": text}
+
+    async def fgui(self, **kw):
+        return await self.call("fgui", kw)
+
+    async def lua(self, code):
+        """exec_lua mode=global → returns 的字符串拼接"""
+        r = await self.call("exec_lua", {"mode": "global", "code": code, "confirm": True})
+        returns = r.get("returns") or []
+        return "\n".join("" if x is None else str(x) for x in returns)
+
+
+def lua_str(s):
+    """把 python 字符串编成 Lua 5.1 双引号字面量。"""
+    out = ['"']
+    for ch in s:
+        o = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif o < 32:
+            out.append("\\%03d" % o)
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def lua_lit(v):
+    """python 值 → Lua 表字面量（dict/list/str/int/float/bool/None）。"""
+    if v is None:
+        return "nil"
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return lua_str(v)
+    if isinstance(v, list):
+        return "{" + ",".join(lua_lit(x) for x in v) + "}"
+    if isinstance(v, dict):
+        return "{" + ",".join("[%s]=%s" % (lua_str(str(k)), lua_lit(x)) for k, x in v.items()) + "}"
+    return lua_str(str(v))
+
+
+# --------------------------------------------------------------------------- #
+# global-lua probes
+# --------------------------------------------------------------------------- #
+LUA_STATE = r'''
+local w = UGCGetInst("WorldRuleMgr")
+if not w then return "nil" end
+local ok, v = pcall(function() return w.isEditorMode end)
+if not ok then return "err:" .. tostring(v) end
+return tostring(v)
+'''
+
+LUA_LIST = r'''
+local w = UGCGetInst("WorldRuleMgr")
+if not w or not w.objects or not w.objects[1] then return "" end
+local o = w.objects[1]
+local cm = UGCGetInst("ComponentsMgr")
+local rows = {}
+for k in pairs(o.components or {}) do
+  if type(k) == "string" and k:match("^[cs]%d+") then
+    local info = cm and cm.scriptInfo and cm.scriptInfo[k]
+    if info then
+      rows[#rows + 1] = table.concat({
+        tostring(k),
+        tostring(info.displayName or ""),
+        tostring(info.runEnv or ""),
+        tostring(info.sourceType or ""),
+        tostring(info.isCanRemove),
+      }, "\t")
+    end
+  end
+end
+table.sort(rows)
+return table.concat(rows, "\n")
+'''
+
+LUA_CHECK = r'''
+local cm = UGCGetInst("ComponentsMgr")
+local code = %s
+local ok, res = cm:CheckCmpCode(code)
+if ok then return "OK" end
+return "ERR\t" .. tostring(res)
+'''
+
+LUA_REMOVE = r'''
+local id = %s
+local w = UGCGetInst("WorldRuleMgr")
+local cm = UGCGetInst("ComponentsMgr")
+local ok1, r1 = pcall(function() return cm:RemoveComponent(id) end)
+local o = w and w.objects and w.objects[1]
+if o and o.components then o.components[id] = nil end
+local ok2, r2 = pcall(function() return w:OnSaveEditData() end)
+return "RemoveComponent=" .. tostring(ok1) .. " " .. tostring(r1) .. " | save=" .. tostring(ok2)
+'''
+
+# 把任意已创建的组件（含 trigger，s 开头）挂到世界节点并保存。
+# 官方 create_script_component 的 attach_to_world 实现在
+#   luascript.ugc.mcp.tools.ComponentAssetTools -> CreateComponent(upvalue 12 = AttachScriptToWorld)
+# 这里沿 upvalue 链取出同一个 AttachScriptToWorld 直接调用（实测对 trigger uiid 也有效）。
+LUA_ATTACH = r'''
+local id = %s
+local okm, m = pcall(require, "luascript.ugc.mcp.tools.ComponentAssetTools")
+if not okm or type(m) ~= "table" then return "ERR\trequire: " .. tostring(m) end
+local run = m.create_script_component and m.create_script_component.run
+if type(run) ~= "function" then return "ERR\tno create_script_component.run" end
+local okc, cc = pcall(debug.getupvalue, run, 1)
+if not okc or type(cc) ~= "function" then return "ERR\tno CreateComponent upvalue" end
+local att
+for i = 1, 24 do
+  local n, v = debug.getupvalue(cc, i)
+  if n == nil then break end
+  if n == "AttachScriptToWorld" then att = v break end
+end
+if type(att) ~= "function" then return "ERR\tAttachScriptToWorld not found" end
+local ok, r = pcall(att, id)
+if not ok then return "ERR\t" .. tostring(r) end
+if type(r) ~= "table" then return "OK\t" .. tostring(r) end
+local bits = {}
+for k, v in pairs(r) do bits[#bits + 1] = tostring(k) .. "=" .. tostring(v) end
+table.sort(bits)
+return "OK\t" .. table.concat(bits, " ")
+'''
+
+
+LUA_OPEN_VC = r'''
+local uiid = %s
+local vc = GetInst("VisualCodeInterface")
+if not vc then return "ERR\tno VisualCodeInterface" end
+local ok, err = pcall(function()
+  vc:OpenVisualCode({fromId=1, actorType=1003, sourceType=102, uiid=uiid, callback=function() end})
+end)
+if not ok then return "ERR\t" .. tostring(err) end
+return "OK"
+'''
+
+LUA_SAVE_WS = r'''
+local wm = GetInst("VCWorkSpaceMgr")
+local mw = wm and wm.MainWorkspace
+if type(mw) ~= "table" then return "ERR\tno mw" end
+mw.modifyTime = os.time()
+local ok, err = pcall(function() return wm:SaveMainWorkspace() end)
+return "OK\tsave=" .. tostring(ok) .. "\t" .. tostring(err):sub(1, 120)
+'''
+
+# 触发器构建：spec = {event={id,args}, actions={{id,args}...}}
+# 完全按 NOTES.md「触发器数据层打通」验证过的流程：
+#   VCWorkSpaceMgr.MainWorkspace → cls:new()+InitFromTable 造块 → nextBlock 串链 → arg.value/valuetype → SaveMainWorkspace
+LUA_TRIGGER_BUILD = r'''
+local spec = __SPEC__
+local wm = GetInst("VCWorkSpaceMgr")
+local dm = GetInst("VisualCodeDataManager")
+local bm = GetInst("VCBlockMgr")
+local mw = wm and wm.MainWorkspace
+if type(mw) ~= "table" or type(mw.blockDB) ~= "table" then return "ERR\tMainWorkspace 未加载" end
+
+local anyblock
+for _, b in pairs(mw.blockDB) do anyblock = b break end
+if anyblock == nil then return "ERR\tblockDB 为空，拿不到 VCBlock 类" end
+local cls = getmetatable(anyblock) and getmetatable(anyblock).__index
+if type(cls) ~= "table" then return "ERR\tno VCBlock class" end
+
+local used = {}
+for k in pairs(mw.blockDB) do used[tostring(k)] = true end
+local base = tostring(os.time())
+local seq = 0
+local function newid()
+  while true do
+    seq = seq + 1
+    local id = "v" .. base .. string.format("%05d", 52000 + seq)
+    if not used[id] then used[id] = true return id end
+  end
+end
+
+local function build_block(defId, argspec)
+  local def = dm:GetBlockDef(defId)
+  if type(def) ~= "table" then return nil, "no def " .. tostring(defId) end
+  local bid = newid()
+  local msgs = {}
+  for _, m in ipairs(def.messages or {}) do
+    local nm = { msg = m.msg }
+    if m.args then
+      nm.args = {}
+      for _, a in ipairs(m.args) do
+        local na = {
+          id = newid(), parentId = bid, type = a.type, leftorright = a.leftorright or 1,
+          switch = true, messages = {}, arrange = {}, comments = {}, paramid = a.paramid,
+        }
+        if a.check then na.check = a.check end
+        if a.checktype then na.checktype = a.checktype end
+        if a.enumid then na.enumid = a.enumid end
+        if a.valuetype then na.valuetype = a.valuetype end
+        nm.args[#nm.args + 1] = na
+      end
+    end
+    msgs[#msgs + 1] = nm
+  end
+  local tbl = {
+    ID = def.ID, name = def.name, type = def.type, blockType = def.blockType, Type = def.Type,
+    LeftRightSign = def.LeftRightSign or 0, switch = true, arrange = {}, comments = {}, extraParam = {},
+    id = bid, x = 0, y = 0, messages = msgs,
+  }
+  if def.type == "EVENT" then
+    tbl.eventName = def.eventName or ""
+    tbl.Icon = def.Icon
+    tbl.nextStatement = def.nextStatement or "Input"
+    tbl.preStatement = def.preStatement or "Null"
+    if def.UISetName then tbl.extraParam = { ["1"] = def.UISetName } end
+  else
+    tbl.actionName = def.actionName
+  end
+  local nb = cls:new()
+  nb.workspace = mw
+  local ok, err = pcall(function() return nb:InitFromTable(tbl) end)
+  if not ok then return nil, "InitFromTable: " .. tostring(err) end
+  if argspec then
+    local args = nb.messages and nb.messages[1] and nb.messages[1].args
+    if args then
+      for _, a in ipairs(args) do
+        local v = argspec[tostring(a.paramid)]
+        if v == nil then v = argspec[a.paramid] end
+        if v ~= nil then
+          a.value = v
+          if type(v) == "string" then a.valuetype = a.valuetype or 1
+          elseif type(v) == "number" then a.valuetype = a.valuetype or 2 end
+        end
+      end
+    end
+  end
+  return nb
+end
+
+-- 清空旧内容（事件块、动作块、参数块全部重建）
+mw.blockDB = {}
+mw.topBlockDB = {}
+mw.arrange = { eventTopBlocks = {}, normalTopBlocks = {}, scale = 1, alreadyArrange = true }
+
+local ev, err = build_block(spec.event.id, spec.event.args)
+if not ev then return "ERR\tevent: " .. tostring(err) end
+mw.blockDB[ev.id] = ev
+for _, m in ipairs(ev.messages or {}) do for _, a in ipairs(m.args or {}) do mw.blockDB[a.id] = a end end
+mw.topBlockDB[ev.id] = ev
+mw.arrange.eventTopBlocks = { ev.id }
+
+local prev = ev
+local ids = {}
+for _, act in ipairs(spec.actions or {}) do
+  local b, err2 = build_block(act.id, act.args)
+  if not b then return "ERR\taction: " .. tostring(err2) end
+  mw.blockDB[b.id] = b
+  for _, m in ipairs(b.messages or {}) do for _, a in ipairs(m.args or {}) do mw.blockDB[a.id] = a end end
+  prev.nextBlock = b
+  prev = b
+  ids[#ids + 1] = b.id
+end
+
+local ok, err3 = pcall(function() return wm:SaveMainWorkspace() end)
+if not ok then return "ERR\tsave: " .. tostring(err3) end
+
+-- 读回验证
+local path = wm.curParam and wm.curParam.wsPath
+local flen, hasId = -1, false
+if path then
+  local ok4, txt = pcall(function() return bm:ReadFile(path) end)
+  if ok4 and type(txt) == "string" then
+    flen = #txt
+    hasId = txt:find(ev.id, 1, true) ~= nil
+  end
+end
+return "OK\tevent=" .. ev.id .. "\tactions=" .. table.concat(ids, ",") .. "\tfileLen=" .. tostring(flen) .. "\thasEventId=" .. tostring(hasId)
+'''
+
+
+async def get_state(b):
+    try:
+        return (await b.lua(LUA_STATE) or "").strip()
+    except ToolError as e:
+        return "err:" + e.message[:120]
+
+
+async def list_components(b):
+    txt = await b.lua(LUA_LIST) or ""
+    rows = []
+    for line in txt.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 5 and parts[0][:1] in ("c", "s") and parts[0][1:].isdigit():
+            st = parts[3]
+            rows.append({
+                "uiid": parts[0],
+                "display_name": parts[1],
+                "run_env": parts[2],
+                "source_type": st,
+                "kind": "trigger" if st == "102" else "script",
+                "can_remove": parts[4],
+            })
+    return rows
+
+
+async def check_code(b, code):
+    out = (await b.lua(LUA_CHECK % lua_str(code)) or "").strip()
+    if out.startswith("OK"):
+        return {"ok": True, "message": ""}
+    if out.startswith("ERR\t"):
+        return {"ok": False, "message": out.split("\t", 1)[1] if "\t" in out else out}
+    if out.startswith("ERR"):
+        return {"ok": False, "message": out[3:].strip()}
+    return {"ok": False, "message": out or "(empty CheckCmpCode response)"}
+
+
+# --------------------------------------------------------------------------- #
+# fgui helpers
+# --------------------------------------------------------------------------- #
+def _match_score(m):
+    s = 0
+    if m.get("visible"):
+        s += 2
+    if m.get("touchable"):
+        s += 2
+    if m.get("click_ref") and m.get("click_ref") == m.get("ref"):
+        s += 1
+    np = (m.get("name_path") or "")
+    if "guide" in np.lower():
+        s -= 5
+    return s
+
+
+async def click_node(b, name, quiet=False):
+    """find a FGUI node by name and click that node itself (by ref). Returns path or None."""
+    try:
+        d = await b.fgui(action="find", name=name, limit=20)
+    except ToolError:
+        if quiet:
+            return None
+        raise
+    ms = d.get("matches") or []
+    if not ms:
+        return None
+    m = sorted(ms, key=_match_score, reverse=True)[0]
+    tgt = {"ref": m.get("ref"), "path": m.get("path")}
+    try:
+        await b.fgui(action="act", op="click", target=tgt)
+    except ToolError as e:
+        if quiet:
+            return None
+        raise
+    return m.get("path")
+
+
+async def ensure_editor(b, timeout=60.0):
+    """保证处于编辑器（isEditorMode=true）。返回 (ok, steps)."""
+    steps = []
+    deadline = time.time() + timeout
+    last_click = 0.0
+    while time.time() < deadline:
+        st = await get_state(b)
+        if st == "true":
+            return True, steps
+        if st == "nil":
+            await asyncio.sleep(0.8)
+            continue
+        # 试玩中 (false) 或未知：若暂停菜单的「编辑地图」在 → 点它；否则点左下角返回 → 打开暂停菜单
+        if time.time() - last_click >= 2.5:
+            last_click = time.time()
+            p = await click_node(b, "m2_btn_editMap", quiet=True)
+            if p:
+                steps.append("clicked m2_btn_editMap (%s)" % p)
+            else:
+                p = await click_node(b, "m2_EditorBackBtn", quiet=True)
+                if p:
+                    steps.append("clicked m2_EditorBackBtn (%s)" % p)
+        await asyncio.sleep(0.5)
+    return False, steps
+
+
+# --------------------------------------------------------------------------- #
+# debug-log helpers
+# --------------------------------------------------------------------------- #
+ERR_RE = re.compile(r'\[string "(?P<chunk>[^"]*)"\]:(?P<line>\d+):\s*(?P<msg>[^\n]*)')
+
+
+def flatten_log(lg):
+    flat = []
+    for g in (lg.get("entries") or []):
+        for e in (g.get("entries") or []):
+            flat.append({
+                "level": e.get("level"),
+                "level_name": e.get("level_name") or "",
+                "message": e.get("message") or "",
+                "param": e.get("param"),
+                "defid": e.get("defid"),
+                "cmp_name": g.get("cmp_name"),
+                "cmpid": g.get("cmpid"),
+            })
+    return flat
+
+
+def entry_text(e):
+    """触发器日志的 message 是模板（输出%1%2），实际值在 param —— 拼在一起用于 expects 匹配。"""
+    s = e.get("message") or ""
+    p = e.get("param")
+    if p is not None:
+        try:
+            s += " " + json.dumps(p, ensure_ascii=False)
+        except Exception:
+            s += " " + str(p)
+    return s
+
+
+def is_error_entry(e):
+    return (e.get("level") or 0) >= 3 or (e.get("level_name") or "").lower() == "error"
+
+
+def parse_error_msg(msg):
+    m = ERR_RE.search(msg or "")
+    if m:
+        return {"chunk": m.group("chunk"), "line": int(m.group("line")), "message": m.group("msg").strip()}
+    return {"message": (msg or "").strip()[:500]}
+
+
+def error_hints(msg):
+    m = (msg or "").lower()
+    hints = []
+    if "attempt to index" in m:
+        hints.append("对 nil 取了字段/下标：确认该变量已赋值；编辑器侧 API 在脚本组件的 UGC 环境里常常不存在(返回 nil)。")
+        hints.append("用 if x then ... end 包一层，或先 print(tostring(x)) 看看它是什么。")
+    elif "attempt to call" in m:
+        hints.append("调用了 nil/非函数值：检查拼写；确认该 API 在 UGC 沙箱里可用。")
+    elif "attempt to compare" in m:
+        hints.append("比较了不兼容类型（nil 与 number？）——先 tonumber() 或判空。")
+    elif "attempt to perform arithmetic" in m:
+        hints.append("算术运算遇到 nil/非数字——先 tonumber(x) or 0。")
+    elif "attempt to concatenate" in m:
+        hints.append("字符串拼接遇到 nil/table——用 tostring()。")
+    elif "expected" in m or "unexpected symbol" in m or "near" in m:
+        hints.append("语法错误：看 line 附近括号/end/引号是否配对。")
+    elif "stack overflow" in m:
+        hints.append("递归过深/死循环。")
+    return hints
+
+
+def build_diagnosis(entries, expects, last_timeout):
+    errors = [e for e in entries if is_error_entry(e)]
+    if errors:
+        info = parse_error_msg(errors[0]["message"])
+        return {
+            "phase": "runtime",
+            "line": info.get("line"),
+            "message": info.get("message"),
+            "errors": [parse_error_msg(e["message"]) for e in errors],
+            "hints": error_hints(info.get("message") or ""),
+        }
+    if not entries:
+        return {
+            "phase": "no_output",
+            "message": "等了 %ss 没抓到该组件的任何日志：OnStart 可能没被调用。" % last_timeout,
+            "hints": [
+                "确认 openFnArgs 有 OnStart = true；",
+                "确认 runEnv == 1 (only_run)；",
+                "确认 print 的内容里带 display_name（read_debug_log 的 grep 靠它命中）。",
+            ],
+        }
+    joined = "\n".join(e["message"] for e in entries)
+    if expects:
+        missing = [x for x in expects if x not in joined]
+        if missing:
+            return {
+                "phase": "expect_missing",
+                "message": "期望的子串没有出现在日志里",
+                "missing": missing,
+                "got": [e["message"][:300] for e in entries[:30]],
+            }
+    return None
+
+
+async def poll_logs(b, grep, expects, timeout, settle=0.7):
+    deadline = time.time() + timeout
+    entries = []
+    satisfied = False
+    first_hit = None
+    while True:
+        lg = await b.call("read_debug_log", {"limit": 200, "grep": grep})
+        entries = flatten_log(lg)
+        errors = [e for e in entries if is_error_entry(e)]
+        joined = "\n".join(e["message"] for e in entries)
+        satisfied = all(x in joined for x in expects) if expects else bool(entries)
+        if errors:
+            break
+        if satisfied:
+            if first_hit is None:
+                first_hit = time.time()
+            if time.time() - first_hit >= settle:
+                break
+        if time.time() >= deadline:
+            break
+        await asyncio.sleep(0.5)
+    return entries
+
+
+# --------------------------------------------------------------------------- #
+# do_run: create-or-update → attach → playtest → read logs → diagnose → back
+# --------------------------------------------------------------------------- #
+async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects=None,
+                 timeout=20.0, keep_playing=False, force_new=False):
+    display_name = display_name or name
+    expects = list(expects or [])
+    rep = {
+        "name": name, "display_name": display_name, "uiid": None, "created": None,
+        "ok": False, "steps": [], "diagnosis": None,
+        "log_messages": [], "errors": [], "duration_s": 0.0,
+    }
+    t0 = time.time()
+
+    try:
+        # 1) 静态检查（语法 + 必须 return table）——不碰世界，最快
+        chk = await check_code(b, code)
+        if not chk["ok"]:
+            rep["diagnosis"] = {"phase": "syntax", "message": chk["message"],
+                                "hints": error_hints(chk["message"])}
+            rep["steps"].append("CheckCmpCode -> FAIL")
+            return _finish(rep, t0)
+
+        # 2) 必须在编辑器
+        st = await get_state(b)
+        rep["state_before"] = st
+        if st != "true":
+            ok, steps = await ensure_editor(b)
+            rep["steps"].extend(steps)
+            if not ok:
+                rep["diagnosis"] = {"phase": "not_in_editor",
+                                    "message": "回不到编辑器状态 (isEditorMode=%s)" % st}
+                return _finish(rep, t0)
+
+        # 3) 建 or 更新（幂等：按 displayName 找已有组件）
+        comps = await list_components(b)
+        match = [c for c in comps if c["display_name"] == display_name]
+        base = {"kind": "script", "owid": owid, "name": name, "display_name": display_name,
+                "component_scope": "world", "run_env": "only_run", "code": code}
+
+        if match and not force_new:
+            uiid = match[0]["uiid"]
+            rep["uiid"] = uiid
+            rep["created"] = False
+            try:
+                await b.call("component_code", {"action": "save", "component_id": uiid,
+                                                "content": code, "check": True})
+                rep["steps"].append("updated code via component_code save (%s)" % uiid)
+            except ToolError as e:
+                rep["diagnosis"] = {"phase": "syntax", "message": e.message,
+                                    "hints": error_hints(e.message)}
+                return _finish(rep, t0)
+            att_args = dict(base)
+            att_args["uiid"] = uiid
+            att_args["attach_to_world"] = True
+            try:
+                att = await b.call("create_component", att_args)
+                rep["attached"] = bool(att.get("attached_to_world"))
+                rep["world_saved"] = bool(att.get("world_saved"))
+                rep["steps"].append("re-attach uiid -> attached=%s saved=%s"
+                                    % (rep["attached"], rep["world_saved"]))
+            except ToolError as e:
+                # 已挂着的组件 attach 失败不致命：已经是世界节点成员，接着试玩
+                rep["attach_error"] = e.message
+                rep["steps"].append("re-attach failed (keep going): %s" % e.message[:300])
+        else:
+            created = await b.call("create_component", base)
+            comp = created.get("component") or {}
+            uiid = comp.get("uiid") or comp.get("id") or comp.get("uuid")
+            if not uiid:
+                rep["diagnosis"] = {"phase": "create_failed",
+                                    "message": json.dumps(created, ensure_ascii=False)[:600]}
+                return _finish(rep, t0)
+            rep["uiid"] = uiid
+            rep["created"] = True
+            rep["steps"].append("created component %s" % uiid)
+            att_args = dict(base)
+            att_args["uiid"] = uiid
+            att_args["attach_to_world"] = True
+            att = await b.call("create_component", att_args)
+            rep["attached"] = bool(att.get("attached_to_world"))
+            rep["world_saved"] = bool(att.get("world_saved"))
+            rep["steps"].append("attach uiid -> attached=%s saved=%s"
+                                % (rep["attached"], rep["world_saved"]))
+
+        # 4) 清日志缓存 → 进试玩
+        try:
+            await b.call("read_debug_log", {"limit": 1, "clear": True})
+        except ToolError as e:
+            rep["steps"].append("clear log failed (ignored): " + e.message[:120])
+
+        path = await click_node(b, "runModel")
+        rep["steps"].append("click runModel -> %s" % path)
+        if not path:
+            rep["diagnosis"] = {"phase": "ui", "message": "找不到 runModel 按钮"}
+            return _finish(rep, t0)
+
+        entered = False
+        dl = time.time() + 30
+        retried = False
+        while time.time() < dl:
+            st = await get_state(b)
+            if st == "false":
+                entered = True
+                break
+            if not retried and time.time() > t0 + 8:
+                retried = True
+                p2 = await click_node(b, "runModel", quiet=True)
+                rep["steps"].append("retry click runModel -> %s" % p2)
+            await asyncio.sleep(0.5)
+        rep["entered_playtest"] = entered
+        if not entered:
+            rep["diagnosis"] = {"phase": "playtest_not_started",
+                                "message": "点了 runModel 但 30s 内 isEditorMode 没变 false"}
+            return _finish(rep, t0)
+
+        # 5) 轮询日志
+        entries = await poll_logs(b, display_name, expects, timeout)
+        rep["log_messages"] = [e["message"] for e in entries]
+        rep["errors"] = [parse_error_msg(e["message"]) for e in entries if is_error_entry(e)]
+        joined = "\n".join(rep["log_messages"])
+        satisfied = all(x in joined for x in expects) if expects else bool(entries)
+        rep["expects"] = expects
+        rep["expects_ok"] = satisfied
+
+        diag = build_diagnosis(entries, expects, timeout)
+        rep["diagnosis"] = diag
+        rep["ok"] = diag is None
+
+        # 6) 退出试玩 → 编辑器
+        if not keep_playing:
+            ok, steps = await ensure_editor(b)
+            rep["steps"].extend(steps)
+            rep["back_to_editor"] = ok
+        return _finish(rep, t0)
+    finally:
+        pass
+
+
+def _finish(rep, t0):
+    rep["duration_s"] = round(time.time() - t0, 2)
+    return rep
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+async def cmd_state(b, args):
+    st = await get_state(b)
+    comps = await list_components(b)
+    return {"state": st, "editor": st == "true", "count": len(comps), "components": comps}
+
+
+async def cmd_list(b, args):
+    comps = await list_components(b)
+    return {"count": len(comps), "components": comps}
+
+
+async def cmd_check(b, args):
+    code = read_text(args.script)
+    return await check_code(b, code)
+
+
+async def cmd_run(b, args):
+    code = read_text(args.script)
+    rep = await do_run(b, code, name=args.name, display_name=args.display_name,
+                       owid=args.owid, expects=args.expect, timeout=args.timeout,
+                       keep_playing=args.keep_playing, force_new=args.new)
+    return rep
+
+
+async def cmd_delete(b, args):
+    comps = await list_components(b)
+    uiid = args.uiid
+    if not uiid:
+        match = [c for c in comps if c["display_name"] == args.name]
+        if not match:
+            return {"ok": False, "error": "component not found: %s" % args.name, "components": comps}
+        uiid = match[0]["uiid"]
+    out = await b.lua(LUA_REMOVE % lua_str(uiid))
+    res = {"uiid": uiid, "lua": out}
+    try:
+        d = await b.call("delete_asset", {"kind": "resource", "uuid": uiid, "confirm": True})
+        res["delete_asset"] = d
+    except ToolError as e:
+        res["delete_asset_error"] = e.message[:300]
+    res["ok"] = True
+    res["remaining"] = await list_components(b)
+    return res
+
+
+async def cmd_attach(b, args):
+    """把组件挂到世界节点并保存（script / trigger 均可用）。"""
+    comps = await list_components(b)
+    uiid = args.uiid
+    if not uiid:
+        match = [c for c in comps if c["display_name"] == args.name]
+        if not match:
+            return {"ok": False, "error": "component not found: %s" % args.name, "components": comps}
+        uiid = match[0]["uiid"]
+    out = (await b.lua(LUA_ATTACH % lua_str(uiid)) or "").strip()
+    ok = out.startswith("OK")
+    res = {"ok": ok, "uiid": uiid, "raw": out}
+    if "\t" in out:
+        body = out.split("\t", 1)[1]
+        if ok:
+            d = {}
+            for tok in body.split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    d[k] = (v == "true") if v in ("true", "false") else v
+            res["attach"] = d
+        else:
+            res["error"] = body
+    return res
+
+
+async def cmd_cleanup(b, args):
+    comps = await list_components(b)
+    targets = [c for c in comps if c["display_name"].startswith(args.prefix)]
+    removed = []
+    for c in targets:
+        out = await b.lua(LUA_REMOVE % lua_str(c["uiid"]))
+        try:
+            await b.call("delete_asset", {"kind": "resource", "uuid": c["uiid"], "confirm": True})
+        except ToolError as e:
+            pass
+        removed.append({"uiid": c["uiid"], "display_name": c["display_name"], "lua": out})
+    return {"removed": removed, "remaining": await list_components(b)}
+
+
+async def cmd_heal(b, args):
+    code = read_text(args.script)
+    script_abs = os.path.abspath(args.script)
+    workdir = args.workdir or os.path.join(os.path.dirname(script_abs), "heal_" + args.name)
+    os.makedirs(workdir, exist_ok=True)
+    history = []
+    final = None
+    last_code = code
+
+    for rnd in range(1, args.rounds + 1):
+        log("[heal] round %d/%d  name=%s" % (rnd, args.rounds, args.name))
+        rep = await do_run(b, code, name=args.name, display_name=args.display_name,
+                           owid=args.owid, expects=args.expect, timeout=args.timeout,
+                           keep_playing=False, force_new=(args.new and rnd == 1))
+        history.append(rep)
+        if rep["ok"]:
+            final = {"ok": True, "rounds": rnd, "history": history, "request": None}
+            break
+
+        # 写请求（给 fixer / 给 AI 看）
+        req = {
+            "round": rnd,
+            "name": args.name,
+            "display_name": args.display_name or args.name,
+            "script": script_abs,
+            "code": code,
+            "diagnosis": rep.get("diagnosis"),
+            "log_messages": rep.get("log_messages", []),
+            "errors": rep.get("errors", []),
+            "steps": rep.get("steps", []),
+            "expects": args.expect or [],
+        }
+        req_path = os.path.join(workdir, "request_round%d.json" % rnd)
+        write_text(req_path, json.dumps(req, ensure_ascii=False, indent=2))
+        write_text(os.path.join(workdir, "round%d.lua" % rnd), code)
+
+        if not args.fixer:
+            final = {"ok": False, "need_fix": True, "rounds": rnd, "request": req_path,
+                     "diagnosis": rep.get("diagnosis"), "history": history}
+            break
+
+        out_lua = os.path.join(workdir, "round%d.fixed.lua" % rnd)
+        if os.path.exists(out_lua):
+            os.remove(out_lua)
+        cmdline = '%s "%s" "%s"' % (args.fixer, req_path, out_lua)
+        log("[heal] fixer: " + cmdline)
+        p = subprocess.run(cmdline, shell=True, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        if p.stdout:
+            log("[fixer stdout] " + p.stdout.strip()[:1500])
+        if p.stderr:
+            log("[fixer stderr] " + p.stderr.strip()[:1500])
+        if p.returncode != 0 or not os.path.exists(out_lua):
+            final = {"ok": False, "error": "fixer failed rc=%s" % p.returncode,
+                     "rounds": rnd, "request": req_path, "history": history}
+            break
+        newcode = read_text(out_lua)
+        if newcode.strip() == code.strip():
+            final = {"ok": False, "error": "fixer produced no change",
+                     "rounds": rnd, "request": req_path, "history": history}
+            break
+        code = newcode
+        last_code = code
+
+    if final is None:
+        final = {"ok": False, "error": "rounds exhausted", "rounds": args.rounds,
+                 "request": None, "history": history}
+
+    final_path = os.path.join(workdir, "final.lua")
+    write_text(final_path, last_code)
+    final["workdir"] = workdir
+    final["final_code"] = final_path
+    return final
+
+
+# --------------------------------------------------------------------------- #
+# trigger（触发器数据层生成：spec → blocks → save → playtest → log verify）
+# --------------------------------------------------------------------------- #
+async def cmd_trigger(b, args):
+    rep = {"ok": False, "steps": []}
+    spec = json.loads(read_text(args.spec))
+    comps = await list_components(b)
+    trig = [c for c in comps if c.get("kind") == "trigger"]
+    uiid = args.uiid
+    if not uiid and args.name:
+        m = [c for c in trig if c["display_name"] == args.name]
+        uiid = m[0]["uiid"] if m else None
+    if not uiid and trig:
+        uiid = trig[0]["uiid"]
+    if not uiid:
+        rep["error"] = "no trigger component (世界组件里没有 kind=trigger 的组件)"
+        return rep
+    rep["uiid"] = uiid
+
+    st = await get_state(b)
+    if st != "true":
+        ok, steps = await ensure_editor(b)
+        rep["steps"].extend(steps)
+        if not ok:
+            rep["error"] = "not in editor (state=%s)" % st
+            return rep
+
+    # 1) 若 VisualCode 界面已开着，先关；再打开（加载 MainWorkspace）
+    p = await click_node(b, "closeBtn", quiet=True)
+    if p:
+        rep["steps"].append("closed already-open screen: %s" % p)
+        await asyncio.sleep(0.8)
+    out = (await b.lua(LUA_OPEN_VC % lua_str(uiid)) or "").strip()
+    if not out.startswith("OK"):
+        rep["error"] = "OpenVisualCode failed: " + out[:300]
+        return rep
+    rep["steps"].append("opened VisualCode")
+    await asyncio.sleep(1.5)
+
+    # 2) 造块 + 串链 + 写值 + SaveMainWorkspace
+    out = (await b.lua(LUA_TRIGGER_BUILD.replace("__SPEC__", lua_lit(spec))) or "").strip()
+    rep["build"] = out[:600]
+    if not out.startswith("OK"):
+        rep["error"] = "build failed: " + out[:600]
+        return rep
+    rep["steps"].append("built + saved")
+
+    # 3) 关 → 重开 → 再保存 → 关（冲刷编译缓存，实测必要）
+    await asyncio.sleep(0.4)
+    p1 = await click_node(b, "closeBtn", quiet=True)
+    await asyncio.sleep(1.0)
+    out = (await b.lua(LUA_OPEN_VC % lua_str(uiid)) or "").strip()
+    await asyncio.sleep(1.5)
+    out2 = (await b.lua(LUA_SAVE_WS) or "").strip()
+    await asyncio.sleep(0.4)
+    p2 = await click_node(b, "closeBtn", quiet=True)
+    await asyncio.sleep(1.0)
+    rep["steps"].append("flush: close=%s reopen=%s resave=%s close=%s" %
+                        (bool(p1), out[:30], out2[:60], bool(p2)))
+
+    if args.skip_playtest:
+        rep["ok"] = True
+        return rep
+
+    # 4) 试玩
+    try:
+        await b.call("read_debug_log", {"limit": 1, "clear": True})
+    except ToolError:
+        pass
+    path = await click_node(b, "runModel")
+    if not path:
+        rep["error"] = "runModel click failed / not found"
+        return rep
+    entered = False
+    dl = time.time() + 30.0
+    while time.time() < dl:
+        if (await get_state(b)) == "false":
+            entered = True
+            break
+        await asyncio.sleep(0.5)
+    rep["entered_playtest"] = entered
+    if not entered:
+        rep["error"] = "playtest did not start"
+        return rep
+    await asyncio.sleep(args.wait)
+
+    # 5) 回编辑器 → 读日志 → expect
+    ok, steps = await ensure_editor(b)
+    rep["steps"].extend(steps)
+    await asyncio.sleep(1.0)
+    lg = await b.call("read_debug_log", {"limit": 200})
+    entries = flatten_log(lg)
+    texts = [entry_text(e) for e in entries]
+    rep["log_count"] = len(entries)
+    rep["log_texts"] = texts[:80]
+    expects = args.expect if args.expect else (spec.get("expect") or [])
+    joined = "\n".join(texts)
+    missing = [x for x in expects if x not in joined]
+    rep["expects"] = expects
+    rep["expects_missing"] = missing
+    rep["ok"] = (not missing) and (len(entries) > 0 if not expects else True)
+    return rep
+
+
+# --------------------------------------------------------------------------- #
+# blueprint / prefab / shot （③ 资源目录探测的封装）
+# --------------------------------------------------------------------------- #
+async def cmd_blueprint(b, args):
+    if args.bp_cmd == "list":
+        r = await b.call("list_blueprints", {"limit": 300})
+        bps = r.get("blueprints") or []
+        kw = (args.filter or "").strip()
+        if kw:
+            bps = [x for x in bps if kw in (x.get("name") or "") or kw in (x.get("key") or "")]
+        return {
+            "ok": True,
+            "total": r.get("total"),
+            "count": len(bps),
+            "blueprints": [{
+                "name": x.get("name"), "key": x.get("key"), "dim": x.get("dim"),
+                "type": x.get("blueprint_type"), "dim_loaded": x.get("dim_loaded"),
+            } for x in bps],
+        }
+    # place
+    a = {"blueprint_type": args.type or "official"}
+    if args.name:
+        a["name"] = args.name
+    if args.key:
+        a["key"] = args.key
+    a["x"] = args.x
+    a["y"] = args.y
+    a["z"] = args.z
+    if args.rotate is not None:
+        a["rotate"] = args.rotate
+    if args.mirror:
+        a["mirrorX"] = True
+    if args.replace_all:
+        a["replaceAll"] = True
+    tries = []
+    placed = False
+    r = {}
+    for _ in range(12):
+        r = await b.call("place_blueprint", a)
+        tries.append({"ok": r.get("ok"), "placed": r.get("placed"), "pending": r.get("pending")})
+        if r.get("placed") is True:
+            placed = True
+            break
+        await asyncio.sleep(1.5)
+    bpd = r.get("blueprint") or {}
+    return {
+        "ok": placed, "placed": placed, "tries": tries,
+        "name": bpd.get("name"), "key": bpd.get("key"), "dim": bpd.get("dim"),
+        "position": {"x": args.x, "y": args.y, "z": args.z},
+    }
+
+
+async def _resolve_material(b, spec, owid):
+    """把 材质 id(8_s_xxx) / 图片 uuid(s_xxx) / 图片名(如 图片4) → 材质 id "8_s_xxx".
+    实测（NOTES ⑨）：图片资源有 c_ 和 s_ 两份，材质 id = "8_" + s_ 那份的 uuid。"""
+    spec = (spec or "").strip()
+    if not spec:
+        return None, {"via": "empty"}
+    if spec.startswith("8_s_"):
+        return spec, {"via": "material_id"}
+    if spec.startswith("s_") and spec[2:].isdigit():
+        return "8_" + spec, {"via": "image_uuid"}
+    r = await b.call("list_resources", {"owid": owid, "name": spec, "limit": 100})
+    res = r.get("resources") or []
+    if not res:
+        r = await b.call("list_resources", {"owid": owid, "name_contains": spec, "limit": 100})
+        res = r.get("resources") or []
+    cands = [e for e in res if str(e.get("uuid") or "").startswith("s_")]
+    if not cands:
+        cands = [e for e in res if str(e.get("assetType")) == "5"]
+    if not cands:
+        return None, {"via": "none",
+                      "candidates": [{"uuid": e.get("uuid"), "name": e.get("name")} for e in res[:10]]}
+    e = cands[0]
+    return "8_" + str(e["uuid"]), {"via": "name", "image_uuid": e.get("uuid"),
+                                    "name": e.get("name"), "matched": len(cands)}
+
+
+def _find_prefab_uuid(r):
+    if not isinstance(r, dict):
+        return None
+    for k in ("uuid", "prefab_uuid", "prefabUuid"):
+        if r.get(k):
+            return r[k]
+    for k in ("prefab", "result", "data"):
+        v = r.get(k)
+        if isinstance(v, dict):
+            u = _find_prefab_uuid(v)
+            if u:
+                return u
+    return None
+
+
+async def create_block_prefab(b, owid, name, material=None, block_kind="model", do_save=True):
+    """MCP 快路径（不碰 UI，秒级）建自定义方块 prefab（NOTES ⑨）：
+       create_prefab(source=block) → array_op set_member(Model.materialGroup[1].material)
+       → prefab_session save → get_prefab_tree 回读校验。"""
+    t0 = time.time()
+    steps = []
+    try:
+        r = await b.call("create_prefab", {"source": "block", "block_kind": block_kind,
+                                            "name": name, "owid": owid, "save": True, "validate": True})
+    except ToolError as exc:
+        return {"ok": False, "stage": "create_prefab", "error": str(exc), "elapsed": round(time.time() - t0, 2)}
+    uuid = _find_prefab_uuid(r)
+    steps.append({"step": "create_prefab", "ok": bool(uuid), "uuid": uuid,
+                  "template_id": r.get("requested_template_id")})
+    if not uuid:
+        return {"ok": False, "stage": "create_prefab", "raw": r, "elapsed": round(time.time() - t0, 2)}
+
+    if material:
+        try:
+            ao = await b.call("array_op", {"action": "set_member", "prefab_uuid": uuid, "owid": owid,
+                                           "node_path": "0", "component_name": "Model",
+                                           "property_name": "materialGroup", "index": 1,
+                                           "member_name": "material", "value": material})
+            applied = bool(ao.get("applied")) if isinstance(ao, dict) else False
+        except ToolError as exc:
+            return {"ok": False, "stage": "array_op", "error": str(exc), "uuid": uuid,
+                    "elapsed": round(time.time() - t0, 2)}
+        steps.append({"step": "array_op set_member", "ok": applied})
+        if not applied:
+            return {"ok": False, "stage": "array_op", "uuid": uuid, "raw": ao,
+                    "elapsed": round(time.time() - t0, 2)}
+
+    saved = None
+    if do_save:
+        try:
+            sv = await b.call("prefab_session", {"action": "save", "uuid": uuid, "owid": owid})
+            saved = bool(sv.get("saved"))
+            steps.append({"step": "prefab_session save", "ok": saved, "bytes": sv.get("bytes")})
+        except ToolError as exc:
+            return {"ok": False, "stage": "prefab_session save", "error": str(exc), "uuid": uuid,
+                    "elapsed": round(time.time() - t0, 2)}
+
+    verified = None
+    if material:
+        try:
+            tr = await b.call("get_prefab_tree", {"uuid": uuid, "owid": owid})
+            verified = material in json.dumps(tr, ensure_ascii=False)
+            steps.append({"step": "get_prefab_tree verify", "ok": verified})
+        except ToolError as exc:
+            steps.append({"step": "get_prefab_tree verify", "ok": False, "error": str(exc)[:200]})
+
+    ok = (not do_save or saved is not False) and (verified is not False)
+    return {"ok": bool(ok), "uuid": uuid, "name": name, "kind": block_kind,
+            "material": material, "verified": verified, "saved": saved,
+            "elapsed": round(time.time() - t0, 2), "steps": steps}
+
+
+async def cmd_prefab(b, args):
+    act = args.action
+    if act == "tree":
+        if not args.uuid:
+            return {"ok": False, "error": "--uuid required for action=tree"}
+        return await b.call("get_prefab_tree", {"owid": args.owid, "uuid": args.uuid})
+
+    if act == "materials":
+        r = await b.call("list_resources", {"owid": args.owid, "assetType": 5, "limit": 500})
+        res = r.get("resources") or []
+        mats = []
+        kw = (getattr(args, "filter", None) or "").strip()
+        for e in res:
+            u = str(e.get("uuid") or "")
+            if not u.startswith("s_"):
+                continue
+            nm = e.get("name") or ""
+            if kw and kw not in nm and kw not in u:
+                continue
+            mats.append({"name": nm, "uuid": u, "material": "8_" + u})
+        return {"ok": True, "total": len(mats), "materials": mats}
+
+    if act == "create":
+        name = getattr(args, "name", None) or "modgen_block"
+        mat_id = None
+        mat_info = None
+        if not getattr(args, "no_material", False) and getattr(args, "material", None):
+            mat_id, mat_info = await _resolve_material(b, args.material, args.owid)
+            if not mat_id:
+                return {"ok": False, "stage": "resolve_material", "error": "找不到材质: %s" % args.material,
+                        "info": mat_info}
+        res = await create_block_prefab(b, args.owid, name, material=mat_id,
+                                        block_kind=getattr(args, "kind", None) or "model",
+                                        do_save=not getattr(args, "no_save", False))
+        res["material_info"] = mat_info
+        return res
+
+    r = await b.call("list_prefabs", {"owid": args.owid})
+    return {
+        "ok": True,
+        "total": r.get("total"),
+        "prefabs": [{
+            "uuid": p.get("uuid"), "name": p.get("name"), "nodecount": p.get("nodecount"),
+            "classType": p.get("classType"), "saved": p.get("saved"), "source": p.get("source"),
+        } for p in (r.get("prefabs") or [])],
+    }
+
+
+async def cmd_shot(b, args):
+    r = await b.call("fgui", {"action": "shot", "inline": False})
+    p = r.get("path")
+    return {"ok": bool(p), "path": p, "width": r.get("width"), "height": r.get("height"), "via": r.get("via")}
+
+
+async def cmd_texture(b, args):
+    """texture import：资源库→新建自定义方块→材质→自定义→新建→填 PNG→应用→保存→回读验证。"""
+    from teximport import import_texture
+    if getattr(args, "tex_cmd", None) != "import":
+        return {"ok": False, "error": "texture 子命令: import"}
+    st = await get_state(b)
+    if st != "true":
+        ok, steps = await ensure_editor(b)
+        if not ok:
+            return {"ok": False, "error": "无法回到编辑器 (state=%s)" % st, "steps": steps}
+    return await import_texture(b, args.png, owid=args.owid,
+                                do_save=not args.no_save, close_ui=not args.keep_open)
+
+
+# --------------------------------------------------------------------------- #
+# modpack —— 模组包（.mod）创建/管理：直调 modEditorToolInterface（ModCreateFrame 同一套）
+# --------------------------------------------------------------------------- #
+MODPACK_CREATE_LUA = r'''
+local out = {}
+local function add(s) out[#out + 1] = tostring(s) end
+local name = %s
+local descText = %s
+local prefabUuids = %s
+local openEdit = %s
+local openResource = %s
+local openPublish = %s
+
+local rdm = UGCGetInst("ResourceDataMgr")
+local assetList, groups, order = {}, {}, {}
+for _, u in ipairs(prefabUuids) do
+  local rd = rdm:GetResDataByuuid(u)
+  if not rd then add("ERR\tno_resdata " .. tostring(u)); return table.concat(out, "\n") end
+  local fc = rd.firstClassify
+  if not groups[fc] then
+    groups[fc] = { firstClassifyID = fc, classifyStr = rd.firstClassifyString }
+    order[#order + 1] = fc
+  end
+  table.insert(groups[fc], rd)
+end
+for _, fc in ipairs(order) do assetList[#assetList + 1] = groups[fc] end
+
+local desc = {
+  uin = AccountManager:getUin(),
+  clientVer = GetClientInfo():GetClientVersion(),
+  authorName = AccountManager:getNickName(),
+  createTime = os.time(),
+  modDesc = descText,
+  iconUrl = "",
+  openEdit = openEdit,
+  openMapPublish = openPublish,
+  openResource = openResource,
+  modName = name,
+}
+
+-- 本版本 createModForPlayer 内部用 gFunc_copyWritePathFileOrDir 拷 prefab 文件会失败(只建空目录)；
+-- 临时打补丁：先试 gFunc_copyPkgFile（能真正拷文件），失败再走原函数。
+local origCopy = gFunc_copyWritePathFileOrDir
+gFunc_copyWritePathFileOrDir = function (src, dst)
+  local ok, r = pcall(gFunc_copyPkgFile, src, dst)
+  if ok and r then return true end
+  return origCopy(src, dst)
+end
+local ok, uuid = pcall(function ()
+  return GetInst("modEditorToolInterface"):createModForPlayer(assetList, { {}, {}, {} }, {}, desc)
+end)
+gFunc_copyWritePathFileOrDir = origCopy
+
+if not ok then add("ERR\tlua " .. tostring(uuid)); return table.concat(out, "\n") end
+if not uuid or uuid == "" then add("ERR\tcreate_returned_nil"); return table.concat(out, "\n") end
+
+pcall(function () GetInst("ModPacksDataManager"):ReloadModPackData() end)
+local size = gFunc_getStdioFileSize("data/ugc/mods/" .. uuid .. ".mod")
+local okR, rl = pcall(function () return GetInst("modEditorToolInterface"):GetModResList(uuid) end)
+local resList = {}
+if okR and type(rl) == "table" then
+  for _, v in ipairs(rl) do resList[#resList + 1] = tostring(v) end
+end
+add("UUID\t" .. tostring(uuid))
+add("MODSIZE\t" .. tostring(size))
+add("RES\t" .. table.concat(resList, ","))
+return table.concat(out, "\n")
+'''
+
+MODPACK_LIST_LUA = r'''
+local mpdm = GetInst("ModPacksDataManager")
+local mp = mpdm and mpdm.modPacksData
+if not mp then return "ERR\tno_mpd" end
+local lib = %s
+local rows = {}
+for _, d in ipairs(mp[lib] or {}) do
+  rows[#rows + 1] = table.concat({
+    tostring(d.ID), tostring(d.Name), tostring(d.Author), tostring(d.isOwner),
+    tostring(d.Status), tostring(d.modVer), tostring(d.createTime), tostring(d.modifyTime),
+    tostring(d.resId),
+  }, "\t")
+end
+return table.concat(rows, "\n")
+'''
+
+MODPACK_DELETE_LUA = r'''
+local uuid = %s
+local mgr = ModPackEditorMgr:GetInstancePtr()
+local ok, r = pcall(function () return mgr:DeleteModPack(0, uuid) end)
+pcall(function () ModPackMgr:SaveModPackList(0) end)
+pcall(function () ModPackMgr:LoadTotalMods() end)
+pcall(function () GetInst("ModPacksDataManager"):ReloadModPackData() end)
+-- 注：本版本 gFunc_deleteStdioFile / deleteFileByFullPath 对 .mod 文件无效（静默失败），
+-- 所以这里只回读绝对路径，交给 Python 端删（os.remove / shutil.rmtree）。
+local modRel = "data/ugc/mods/" .. uuid .. ".mod"
+local dirRel = "data/ugc/mods/" .. uuid
+local sz = gFunc_getStdioFileSize(modRel)
+local absMod, absDir = "", ""
+pcall(function () absMod = gFunc_ToPkgFullPath(modRel) or "" end)
+pcall(function () absDir = gFunc_ToPkgFullPath(dirRel) or "" end)
+return table.concat({ tostring(ok and r), tostring(sz or -1), absMod, absDir }, "\t")
+'''
+
+MODPACK_RESLIST_LUA = r'''
+local uuid = %s
+local ok, rl = pcall(function () return GetInst("modEditorToolInterface"):GetModResList(uuid) end)
+if not ok or type(rl) ~= "table" then return "ERR\t" .. tostring(rl) end
+local rows = {}
+for _, v in ipairs(rl) do rows[#rows + 1] = tostring(v) end
+return table.concat(rows, "\n")
+'''
+
+
+def _mp_row(line):
+    p = line.split("\t")
+    p += [""] * (9 - len(p))
+    return {"uuid": p[0], "name": p[1], "author": p[2], "isOwner": p[3] == "true",
+            "status": p[4], "modVer": p[5], "createTime": p[6], "modifyTime": p[7], "resId": p[8]}
+
+
+async def _resolve_prefab_arg(b, owid, s):
+    """prefab 参数：uuid（含 _ 且以 r 开头）直接用；否则按名字在 list_prefabs 里找。"""
+    if s.startswith("r") and "_" in s and len(s) > 12:
+        return s, None
+    r = await b.call("list_prefabs", {"owid": owid})
+    hit = [p for p in (r.get("prefabs") or []) if p.get("name") == s or p.get("uuid") == s]
+    if not hit:
+        hit = [p for p in (r.get("prefabs") or []) if s.lower() in str(p.get("name") or "").lower()]
+    if len(hit) == 1:
+        return hit[0].get("uuid"), hit[0].get("name")
+    return None, hit
+
+
+async def cmd_modpack(b, args):
+    mc = getattr(args, "mp_cmd", None)
+    if not mc:
+        return {"ok": False, "error": "modpack 子命令: list / create / show / delete"}
+
+    if mc == "list":
+        lib = 1 if getattr(args, "lib", "all") == "map" else 2
+        txt = await b.lua(MODPACK_LIST_LUA % lua_lit(lib))
+        mods = [_mp_row(x) for x in txt.splitlines() if x.strip() and not x.startswith("ERR\t")]
+        return {"ok": True, "lib": "map" if lib == 1 else "all", "count": len(mods), "mods": mods}
+
+    if mc == "create":
+        uuids = []
+        for s in (args.prefab or []):
+            u, info = await _resolve_prefab_arg(b, args.owid, s)
+            if not u:
+                return {"ok": False, "stage": "resolve_prefab", "error": "找不到 prefab: %s" % s, "info": info}
+            uuids.append(u)
+        code = MODPACK_CREATE_LUA % (
+            lua_str(args.name), lua_str(getattr(args, "desc", "") or ""), lua_lit(uuids),
+            lua_lit(not getattr(args, "no_open_edit", False)),
+            lua_lit(bool(getattr(args, "open_resource", False))),
+            lua_lit(not getattr(args, "no_open_publish", False)),
+        )
+        txt = await b.lua(code)
+        kv = {}
+        for line in txt.splitlines():
+            if "\t" in line:
+                k, v = line.split("\t", 1)
+                kv.setdefault(k, []).append(v)
+            elif line.startswith("ERR"):
+                return {"ok": False, "stage": "createModForPlayer", "error": line}
+        uuid = (kv.get("UUID") or [""])[0]
+        if not uuid:
+            return {"ok": False, "stage": "createModForPlayer", "raw": txt[:1200]}
+        res = (kv.get("RES") or [""])[0]
+        modsize = (kv.get("MODSIZE") or ["-1"])[0]
+        return {"ok": True, "uuid": uuid, "name": args.name, "prefabs": uuids,
+                "mod_file": "data/ugc/mods/%s.mod" % uuid, "mod_size": int(modsize) if str(modsize).lstrip("-").isdigit() else modsize,
+                "res_list": [x for x in res.split(",") if x]}
+
+    if mc == "show":
+        txt = await b.lua(MODPACK_RESLIST_LUA % lua_lit(args.uuid))
+        if txt.startswith("ERR\t"):
+            return {"ok": False, "error": txt}
+        return {"ok": True, "uuid": args.uuid, "res_list": [x for x in txt.splitlines() if x.strip()]}
+
+    if mc == "delete":
+        txt = await b.lua(MODPACK_DELETE_LUA % lua_lit(args.uuid))
+        p = (txt or "").split("\t")
+        p += [""] * (4 - len(p))
+        # 磁盘清理走 Python 端（游戏内删除 API 对 .mod 无效）；文件可能还被游戏占用，重试几次
+        removed = {"mod_file": False, "work_dir": False}
+        abs_mod = p[2].strip() if len(p) > 2 else ""
+        abs_dir = p[3].strip() if len(p) > 3 else ""
+        for key, path, is_dir in (("mod_file", abs_mod, False), ("work_dir", abs_dir, True)):
+            if not path or not os.path.exists(path):
+                removed[key] = bool(path and not os.path.exists(path))
+                continue
+            for _ in range(5):
+                try:
+                    if is_dir:
+                        shutil.rmtree(path)
+                    else:
+                        os.remove(path)
+                    removed[key] = True
+                    break
+                except Exception:
+                    time.sleep(0.3)
+        disk_left = [x for x in (abs_mod, abs_dir) if x and os.path.exists(x)]
+        return {"ok": p[0] == "true" or not disk_left, "list_deleted": p[0] == "true",
+                "uuid": args.uuid, "deleted": p[0] if p else txt,
+                "mod_size_before": p[1] if len(p) > 1 else None,
+                "disk_removed": removed, "disk_left": disk_left}
+
+    return {"ok": False, "error": "未知 modpack 子命令: %s" % mc}
+
+
+# --------------------------------------------------------------------------- #
+# world —— minidive 世界真值数据通道（独立于 mwrc/11460，只要能连上游戏就行）
+# --------------------------------------------------------------------------- #
+def _box_coords(c0, c1):
+    x0, y0, z0 = c0
+    x1, y1, z1 = c1
+    ya, yb = max(0, min(y0, y1)), min(255, max(y0, y1))
+    return [(x, y, z)
+            for x in range(min(x0, x1), max(x0, x1) + 1)
+            for y in range(ya, yb + 1)
+            for z in range(min(z0, z1), max(z0, z1) + 1)]
+
+
+async def cmd_world(md, args):
+    wc = args.world_cmd
+    if wc == "info":
+        st = await md.status()
+        pos = await md.player_pos()
+        try:
+            wi = await md.world_info()
+        except Exception as exc:  # 只是附加信息，失败不致命
+            wi = {"error": str(exc)[:300]}
+        return {"ok": bool(st.get("game_connected")), "player": list(pos),
+                "world_token": st.get("world_token"), "journal_dir": st.get("journal_dir"),
+                "world_info": wi}
+
+    if wc == "get":
+        c = args.coords
+        if len(c) % 3:
+            return {"ok": False, "error": "坐标要成组: x y z [x y z ...]"}
+        pts = [(c[i], c[i + 1], c[i + 2]) for i in range(0, len(c), 3)]
+        r = await md.read(pts)
+        return {"ok": True, "world_token": r["world_token"], "blocks": r["blocks"]}
+
+    if wc == "box":
+        c = args.coords
+        pts = _box_coords(c[:3], c[3:])
+        if len(pts) > args.max:
+            return {"ok": False, "error": "区域太大: %d 格 > --max %d" % (len(pts), args.max)}
+        r = await md.read(pts)
+        hist = {}
+        for b in r["blocks"]:
+            k = (b["id"], b["data"])
+            hist[k] = hist.get(k, 0) + 1
+        total = len(r["blocks"])
+        air = hist.get((0, 0), 0)
+        sent = sum(n for (i, _d), n in hist.items() if i == 4095)
+        top = sorted(hist.items(), key=lambda kv: -kv[1])[:args.top]
+        return {"ok": True,
+                "size": [abs(c[3] - c[0]) + 1, min(255, max(c[1], c[4])) - max(0, min(c[1], c[4])) + 1, abs(c[5] - c[2]) + 1],
+                "total": total, "air": air, "unloaded_4095": sent, "non_air": total - air - sent,
+                "histogram": [{"id": k[0], "data": k[1], "count": n} for k, n in top],
+                "world_token": r["world_token"]}
+
+    if wc == "set":
+        x, y, z = args.coords
+        cur = await md.read([(x, y, z)])
+        token = cur["world_token"]
+        cell = cur["blocks"][0]
+        op = args.op or os.environ.get("MODGEN_OP") or new_op_id("modgen_set")
+        row = {"x": x, "y": y, "z": z, "id": args.id, "data": args.data,
+               "expected_id": cell["id"], "expected_data": cell["data"]}
+        res = await md.apply(op, token, [row])
+        back = (await md.read([(x, y, z)]))["blocks"][0]
+        ok = res.get("status") == "storage_verified" and back["id"] == args.id and back["data"] == args.data
+        return {"ok": ok, "op": op,
+                "before": {"id": cell["id"], "data": cell["data"]},
+                "after": {"id": back["id"], "data": back["data"]},
+                "apply": res}
+
+    if wc == "fill":
+        c = args.coords
+        pts = _box_coords(c[:3], c[3:])
+        r = await md.read(pts)
+        token = r["world_token"]
+        cells = r["blocks"]
+        unloaded = sum(1 for b in cells if b["id"] == 4095)
+        targets = [b for b in cells
+                   if b["id"] != 4095 and (args.replace or (b["id"] == 0 and b["data"] == 0))]
+        if args.dry_run:
+            return {"ok": True, "dry_run": True, "box": len(cells), "targets": len(targets),
+                    "unloaded_skipped": unloaded}
+        base_op = args.op or new_op_id("modgen_fill")
+        ops = []
+        for i in range(0, len(targets), 256):
+            batch = targets[i:i + 256]
+            op = base_op if len(targets) <= 256 else "%s_%d" % (base_op, i // 256 + 1)
+            rows = [{"x": b["x"], "y": b["y"], "z": b["z"], "id": args.id, "data": args.data,
+                     "expected_id": b["id"], "expected_data": b["data"]} for b in batch]
+            res = await md.apply(op, token, rows)
+            ops.append({"op": op, "cells": len(batch), "status": res.get("status")})
+        verified = 0
+        for i in range(0, len(targets), 512):
+            chunk = targets[i:i + 512]
+            back = await md.read([(b["x"], b["y"], b["z"]) for b in chunk])
+            verified += sum(1 for b in back["blocks"] if b["id"] == args.id and b["data"] == args.data)
+        return {"ok": verified == len(targets), "targets": len(targets), "verified": verified,
+                "unloaded_skipped": unloaded, "ops": ops}
+
+    if wc == "restore":
+        token = await md.token()
+        outs = []
+        for op in args.op:
+            rr = await md.restore(op, token)
+            outs.append({"op": op, "status": rr.get("status"), "written": rr.get("written_this_call")})
+        return {"ok": all(o["status"] == "restored_id_data" for o in outs), "results": outs}
+
+    return {"ok": False, "error": "未知 world 子命令: %r" % (wc,)}
+
+
+# --------------------------------------------------------------------------- #
+# io helpers / main
+# --------------------------------------------------------------------------- #
+def read_text(p):
+    with open(p, "r", encoding="utf-8-sig") as f:
+        return f.read()
+
+
+def write_text(p, s):
+    d = os.path.dirname(os.path.abspath(p))
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write(s)
+
+
+def add_out(p):
+    p.add_argument("--out", default=None, help="把结果 JSON 另存到文件")
+
+
+def add_run_args(p):
+    p.add_argument("--script", required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--display-name", default=None)
+    p.add_argument("--expect", action="append", default=None,
+                   help="期望出现在日志里的子串（可重复）。不给则“有任意输出”即通过")
+    p.add_argument("--owid", type=int, default=DEFAULT_OWID)
+    p.add_argument("--timeout", type=float, default=20.0)
+    p.add_argument("--keep-playing", action="store_true")
+    p.add_argument("--new", action="store_true", help="强制新建组件，不复用同名的")
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="modgen")
+    sub = ap.add_subparsers(dest="cmd")
+
+    add_out(sub.add_parser("state"))
+    add_out(sub.add_parser("list"))
+
+    ck = sub.add_parser("check")
+    ck.add_argument("--script", required=True)
+    add_out(ck)
+
+    for cmdname in ("run", "closed-loop"):
+        p = sub.add_parser(cmdname)
+        add_run_args(p)
+        add_out(p)
+
+    hl = sub.add_parser("heal")
+    add_run_args(hl)
+    hl.add_argument("--rounds", type=int, default=3)
+    hl.add_argument("--fixer", default=None,
+                    help='自动修复命令: <cmd> "<request.json>" "<out.lua>"（shell 执行）')
+    hl.add_argument("--workdir", default=None)
+    add_out(hl)
+
+    dl = sub.add_parser("delete")
+    dl.add_argument("--name", default=None)
+    dl.add_argument("--uiid", default=None)
+    add_out(dl)
+
+    at = sub.add_parser("attach")
+    at.add_argument("--name", default=None)
+    at.add_argument("--uiid", default=None)
+    add_out(at)
+
+    cl = sub.add_parser("cleanup")
+    cl.add_argument("--prefix", default="modgen_")
+    add_out(cl)
+
+    tg = sub.add_parser("trigger", help="触发器：spec JSON → 造块串链 → 保存 → 试玩 → 日志验证")
+    tg.add_argument("--spec", required=True, help="触发器 spec JSON（event/actions/expect）")
+    tg.add_argument("--uiid", default=None, help="触发器组件 uiid（默认取第一个 kind=trigger 的组件）")
+    tg.add_argument("--name", default=None, help="按 displayName 找触发器组件")
+    tg.add_argument("--expect", action="append", default=None, help="期望出现在日志里的子串（可重复；覆盖 spec.expect）")
+    tg.add_argument("--wait", type=float, default=3.0, help="进试玩后等多久再回编辑器读日志")
+    tg.add_argument("--skip-playtest", action="store_true")
+    add_out(tg)
+
+    bp = sub.add_parser("blueprint", help="官方蓝图目录：list / place（place_blueprint 放置建筑）")
+    bs = bp.add_subparsers(dest="bp_cmd")
+    bpl = bs.add_parser("list")
+    bpl.add_argument("--filter", default=None, help="按名称/key 子串过滤")
+    add_out(bpl)
+    bpp = bs.add_parser("place")
+    bpp.add_argument("--name", default=None)
+    bpp.add_argument("--key", default=None)
+    bpp.add_argument("--x", type=int, required=True)
+    bpp.add_argument("--y", type=int, required=True)
+    bpp.add_argument("--z", type=int, required=True)
+    bpp.add_argument("--rotate", type=int, default=None, help="旋转角度（整数，试 90/180）")
+    bpp.add_argument("--mirror", action="store_true")
+    bpp.add_argument("--replace-all", action="store_true")
+    bpp.add_argument("--type", default="official")
+    add_out(bpp)
+
+    pf = sub.add_parser("prefab", help="世界 prefab 库：--action list|tree|create|materials")
+    pf.add_argument("--action", default="list", choices=["list", "tree", "create", "materials"])
+    pf.add_argument("--uuid", default=None)
+    pf.add_argument("--owid", type=int, default=DEFAULT_OWID)
+    pf.add_argument("--name", default=None, help="create: prefab 名（默认 modgen_block）")
+    pf.add_argument("--material", default=None,
+                    help="create: 材质 8_s_xxx / 图片 uuid s_xxx / 图片名（如 图片4）")
+    pf.add_argument("--kind", default="model", help="create: block_kind model|basic")
+    pf.add_argument("--no-material", action="store_true", help="create: 不设材质（保留默认占位材质）")
+    pf.add_argument("--no-save", action="store_true", help="create: 不调 prefab_session save")
+    pf.add_argument("--filter", default=None, help="materials: 名称子串过滤")
+    add_out(pf)
+
+    add_out(sub.add_parser("shot", help="fgui shot 截屏（返回 PNG 路径）"))
+
+    tx = sub.add_parser("texture", help="贴图导入：import --png <128/256 PNG>（建自定义方块 prefab + 材质 + 保存）")
+    ts = tx.add_subparsers(dest="tex_cmd")
+    ti = ts.add_parser("import", help="资源库→自定义方块→材质→自定义→新建→填PNG→应用→保存")
+    ti.add_argument("--png", required=True, help="128x128 或 256x256 的 PNG 路径")
+    ti.add_argument("--owid", type=int, default=DEFAULT_OWID)
+    ti.add_argument("--no-save", action="store_true", help="不调 prefab_session save")
+    ti.add_argument("--keep-open", action="store_true", help="结束后不关预制体编辑器/资源库")
+    add_out(ti)
+
+    # ---- modpack: 模组包（.mod）创建/管理 ----
+    mp = sub.add_parser("modpack", help="模组包：list / create / show / delete（直调 modEditorToolInterface，不走 UI）")
+    mps = mp.add_subparsers(dest="mp_cmd")
+
+    mpl = mps.add_parser("list", help="列出模组库")
+    mpl.add_argument("--lib", default="all", choices=["all", "map"])
+    add_out(mpl)
+
+    mpc = mps.add_parser("create", help="用给定 prefab 建模组包 → data/ugc/mods/<uuid>.mod")
+    mpc.add_argument("--name", required=True)
+    mpc.add_argument("--desc", default="")
+    mpc.add_argument("--prefab", action="append", required=True, help="prefab uuid 或名字（可重复）")
+    mpc.add_argument("--owid", type=int, default=DEFAULT_OWID)
+    mpc.add_argument("--open-resource", action="store_true", help="完全开源（默认关）")
+    mpc.add_argument("--no-open-edit", action="store_true", help="关闭「开放编辑」（默认开）")
+    mpc.add_argument("--no-open-publish", action="store_true", help="关闭「跟随地图发布」（默认开）")
+    add_out(mpc)
+
+    mpsh = mps.add_parser("show")
+    mpsh.add_argument("--uuid", required=True)
+    add_out(mpsh)
+
+    mpd = mps.add_parser("delete")
+    mpd.add_argument("--uuid", required=True)
+    add_out(mpd)
+
+    # ---- world: minidive 世界真值数据通道 ----
+    wd = sub.add_parser("world", help="minidive 世界数据通道：info/get/box/set/fill/restore")
+    ws = wd.add_subparsers(dest="world_cmd")
+
+    add_out(ws.add_parser("info", help="玩家坐标 + 世界 token + 世界信息"))
+
+    wg = ws.add_parser("get", help="读若干方块: x y z [x y z ...]")
+    wg.add_argument("coords", nargs="+", type=int, metavar="X|Y|Z")
+    add_out(wg)
+
+    wb = ws.add_parser("box", help="扫长方体区域并统计方块直方图（验证放置/蓝图是否落盘）")
+    wb.add_argument("coords", nargs=6, type=int, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"))
+    wb.add_argument("--max", type=int, default=4096)
+    wb.add_argument("--top", type=int, default=20)
+    add_out(wb)
+
+    wse = ws.add_parser("set", help="设一格方块: x y z id [--data D]（自动备份 journal，可 world restore 还原）")
+    wse.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
+    wse.add_argument("id", type=int)
+    wse.add_argument("--data", type=int, default=0)
+    wse.add_argument("--op", default=None)
+    add_out(wse)
+
+    wf = ws.add_parser("fill", help="填长方体区域（默认只填空气；--replace 覆盖全部）")
+    wf.add_argument("coords", nargs=6, type=int, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"))
+    wf.add_argument("id", type=int)
+    wf.add_argument("--data", type=int, default=0)
+    wf.add_argument("--replace", action="store_true")
+    wf.add_argument("--op", default=None)
+    wf.add_argument("--dry-run", action="store_true")
+    add_out(wf)
+
+    wr = ws.add_parser("restore", help="按 operation_id 还原（可多次 --op）")
+    wr.add_argument("--op", action="append", required=True)
+    add_out(wr)
+
+    return ap
+
+
+def _modgen_cmd(args):
+    c = getattr(args, "cmd", "") or ""
+    sub = (getattr(args, "mp_cmd", None) or getattr(args, "tex_cmd", None)
+           or getattr(args, "bp_cmd", None) or getattr(args, "world_cmd", None))
+    if sub:
+        return "%s %s" % (c, sub)
+    if c == "prefab":
+        return "prefab %s" % (getattr(args, "action", "") or "list")
+    return c
+
+
+def _modgen_summary(args, out):
+    """把一次 modgen 命令的结果压成一句人话（给终端 / 悬浮窗 / 时间线看）。"""
+    if not isinstance(out, dict):
+        return str(out)[:200]
+    c = getattr(args, "cmd", "") or ""
+    sub = (getattr(args, "mp_cmd", None) or getattr(args, "tex_cmd", None)
+           or getattr(args, "bp_cmd", None) or getattr(args, "world_cmd", None) or "")
+    if out.get("ok") is False or out.get("error"):
+        err = out.get("error") or out.get("message") or out.get("raw") or ""
+        stage = (" @%s" % out["stage"]) if out.get("stage") else ""
+        return "失败%s: %s" % (stage, str(err)[:220])
+
+    if c == "state":
+        return "编辑器=%s · 组件 %s 个" % ("是" if out.get("editor") else "否", out.get("count"))
+    if c == "list":
+        return "组件 %s 个" % out.get("count")
+    if c == "check":
+        return "脚本语法检查通过"
+    if c in ("run", "closed-loop"):
+        return "脚本 %s → %s" % (os.path.basename(str(getattr(args, "script", "") or "")),
+                                 "通过" if out.get("ok") else ("需要修复" if out.get("need_fix") else "未通过"))
+    if c == "heal":
+        return "自修 %s → %s%s" % (os.path.basename(str(getattr(args, "script", "") or "")),
+                                   "通过" if out.get("ok") else "未通过",
+                                   ("（%s 轮）" % out.get("rounds")) if out.get("rounds") else "")
+    if c == "delete":
+        return "删组件 %s" % (out.get("uiid") or getattr(args, "name", "") or "")
+    if c == "attach":
+        return "挂组件 %s 到世界节点" % (out.get("uiid") or "")
+    if c == "cleanup":
+        return "清理 %s 组件 %d 个，剩 %d" % (getattr(args, "prefix", ""), len(out.get("removed") or []), len(out.get("remaining") or []))
+    if c == "trigger":
+        return "触发器 spec=%s → %s" % (os.path.basename(str(getattr(args, "spec", "") or "")),
+                                        "通过" if out.get("ok") else "未通过")
+    if c == "blueprint":
+        if sub == "list":
+            return "蓝图库 %s 个" % (out.get("count") or len(out.get("blueprints") or []))
+        return "放蓝图 %s @ (%s,%s,%s) placed=%s" % (getattr(args, "name", None) or getattr(args, "key", ""),
+                                                    getattr(args, "x", "?"), getattr(args, "y", "?"), getattr(args, "z", "?"),
+                                                    out.get("placed"))
+    if c == "prefab":
+        a = getattr(args, "action", "") or ""
+        if a == "create":
+            return "建 prefab「%s」→ %s（%sB）" % (out.get("name") or getattr(args, "name", ""), out.get("uuid"),
+                                                 out.get("saved_bytes") or out.get("bytes") or "?")
+        if a == "materials":
+            return "可用图片材质 %d 个" % (out.get("total") or 0)
+        if a == "tree":
+            return "prefab 树 %s" % (getattr(args, "uuid", "") or "")
+        return "prefab %s 个" % (out.get("total") or len(out.get("prefabs") or []))
+    if c == "shot":
+        return "截图 → %s" % (out.get("path") or "")
+    if c == "texture":
+        return "贴图 %s → prefab %s%s" % (os.path.basename(str(getattr(args, "png", "") or "")),
+                                          out.get("prefab_uuid") or "?",
+                                          (", 材质 " + ",".join(out.get("materials") or [])) if out.get("materials") else "")
+    if c == "modpack":
+        if sub == "list":
+            return "模组库(%s) %s 个" % (out.get("lib"), out.get("count"))
+        if sub == "create":
+            return "建模组包「%s」→ %s（%sB，含 %d 项资源）" % (out.get("name"), out.get("uuid"), out.get("mod_size"), len(out.get("res_list") or []))
+        if sub == "show":
+            return "包 %s 资源: %s" % (out.get("uuid"), ", ".join(out.get("res_list") or []) or "(空)")
+        if sub == "delete":
+            return "删模组包 %s：列表=%s 磁盘=%s" % (out.get("uuid"), out.get("list_deleted"), out.get("disk_removed"))
+    if c == "world":
+        if sub == "info":
+            return "玩家 %s" % (out.get("player"),)
+        if sub == "get":
+            return "读 %d 格" % len(out.get("blocks") or [])
+        if sub == "box":
+            return "扫区域: %s" % json.dumps(out, ensure_ascii=False)[:160]
+        if sub == "set":
+            return "set %s ok=%s" % (" ".join(str(x) for x in (getattr(args, "coords", []) or [])[:4]), out.get("ok"))
+        if sub == "fill":
+            return "fill %s 格 → verified=%s" % (out.get("targets"), out.get("verified"))
+        if sub == "restore":
+            return "restore %d 个操作" % len(out.get("results") or [])
+    for k in ("uuid", "name", "path", "count", "total"):
+        if out.get(k) not in (None, ""):
+            return "%s=%s" % (k, str(out[k])[:120])
+    return json.dumps(out, ensure_ascii=False)[:160]
+
+
+async def main(argv):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        ap.print_help()
+        return 0
+
+    t0 = time.time()
+    try:
+        from actlog import log as _actlog
+    except Exception:
+        _actlog = None
+
+    try:
+        if args.cmd == "world":
+            # minidive 通道：不连 11460，直接开 minidive 的 stdio MCP 会话
+            if not getattr(args, "world_cmd", None):
+                ap.print_help()
+                return 0
+            from minidive_link import open_minidive
+            async with open_minidive() as md:
+                out = await cmd_world(md, args)
+        else:
+            async with streamablehttp_client(URL) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    b = Bridge(session)
+
+                    if args.cmd == "state":
+                        out = await cmd_state(b, args)
+                    elif args.cmd == "list":
+                        out = await cmd_list(b, args)
+                    elif args.cmd == "check":
+                        out = await cmd_check(b, args)
+                    elif args.cmd in ("run", "closed-loop"):
+                        out = await cmd_run(b, args)
+                    elif args.cmd == "heal":
+                        out = await cmd_heal(b, args)
+                    elif args.cmd == "delete":
+                        out = await cmd_delete(b, args)
+                    elif args.cmd == "attach":
+                        out = await cmd_attach(b, args)
+                    elif args.cmd == "cleanup":
+                        out = await cmd_cleanup(b, args)
+                    elif args.cmd == "trigger":
+                        out = await cmd_trigger(b, args)
+                    elif args.cmd == "blueprint":
+                        out = await cmd_blueprint(b, args)
+                    elif args.cmd == "prefab":
+                        out = await cmd_prefab(b, args)
+                    elif args.cmd == "shot":
+                        out = await cmd_shot(b, args)
+                    elif args.cmd == "texture":
+                        out = await cmd_texture(b, args)
+                    elif args.cmd == "modpack":
+                        out = await cmd_modpack(b, args)
+                    else:
+                        ap.print_help()
+                        return 0
+    except Exception as e:
+        if _actlog:
+            _actlog("modgen", argv, summary="异常: %s: %s" % (type(e).__name__, str(e)[:200]),
+                    ok=False, ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args),
+                    detail={"error": repr(e)})
+        raise
+
+    if _actlog:
+        try:
+            okv = out.get("ok") if isinstance(out, dict) and "ok" in out else (True if isinstance(out, dict) else None)
+            _actlog("modgen", argv, summary=_modgen_summary(args, out), ok=okv,
+                    ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args), detail=out)
+        except Exception:
+            pass
+
+    if getattr(args, "out", None):
+        write_text(args.out, json.dumps(out, ensure_ascii=False, indent=2))
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+    # exit code
+    if args.cmd in ("run", "closed-loop", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack"):
+        if out.get("ok"):
+            return 0
+        if out.get("need_fix"):
+            return 2
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main(sys.argv[1:])))

@@ -1,0 +1,10 @@
+{
+    "host":  "127.0.0.1",
+    "port":  11460,
+    "token":  "",
+    "allowed_hosts":  [
+
+                      ],
+    "allow_global_exec":  true,
+    "text":  "auto"
+}

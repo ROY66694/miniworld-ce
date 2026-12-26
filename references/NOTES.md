@@ -1,0 +1,867 @@
+# modgen 笔记（2026-12-25，v2）
+
+环境：迷你世界 1.61.0 / 开发3.0 / 世界 `modgen_test` (owid 83491291913127)
+链路：mwrc(11455) + miniworld-mcp(11460) → `mwrc/mw.py` CLI / `modgen/modgen.py`
+运行：`<mwrc-main>\.venv\Scripts\python.exe modgen\modgen.py <子命令> ...`
+
+## CLI 速查（modgen.py v2）
+
+```
+modgen.py state
+modgen.py list
+modgen.py check    --script F
+modgen.py run      --script F --name N [--display-name X] [--expect S ...] [--timeout 20]
+                   [--keep-playing] [--new] [--owid N] [--out FILE]
+modgen.py heal     --script F --name N [--expect S ...] [--rounds 3]
+                   [--fixer "<cmd>"] [--workdir DIR] [--out FILE]
+modgen.py delete   --name N | --uiid ID
+modgen.py cleanup  --prefix modgen_
+```
+
+退出码：run/heal → 0 通过；2 = heal 需要外部修复（看 `request_roundN.json`）；1 失败。
+
+### run 做什么（单次 run 实测 3.4 ~ 4.4 s）
+
+1. `CheckCmpCode` 静态检查（不碰世界）
+2. `WorldRuleMgr.isEditorMode` 判状态；不在编辑器就自动回编辑器
+3. 按 displayName 找已有组件 → **有则更新**（`component_code action=save check=true` → `create_component(uiid, attach_to_world=true)` 重挂），无则新建（`create_component(run_env=only_run)` + attach）
+4. `read_debug_log clear=true` 清缓存
+5. fgui 点 `runModel` → 轮询到 isEditorMode=false（最多 30s，8s 没进去会再点一次）
+6. 轮询 `read_debug_log(grep=display_name)` 直到：出现 error（立刻停）／expect 全中（再等 0.7s settle）／超时
+7. 自动 `ensure_editor` 回编辑器（`--keep-playing` 可跳过）
+
+### 诊断（diagnosis）
+
+| phase | 含义 | 关键字段 |
+|---|---|---|
+| `syntax` | CheckCmpCode / save check 失败 | message：`[string "CheckCmpCode"]:2: ')' expected near '<eof>'` 或 `脚本返回值不是表` |
+| `runtime` | 试玩期 Log Error | line（行号，指脚本代码 1-based）、message（如 `attempt to index local 't' (a nil value)`）、errors[]、hints[] |
+| `no_output` | 超时且没有任何该组件日志 | hints 提示检查 OnStart/runEnv/grep tag |
+| `expect_missing` | 有输出但 `--expect` 的子串没出现 | missing[]、got[] |
+| `not_in_editor` / `ui` / `playtest_not_started` | 界面/状态问题 | message |
+
+### heal（自修循环）
+
+- 不带 `--fixer`：跑一轮失败就退出码 2，并把请求写到 `heal_<name>/request_roundN.json`
+  （含 `code` / `diagnosis` / `log_messages` / `errors` / `steps` / `expects`）。
+  给 AI 或人看 → 改脚本 → 再跑 heal。
+- 带 `--fixer "cmd"`：失败后执行 `cmd "<request.json>" "<out.lua>"`，读 out.lua 当下一轮代码，
+  直到通过或 `--rounds` 用完。
+  - 内置示例 `demo_fixer.py`：把 diagnosis.line 那一行注释掉（机械式演示）。
+  - 每轮快照在 `heal_<name>/roundN.lua`、`roundN.fixed.lua`，最终代码 `final.lua`。
+
+## 关键机制（逆向 + 实测）
+
+1. **script 组件必须 `run_env="only_run"`（OnlyRun=1）**
+   - `ComponentRunEnv = { OnlyRun=1, OnlyEdit=2, RunAndEdit=3 }`
+   - `CmpIsNeedStart(key, true)`：OnlyRun→true（PreCmpStart/OnStart）；OnlyEdit→试玩里被 RemoveComponent；
+     RunAndEdit→false（不启动）。编辑器里反过来 `runEnv ~= OnlyEdit` 才算要启动。
+2. **脚本能用的生命周期回调 = OnStart + OnTick**；OnUpdate 只对 19 个原生 WorldRule* 组件注册。
+   模板：`openFnArgs = { OnStart = true, OnTick = true }`，实现 `OnStart()` / `OnTick(dt)`。
+3. **print / 运行时报错 → read_debug_log（ScriptLog DebugCache）**
+   - print 组 `cmp_name="system"`，条目 `level_name="print"`；
+   - 报错组 `cmp_name=<displayName>`，条目 `level_name="error"`（level=3），message 形如
+     `[(23:32:32.430)][color=#FF0000]Log Error:[/color]  objId:world_1 component:<name>/<uiid> [string "<uiid>"]:10: attempt to index local 't' (a nil value)\nstack traceback:\n`
+   - `read_debug_log` 的 `clear:true` → `ScriptLog:ClearRunData()`（每次 run 前清，避免旧错误误判）
+   - grep 是纯子串匹配 message（所以 print 里带 displayName 最稳）
+4. **CheckCmpCode**（`ComponentsMgr:CheckCmpCode(code)` → ok, res）
+   - 语法不行 → ok=false，res=`[string "CheckCmpCode"]:<n>: ...`
+   - 语法行但 `return` 的不是表 → ok=false，res=`脚本返回值不是表`
+   - **CheckCmpCode 是静态的**（只编译），运行时错误要进试玩才看得到
+5. **进/出试玩**
+   - 进：fgui `runModel`（编辑器 0/6/2）→ click
+   - 出：fgui `m2_EditorBackBtn`（试玩左下角）→ 打开暂停菜单 `InMapSetMain` →
+     fgui `m2_btn_editMap`（2/0/39，text=编辑地图）→ 回编辑器；实测有时直接 find/点 `m2_btn_editMap` 就能回
+   - 状态最可靠判据：global lua `UGCGetInst("WorldRuleMgr").isEditorMode`（true=编辑器 false=试玩）
+   - `fgui act op=click` 走 `InputProcessor:simulateClick`，用节点 ref，不动真鼠标
+6. **组件枚举**：global lua `wrm.objects[1].components` 的 key（`^c%d+` 的 uiid）→
+   `ComponentsMgr.scriptInfo[uiid]`：`displayName / runEnv / sourceType(101=ScriptDev) / isCanRemove`
+7. **卸载组件**（delete / cleanup）：
+   `ComponentsMgr:RemoveComponent(uiid)` → `o.components[uiid]=nil` → `wrm:OnSaveEditData()` →
+   `delete_asset(kind=resource, uuid=uiid, confirm=true)`（清资源索引，`resource_cleaned/map_cleaned`）
+8. **幂等更新（实测）**：按 displayName 撞到已有组件 → `component_code save(check=true)` 写新代码 →
+   `create_component(uiid, attach_to_world=true)` 重挂 → 下次试玩**吃到新代码**（v2 输出已验）
+9. 其它
+   - `create_trigger_component` 要求 `open_editor=true`（触发器资源需要 VisualCode 工程，未验证）
+   - `exec_lua mode=global` 需要 config 里 `allow_global_exec:true`（已开，备份 config.json.bak_20261225）
+   - 世界目录 `%APPDATA%\miniworddata110\data\w83491291913127\`（.uprefab/.script 是加密 zip，别直接改）
+
+## 文件
+
+- `modgen/modgen.py` — v2 CLI（state/list/check/run/heal/delete/cleanup）
+- `modgen/hello_template.lua` — 最小可运行模板
+- `modgen/hello_v2.lua` — 幂等更新测试用第 2 版
+- `modgen/demo_fixme.lua` / `demo_fixme_auto.lua` — 自修 demo（故意埋运行时错误）
+- `modgen/demo_fixer.py` — heal 的自动 fixer 示例（注释掉出错行）
+- `modgen/heal_<name>/` — heal 的 request / round / final 快照
+- `mwrc/mw.py`、`mwrc_inject/mcpq.py`、`fgui_click.py` — 底层/探测小工具
+
+## 触发器 / VisualCode 逆向记录（2026-12-25 晚，实测）
+
+**世界状态**：触发器组件 uiid `s77232693090197083279337`（displayName「世界组件1」），
+workspace `c179821377010003`（触发器组 1）；已挂世界（tm.components=20）。
+
+### 打开 / 关闭编辑器
+
+- 打开（重开）：
+  ```lua
+  GetInst("VisualCodeInterface"):OpenVisualCode({fromId=1, actorType=1003, sourceType=102,
+      uiid="s77232693090197083279337", callback=function() end})
+  ```
+  （参数来自 client.lua 的 OpenVisualCodeIfRequested；create_trigger_component 返回的 actorType=1003 / objType=3 / sourceType=102）
+- 关闭并保存：fgui 点 `0/11/6 closeBtn`（之后 tm 会 Close 清空：bValid=false, actorid=0）。
+- 重开后 tm 从磁盘 trigger.db 加载（bValid=true）。
+
+### fgui 深快照（关键坑）
+
+- `fgui snapshot` 默认 **max_depth=6** → 0/11 屏只有 310 个节点就"看不到"更深的东西。
+  传 `max_depth:14, max_nodes:9000` → 3205 节点完整（0/11/33 对话框内部才看得到）。
+- 工具：`C:\Users\Roy\mwrc_inject\tg_snap_deep.py <path前缀>`（深快照+过滤）、
+  `tg_act.py <op> <path|name:NAME> [text] [k=v]`（深快照后按 ref 动作）。
+- fgui 的按键是**独立 action**：`fgui {action:"key", key:"Return", via:"engine|lua|win_post_message"}`，
+  不是 act 的 op（act 传 key 会报 unknown parameter）。
+
+### 数据层（真源）
+
+- `VCBlockMgr`(bm)：`bm:ReadFile(path)` 解密读任意 .db（相对路径 `data/w83491291913127/...`）。
+  - `.../visualcode/actor/<tid>/workspace/c179821377010003/workspace.db` —— 明文 JSON：`topBlockDB`（画布上所有积木）、`arrange` 等
+  - `.../visualcode/actor/<tid>/trigger.db` —— `{triggerBlockDB, triggerReferMap, actorid, owid, uin, createTime, modifyTime}`
+  - `.../visualcode/actor/<tid>/actor.db` / `function.db` / `custommsg.db`
+  - 上级：`triggers/s772…trigger`（加密 zip：desc.json + <tid>.trigger）、`s772…_translate.db`、`visualcodeInfo.db`、`blockRefs.db`
+- `VCTriggerMgr`(tm) 方法（字节码还原签名）：
+  - `OnCreateTriggerBlock(self, workspaceId, block, triggerRefer)` → 往 `tm.triggerBlockDB[ws]` 插入一条
+    `{id=<新生成 v…>, referId=<workspace 里事件块 id>, type="EVENT", blockType=1, messages={{msg=...}},
+      nextStatement="Null", preStatement="Null", output=1038, leftorright=1}`；置 bDirty。**实测可用**
+  - `OnArgSetValue(self, workspaceId, blockid, argid, argvalue, value)` → 实测
+    `tm:OnArgSetValue(ws, blockId, argId, "文本", "文本")` 写入 `tm.triggerReferMap[ws][blockId][argId].value = 文本`；置 bDirty。
+  - `OnEventPlugToTrigger(self, workspaceId, eventBlockId, triggerBlockId, isPlug, referId, parentTriggerId)`（未实调）
+  - `Save(self)` → ToTable→Table2Json→UgcFileSystem:SaveFile(GetPath(), json)，实测把 triggerBlockDB+triggerReferMap 写进 trigger.db；
+    `SaveAndClose = Save + Close`；`Open` 时 Load。
+  - 其他：OnDeleteTriggerBlock(workspaceId, block)、OnDeleteWorkspace(workspaceId)、ConstructTriggerReferCfg、InitFromTable、ToTable
+- `VisualCodeInfoManager.m_ActorInfo[tid]`：保存后 `totalBlockCount=2, totalEventCount=1, workSpaces[cid].blockcount=2, eventcount=1`
+- `VisualCodeDataManager`(dm)：blockToolList 7 类（事件/条件/动作/取值/控制/变量/自定义），`dm:GetBlockDef(id)`；
+  积木 ID：事件 1020001「当游戏创建」、1020007「玩家进入游戏」…；动作 60300001「输出日志」(actionName=Trigger:PrintTag, args: 3114 field_dropdown 日志/聊天…、3115 input_dropdown 文本)、60303011「对玩家显示聊天框」、3010005「发送广播」等（全表 tg_probe28_out.txt 83KB）
+- workspace.db 里积木形态（UI 点出来的，含位置/参数）：
+  - event: `{ID:1020001, type:"EVENT", blockType:1, name:"EVENT", nextStatement:"Input", preStatement:"Null",
+     extraParam:{"1":"当游戏创建1"}, messages:[{msg:"当游戏创建"}], switch:true, x,y, id:"v179821458610004"}`
+  - action: `{ID:60300001, type:"ACTION", blockType:2, name:"ACTION", actionName:"Trigger:PrintTag",
+     messages:[{msg:"输出%1%2", args:[{paramid:3114,type:"field_dropdown",value:1,enumid:4140001,id:"v…007"},
+       {paramid:3115,type:"input_dropdown",checktype:"String",id:"v…008",parentId:"v…006"}]}], id:"v179821462310006"}`
+
+### UI 交互记录（fgui 路径）
+
+- 屏 `0/11` VisualCodeMainViewAutoGen；画布 `0/11/0/3 BlockRootNode`；积木卡 `0/11/0/3/{i}_{j}_v<id>`（GButton）
+- 左侧 7 个 tab：`0/11/19/4/{0..6}`；积木面板 `0/11/19/3`（`list_k/1_x_y` 项）；二级分类 `0/11/19/5`
+- 点事件 tab `0/11/19/4/0` → `0/11/19/3/1/0` = 当游戏创建 → 画布出现 `0/11/0/3/0`
+- 点动作 tab `0/11/19/4/2` → `0/11/19/3/1/0` = 输出日志 → 画布出现 `0/11/0/3/1`
+- 点「输出日志」的文本参数 `0/11/0/3/1/4 inputComboBoxIcon` → 弹 `0/11/33 UGCSelectorMainAutoGen`「字符输入」面板：
+  - 输入区 `0/11/33/1/2/9/0/1 inputField`（GTextInput, 738,120 375x528）
+  - 只有 `0/11/33/1/2/6 btnClose`；无确认按钮（btnSearch/btnClear 均隐藏）
+  - `fgui act op=set text=...` → notified=true（text_after 正确），但点 btnClose 后积木参数与 tm 都没写入 → **提交方式未解**
+  - fgui action=key Return (via engine) 无效
+
+### 试玩实测（截至本轮）
+
+- 保存（关编辑器）→ 试玩：read_debug_log 出现 1 条 `cmp_name="世界组件1"`、`funcid="raw"`、`script_type="unhandled"`、
+  `_raw_keys = [scripttype(string), v179821458610004_1020001(table), name(string)]`、entries=[] —— 运行时**认到了事件块**。
+  这条日志在试玩中读不到（6s 后读为 0 条），回到编辑器后才出现。
+- 再手调 OnCreateTriggerBlock + OnArgSetValue + tm:Save() 写进 trigger.db 后试玩：日志仍只有上面那条 raw，**没有 "modgen_hello" 文本输出**。
+- 待解：动作块(输出日志) 怎么串到事件块上（nextStatement 链？arrange.eventTopBlocks？triggerBlockDB 里再加 blockType=2 的条目？）、
+  「输出日志」到底往哪输出（debug log? 触发器调试面板 debugBtn？）、组装完整触发器后试玩验证。
+
+## 下一步
+
+- ② 触发器组件：解「动作块→事件块」串联 + 参数提交 → 试玩看到 输出日志 文本 → 封装 modgen trigger 子命令（生成/挂载/写块/保存/试玩/读结果/删除）
+- ③ prefab / `list_editor_catalog` 资源目录探测（建筑、结构）
+- ④ 贴图导入（create_asset 没有 image → 最大未知）与发布 UI 探查
+
+## 触发器数据层打通（2026-12-26 凌晨，实测）
+
+**结论：触发器可以 100% 数据层程序化生成**（造块→串链→写值→保存→试玩→日志验证），全程不用点 UI 搭积木。
+
+### 内存模型（真源，比磁盘重要）
+
+- `GetInst("VCWorkSpaceMgr")` —— **大写 S**（`VCWorkspaceMgr` 是 nil！）→ `.MainWorkspace`（简称 mw）。
+  - 只在 `OpenVisualCode` 后加载；**关屏后 mw 变空表**（blockDB 也没了）。
+  - 字段：`blockDB`（所有块+参数对象，含 metatable=VCBlock）、`topBlockDB`（**只有事件块**，id→块）、
+    `arrange{eventTopBlocks={evId}, normalTopBlocks={}, scale, alreadyArrange}`、`blockRootPosX/Y`、`x/y`、`sstype` 等。
+  - `wm.curParam.wsPath` = 当前 workspace.db 的相对路径（`data/w<owid>/...`，bm:ReadFile 直接读）。
+- **块对象必须是 VCBlock 类实例**（`getmetatable(块).__index` 有 `ToTable/InitFromTable/CopyMember/SetValue...`）。
+  裸 table 塞进 blockDB → `SaveMainWorkspace` 报 `VCBlock.lua:487: attempt to call method 'ToTable' (a nil value)`。
+- 造块三部曲（实测）：
+  ```lua
+  local cls = getmetatable(任取一个旧块).__index
+  local nb = cls:new(); nb.workspace = mw      -- workspace 必须先设，否则 InitFromTable 报 workspace=nil
+  nb:InitFromTable(tbl)                          -- tbl 从 dm:GetBlockDef(id) 拼（见下）
+  ```
+- `tbl` 组装规则（对比 UI 造出来的块 + def）：
+  - 公共：`ID, name(=def.name), type(=def.type), blockType(=def.blockType), Type(=def.Type), LeftRightSign=0,
+    switch=true, arrange={}, comments={}, extraParam={}, id=<newId>, x, y, messages=<实例化后的 messages>`
+  - EVENT：另加 `eventName=def.eventName, Icon=def.Icon, nextStatement=def.nextStatement("Input"),
+    preStatement=def.preStatement("Null"), extraParam={["1"]=def.UISetName}`（UISetName 形如「当游戏创建1」）
+  - ACTION：另加 `actionName=def.actionName`
+  - 参数（messages[i].args[j]）：`{id=<newId>, parentId=<块id>, type, leftorright=a.leftorright or 1, switch=true,
+    messages={}, arrange={}, comments={}, paramid, check[, checktype][, enumid][, valuetype]}`
+  - 参数值（**在 InitFromTable 之后**直接写实例字段）：`arg.value = v; arg.valuetype = ?`
+    - String → valuetype=1；number → 2；field_dropdown(enum) → 5（value 是**选项序号**，1=第一项，如 4140001→1=日志）
+  - InitFromTable 之后：`mw.blockDB[nb.id]=nb`，并把 `nb.messages[1].args` 每个 arg 也 `mw.blockDB[arg.id]=arg`。
+- 串联（实测）：`ev.nextBlock = a1; a1.nextBlock = a2; ...`（纯 nextBlock 单链）。
+  `mw.topBlockDB` 只放事件块；`mw.arrange.eventTopBlocks={evId}; alreadyArrange=true`。
+  不需要 preBlock、不需要改 tm；trigger.db 的 triggerReferMap 留空也行（tm:OnArgSetValue 写的不算数！真正生效的是
+  workspace 里 arg 对象的 value/valuetype）。
+- 保存：`wm:SaveMainWorkspace()`（内部 ToTable→SaveWorkspace→bm 加密写盘；返回 true）。
+  验证：`bm:ReadFile(wm.curParam.wsPath)` 搜 marker。另 `wm:MainWorkspaceGenCode()` **直接返回生成的 Lua 代码字符串**
+  （能看到每个 `Trigger:PrintTag(1, [=[...]=])` 是否都在，是快速自检利器）。
+- **编译缓存坑**：改完 mw→save→close→第一次试玩可能跑的是旧代码（实测 a2 第一次没跑，日志只 1 条）。
+  解法：`OpenVisualCode` 重开一次 → `SaveMainWorkspace()` → 点 `0/11/6 closeBtn` → 再试玩即可（之后都稳定 2 条）。
+- 读日志：trigger 的输出在 `read_debug_log` 里 `script_type="trigger"` 组，`entries[]` 是数组
+  （多条动作的输出都在同一 funcid 组的 entries 里）；**要回编辑器后**才读得到（试玩中读 0 条）。
+  entry 的 `message` 是模板「输出%1%2」，**实际文本在 `param`**（如 [1,"modgen_hello"]）。
+- 事件块登记（tm）：`tm.triggerBlockDB[ws]` 那条是 UI 建事件块时 `tm:OnCreateTriggerBlock(ws, block, nil)` 塞的；
+  运行时**没它也能跑**（本轮重建事件块换了 id、没动 tm，试玩照常输出）。trigger.db 只管编辑器展示。
+
+### 实测通过的两条链
+
+1. `1020001 当游戏创建` → `60300001 输出日志`（3114 下拉=1 日志；3115 String="modgen_hello"）
+   → 试玩日志 entries: `message=输出%1%2, param=[1,"modgen_hello"]` ✓
+2. 同事件 → print1 → `nextBlock` → **新造的** print2（def 60300001 → cls:new→InitFromTable，值为 "second_shot"）
+   → 日志 entries 两条：`[1,"modgen_hello"]`、`[1,"second_shot"]` ✓（MainWorkspaceGenCode 也验过两行都在）
+
+### 本轮用的探测脚本（mwrc_inject/）
+
+`tg_dumpmem.lua`（看 mw 加载状态）、`tg_chain.lua`（内存串链）、`tg_setarg.lua`（写 arg value）、
+`tg_addblock2.lua`（def→InitFromTable 造块+串链）、`tg_gencode.lua`（生成代码自检）、
+`tg_switch_test.lua`/`tg_switch_restore.lua`、`tg_cleanup_junk.lua`、`tg_probe37..55*.lua`。
+
+### modgen.py trigger 子命令（已封装，实测 exit 0）
+
+```
+python modgen.py trigger --spec specs/example_two_prints.json [--uiid s... | --name 世界组件1] [--expect 子串] [--wait 3] [--skip-playtest] [--out result.json]
+```
+
+- spec JSON：`{"event": {"id": 1020001, "args": {"paramid": 值}}, "actions": [{"id": 60300001, "args": {"3114": 1, "3115": "文本"}}], "expect": ["文本"]}`
+  - `args` 的 key 是**参数 paramid**（从 `dm:GetBlockDef(id).messages[1].args[j].paramid` 看），value 原样赋给 arg.value。
+  - 值类型：string → valuetype 1；number → 2（若 def 自带 valuetype 如枚举 5 则沿用）。
+- 流程（cmd_trigger）：关旧界面 → OpenVisualCode → **清空并重建全部块**（blockDB/topBlockDB/arrange）→ SaveMainWorkspace
+  → 关 → 重开 → `mw.modifyTime=os.time()` 再保存 → 关（冲刷编译缓存）→ 清日志 → 点 runModel → 等 isEditorMode=false
+  → sleep wait → ensure_editor → read_debug_log → 用 `entry_text`（message+param）匹配 expect。
+- 返回 JSON：`ok / uiid / build（event=… actions=… fileLen=… hasEventId=…）/ entered_playtest / log_count / log_texts / expects_missing / steps`。
+  退出码：0=ok，1=失败。
+- 实测：`build: OK event=v179822108752001 actions=v179822108752002,v179822108752005 fileLen=2211`，log_texts 两条命中。
+- 注意：重建后事件块 id 是新的（tm.triggerBlockDB 里旧 referId 不动也照跑）；`main` 里的 `modifyTime` 只是为了强制写一次不同内容。
+
+## ③ 蓝图 / prefab / 资源目录探测（2026-12-26 凌晨）
+
+### 新子命令（modgen.py）
+
+```
+modgen.py blueprint list [--filter 亭]           # list_blueprints → name/key/dim/type/dim_loaded
+modgen.py blueprint place --name 狗屋 --x 8 --y 80 --z 8 [--rotate N] [--mirror] [--replace-all] [--type official]
+modgen.py prefab [--action list|tree --uuid U] [--owid N]
+modgen.py shot                                    # fgui shot（inline=false）→ 返回 1280x720 PNG 路径
+```
+
+- `blueprint place` 内部自动轮询：**第一次调用通常 pending=true / placed=false**（该蓝图维度是占位符 dim 1×1×1，
+  这次调用的副作用是触发加载），加载后 dim 变真实尺寸（dim_loaded=true）→ **再调一次 → placed=true**。
+  CLI 里最多重试 12 次 × 1.5s。返回 `{ok, placed, tries[], name, key, dim, position}`。
+- 实测：`狗屋` dim 6×6×6 at (8,80,8) → placed；`银白路灯` dim 4×8×4 at (8,88,8) → 第 1 次 pending、第 2 次 placed ✓
+
+### 官方蓝图目录（list_blueprints）
+
+- 共 **106 个官方蓝图**（全部是 `blueprint_type=official`，key 形如 `bp6666_1683791921_0_`），
+  分类：中式（楼/塔/亭/围墙/拱桥/长廊/门楼/院落…）、水墨（山体/亭/廊/桥/楼/阁/墙…）、
+  欧式（别墅/教堂/殿堂/高塔/大门/围墙）、现代/童话（咖啡厅/灯塔/甜品店/科技大楼/信号塔/太空基地门…）、
+  花坛喷泉路灯等功能件、以及「滑动机械」「螺旋机械」。
+- 全量名单快照：`C:\Users\Roy\mwrc_inject\pb2\blueprints_all.json`（含 uuid/index/key/name/dim）。
+- 其它类型 `custom` / `varlib` / `res` 目前都是 0 条（没有自定义蓝图库）。
+- ⚠ 这个世界的区域文件只有 `data/w83491291913127/m0/x-1z-1.r … x0z1.r` 5 个（小地图）；
+  (300,70,300) 的放置调用照样返回 placed=true，但**可能越界没落盘** → 建议用界内坐标（0 附近）。
+- dim 占位符 `{1,1,1}` + `dim_placeholder:true` = 还没加载真实尺寸；加载一次后变真实 dim 并保留（同会话内）。
+
+### 验证手段的坑（记下来别再踩）
+
+- **global exec_lua 里没有 `Block` 全局**（nil）；`World:GetBlockId(x,y,z)` 在 global 上下文调用**没有返回值**（不是报错）。
+- **脚本组件（试玩）上下文里 `Block` 表存在**（44 个方法）：
+  `GetBlockID / IsAirBlock / IsSolidBlock / GetBlockData / GetBlockDefName / GetBlockDir / GetBlockSwitchStatus /
+   PlaceBlock / SetBlockAll / DestroyBlock / ReplaceBlock / PlaceBluePrint / LoadObsBluePrint / UnloadObsBluePrint /
+   CreateObsBluePrint / SaveBluePrintRegionData / GetBluePrintBlockInfo / BluePrintSaveAsNewId / ReplaceBluePrint …`
+  —— 这就是后面程序化造地形/放建筑的 API 基础。
+  但实测：`Block:GetBlockID` 恒返回 **4095**（`GetBlockDefName(4095)` 返回调侃串「游戏版本过低」= 哨兵值），
+  `Block:IsAirBlock` 恒 **false**（连 (300,70,300) 也是 false）→ **这俩 API 在 1.61 上不能拿来判空/验证**。
+  `Block:GetBlockData(8,80,8)=0`、`IsSolidBlock=true`（同样全场一致，没区分度）。
+- 所以「蓝图到底有没有落到世界里」目前**没有程序化硬证据**（响应 placed=true + 放置时存档 a0_1.a 有增长，
+  但区域文件尺寸没变）。留待后续用「进试玩走到坐标看画面」或 `World:GetRayBlock` 再确认。
+- `World` 表在 global 上下文有 461 个方法（GetBlockId/GetBlock/GetPlayerPosition/GetRayBlock/GetHostWorldId/
+  GetBiomeDef/GetChunk/AddChunk/… 以及 `World[".get"] / World[".set"]` 沙箱内部表），但多数调用没返回值。
+  `World:GetPlayerPosition()` 在编辑器里返回 nil（正常，编辑器没有玩家）。
+- `WorldRuleMgr` 简单字段只有 6 个：autoSaveTime / isEditorMode / isSafeMode / isSaveRunData /
+  isSkipMapCityConfig / resourceType —— **没有地图尺寸字段**。
+- `fgui {action:"shot", inline:false}` → 返回 `{path, width:1280, height:720, via:"snapshot_with_ui"}`，
+  图为 PNG，落在 `%APPDATA%\miniworddata110\data\http\fgui_<ts>_<n>.png`，可以直接 Read 看编辑器画面。
+  `modgen.py shot` 已封装。
+- `status` 工具需要 `detail` 参数（不传报 INVALID_PARAMS: detail required）。
+
+### prefab 库（与蓝图是两套东西）
+
+- `list_prefabs {owid}` → 世界 prefab 库 `data/w<owid>/scenetree/prefab`：modgen_test 里只有 1 个
+  `modgen_demo`（uuid `r7_7723223649222384551_9328`，nodecount 1，classType 0，source project）。
+- prefab 相关工具：`create_prefab`（source=empty|template|block|item|object|official|preset —— 从空/模板/
+  方块/道具/物体/官方拷贝/preset 新建 prefab）、`prefab_node` action=add|update|list|get、
+  `get_prefab_tree {uuid}`（正常序列化整棵树 JSON）、`get_prefab_dependencies {uuid}`、
+  `prefab_session` action=open|save|close|refresh|sync|open_editor。
+- 本轮只做了只读探测（list_prefabs / list_blueprints / place_blueprint），**没动 prefab 创建**——
+  所以 prefab 创建链路 = 未验证。
+
+### 本轮探测脚本（mwrc_inject/）
+
+`pb1.py`~`pb18_place.json`：蓝图/资源探测全过程；`modgen/probe_block.lua`：试玩读方块探针（已随组件删除）。
+探针组件 `modgen_probe_block` 已用 `modgen.py delete --name modgen_probe_block` 清掉，世界只剩触发器组件。
+
+## ④ 贴图导入 / 发布 UI（2026-12-26 凌晨，刚开始，未完成）
+
+已探到的（只读）：
+
+- `create_asset` 的 kind 只有 **skybox | filter | emitter | material | effect** —— **没有贴图/图片类**。
+  official_catalog 里 123 个工具**没有** create_texture / create_image / upload_image 之类。
+- 相关资源类工具：`list_resources`（世界资源列表）、`get_resource_info`、`delete_resource_asset`、
+  `accept_resources_by_prefix`、`list_map_resources`、`list_ui_images`（UI 图片目录）、`preset action=asset`、
+  `create_asset_from_preset`、`list_prefabs`… `create_asset_from_preset` 可能能造非 prefab 资源（未试）。
+- `list_resources {owid}` → modgen_test 世界共 **211 条**资源，条目字段：uuid / name / assetType（PREFAB、TRIGGER…）/
+  resType（16、21、60…）/ assetTypeId / firstClassify(Int) + firstClassifyString（实体、世界组件…）/
+  secondClassifyString / fileName / aliasIds / sourceIds / sources（ResourceDataMgr,UGCMapResource）/
+  resourceStatus / isOwner …。可作「这个世界里现在有什么资源」的总账。
+- 待做：贴图到底怎么进资源库（试 `preset list` / 编辑器 UI 的导入资源入口 / 直接写 world 目录的 custompic|ugcres + 索引）、
+  发布 UI 探查（编辑器菜单里 发布/上传 入口 + 需要的字段）。
+- 注意：本轮 probe 时在 (8,80,8) 放了 狗屋、(8,88,8) 放了 银白路灯（若真落地）→ 之后可考虑清掉或不管（测试世界）。
+
+### ④-A 贴图导入——**已打通**（2026-12-26 02:40，实测成功）
+
+**一句话：官方 MCP 没有贴图 API；唯一能走通的是「预制体编辑器 UI → 材质 → 自定义 → 新建 → 原生文件框 → 128/256 PNG → 命名 → 上传成功」。**
+
+实测步骤（世界 modgen_test，prefab `r0_7723310789813853095_9345`「自定义方块」）：
+1. 资源库 → 新增(`2/0/1/5`) → 创建资源(`4/5/5/0`) → 创建预制资源模板窗 `4/5 ResourceItemListWindowAutoGen`
+   （`8/m2_itemList`，item 0 = 自定义方块；`10 m2_confirmBtn` 确认=4/5/10；模板项 ref 会 STALE_REF，用 `fgui find text=` 现查）。
+   确认后 → 新建 prefab（classType 5, opened_in_ui=true）+ 自动打开**预制体编辑器**。
+2. 预制体编辑器属于 **FGUI_STRATA_PERMANENT** 的 `3/1 ComponentParamAutoGen`（不是 BACKGROUND！）：
+   - `3/1/5/3 level1`（5/3/9 content → 5/3/9/0 com_Model → 5/3/9/0/10 param_Model_model「立方体(1贴图)」、5/3/9/0/11 param_Model_materialGroup）
+   - 材质行可点按钮 `3/1/5/3/9/0/11/9/7`（GButton n14）→ 打开 `5/4 level2`（材质1）
+3. level2：`3/1/5/4/3/0/3 param_Model_materialGroup`（显示「默认材质」）→ 点 `3/1/5/4/3/0/3/4`(iconBtn) →
+   打开 **`3/2 UGCSelectorMainAutoGen`「方块材质」选择器**（3/2/1/2 main）。
+4. 选择器右侧分类 `3/2/1/2/11 typeList`：全部/地形/自然/建材/装饰/**自定义**(index 5, path 3/2/1/2/11/5)。
+   点「自定义」→ itemList `3/2/1/2/9/0/1` 里出现「**新建**」格子（`3/2/1/2/9/0/1/0`）。
+5. 点「新建」→ **弹 Windows 原生「打开」文件框**（#32770，属于 minigameapp，主窗标题变「打开」）。
+   ⚠ 原生模态框会把游戏主线程卡住 → MCP `fgui` 调用 10s 超时（TIMEOUT），随后 `CLIENT_DISCONNECTED: No game client connected`；
+   对话框关闭后 ~4s 桥接自动恢复（不用重启）。
+   → 用 **`C:\Users\Roy\mwrc_inject\pb79_dialog.ps1 -Mode fill -Text <png路径>`** 驱动：EnumWindows 找 pid 的 #32770 →
+   EnumChildWindows 找 `Edit`(文件名框) 与 `Button 打开(&O)` → `WM_SETTEXT` + `BM_CLICK`（不抢鼠标键盘）。
+   `-Mode dump` 可打印对话框控件树（pb79_dump.txt）。
+6. **格式校验**：只接受 **128×128 或 256×256** 的贴图。否则弹 `4/5 ResourceCommonBoxAutoGen`：
+   「上传失败,该文件格式不符合上传规则 请上传尺寸为128*128或256*256的贴图」，确认按钮 `4/5/1/9`。
+7. 合规 → 弹「导入图片」命名框（默认名「图片1」，可不动）→ 点 `text=确认` → toast「上传成功」→
+   自定义分类出现 tile「**图片1_1 审核中**」（tile 子节点 `picstatus_txt='审核中'`，`btnGear` 是管理入口）。
+8. 点该 tile → **材质立刻应用到材质1**（3D 预览方块变贴图）。
+   `get_prefab_tree` 回读：Model.materialGroup[0].value.material 从内置 `mat_79000203` → **`8_s_598885879341424641`**（__type__ Material）。
+   审核中也能在编辑器里用。
+9. `prefab_session {"action":"save","uuid":"..."}` → saved（last_saved_at 更新；bytes 5038）。
+
+**落盘线索**（上传时观察到的文件变化）：
+- `%APPDATA%\miniworddata110\sandbox\asset\upload\<sha256>`（3 个文件）
+- `data\w<owid>\resourceList.data` (+ .old)、`string\39_0.t` / `39_1.t`
+- `asset_cache\CloudAssets\a8\3008...`
+- prefab 缩略图 `ugc\scene\prefabs\block\<uuid>.png_`；prefab 本体 `…\<uuid>.uprefab` 是**加密 zip**（读不了）
+- 世界 `mods\…\behavior|resource` 包与用户 modpkg 的 manifest/behavior json **都是加密的**（读不了也写不了）→ 直接写文件不可行
+
+**不可行/未走通的路**（省得再试）：
+- 官方 MCP 118 工具：无 create_texture/upload_image；`create_asset` kind 只有 skybox|filter|emitter|material|effect。
+- `UgcAssetMgr:ImportTexture(path)`（userdata metatable 上有 ImportTexture/UploadTexture/SavePrefabIcon 等）返回 `true 0 0`，
+  但不产生任何文件 / 不进资源库 → 空壳，别用。
+- 全局 `CustomPicMgr`（userdata）只有 SetTextureFromPath/GenCustomThumbnail 等加载类函数，不是导入。
+- `GetUGCResourceDataMgrInst()` 返回的 ResourceDataMgr 是 Lua table（字段 uninst/datas/type 等），没细挖。
+
+**MCP 创建的 block prefab 结构（供程序化改材质参考）**：
+- `create_prefab {"source":"block","block_kind":"basic","name":"...","owid":83491291913127,"save":true,"validate":true}` →
+  uuid 形如 `r0_7723309230740724647_9340`，classType 5，1 节点 3 组件：
+  - `BlockEdit`（57 props：name/hardness/lightsrc…）
+  - `Model`：`model = newModel_11000122`；`materialGroup` = Array(itemtype 28) of CustomData{alpha, matTemplate, pureColor, material:"mat_79000203", color}
+  - `ItemEdit`（33 props：`icon`/`qualityIcon` 是 `Picture` 类型，空字符串）
+- 「自定义方块」模板 prefab（r0_7723310789813853095_9345）与 MCP 建的基本一致。
+
+**自动化提示**：整个贴图导入 = fgui 点击序列 + 1 次 Win32 文件框填路径。**点「新建」那一次 MCP 调用必然超时**（10s），
+要按「发 click → 等 2s → pb79 fill → 等 4~5s → 继续 fgui」的节奏来。游戏主窗标题可从「迷你世界」变「打开」再变回来，可作判断。
+
+### ④-B 发布 UI 探查——**地图发布表单已摸清**（2026-12-26 凌晨，未提交）
+
+**入口链路（大厅层 FGUI_STRATA_OUTMAP）**：
+1. 大厅 `1/0 NewArchiveLobbyMainAutoGen` → 「发布作品」`1/0/14 m2_uploadBtn`（guarded，confirm=true）
+2. → `1/0 CreationCenterMainAutoGen` 创作中心（左栏 tablist `1/0/6`：创作服务/数据中心/地图发布/模组发布/资源包发布）
+   作品列表 `5/2 CreationCenterWorksV2AutoGen`：tab `5/2/1 m2_tabList`（本地地图/游戏作品/地图作品）、`5/2/5 m2_mapList`。
+   本地地图卡片 `1/0/5/2/5/0` = modgen_test（owid 83491291913127）。卡片内：`.../0/12/0` GButton button1 **'发布'**（guarded）、
+   `.../0/11 btn_edit` 调试、`.../0/10 ctrl_group`。
+3. 点卡片发布 → **`1/1 ReleaseMapFirstTimeAutoGen`「选择发布类型」**：
+   `1/1/7 btn_game` 发布为游戏（联机大厅）；**`1/1/13 btn_archive` 发布为地图（沙盒工坊）**；`1/1/15 btn_close`。
+4. 地图含「重置和不可破坏的逻辑」时点 btn_archive → 弹 MessageBox（dialog stratum `4/2`）：
+   「检测到您的地图使用了重置和不可破坏的逻辑，建议您以游戏方式发布。」→ 右按钮 **`4/2/7 MessageBoxFrameRightBtn`「仍发布地图」**（confirm=true）。
+5. → **`1/1 ReleaseMapMainAutoGen`「地图发布」表单**（27 子节点）。
+
+**表单控件表**：
+
+| 字段 | path | 备注 |
+|---|---|---|
+| 地图名称 | `1/1/4/0/2` GTextInput input_mapname | 默认=地图名 modgen_test |
+| 地图类型 | `1/1/4/1/1` GButton combox_maptype（显示 创造模式）| 点开 → `1/1/24 comboComp` → `1/1/24/1` GList 3 项：`1/1/24/1/0` 玩法模式、`1/1/24/1/1` 冒险模式、`1/1/24/1/2` 创造模式（点 GButton 选中）|
+| 地图标签 | `1/1/4/2/1` btn_addmaptag「添加标签」 | → 弹 `1/2 ShareMapSelectTagAutoGen`「添加标签(0/7)」 |
+| 地图介绍 | `1/1/4/4/2` GRichTextField preview_mapdesc（显示）；`1/1/4/4/4` GGraph input_mapDescTouchObj（点击区）；`1/1/4/4/3` textlimit `0/1000` | 点击区 → 弹 `1/2 DescHtml5EditorAutoGen`「编辑描述」（`1/2/6` GWebView t_webView 1002x520）→ **本机一直空白**（webview 没加载）；`fgui act set` 改 preview 文本只改显示，textlimit 不变 0/1000 → **描述暂不可用**（可能非必填）|
+| 封面 | `1/1/3` compSetPics：`3/5 btn_changePic`（38x38 角标）、`3/3/0` 封面图、`3/3/1` 添加截图0/9 | 点 `1/1/3/5` → **原生「打开」文件框** → pb79 填 1280x640 png → 立刻替换封面（缩略图右上出现删除叉）。界面提示：*封面和截图尺寸1280x640，加载页尺寸1280x720 |
+| 添加截图 | `1/1/3/3/1` GButton「添加截图0/9」 | 未点（预计同原生文件框）|
+| 协议勾选 | `1/1/8 btn_agree` | 默认已勾（绿色勾）|
+| 发布 | `1/1/12 btn_release`「发布」 | guarded 需 confirm；**没点**（真实外发+审核）|
+| 关闭 | `1/1/18 btn_close` | 点了→直接回创作中心，无确认弹窗 |
+| 隐藏（首次）| `4/3` 参与赛事 maprace、`4/5` 地图话题 maptopic、`4/6` 更新设置 mapforce、`4/7` 价格 mapprice、`19` 发布官方模板、`20` 发布整合包、`21` btn_modpackTest | 二次发布/有资格才出现 |
+
+**标签弹窗 `1/2 ShareMapSelectTagAutoGen`**：
+- 标题 `m2_title` 格式「添加标签(n/7)」（**最多 7 个**）；`1/2/5` m2_selectedList = 已选列表
+- 自定义：`1/2/5/0` GButton text='自定义' → 显示 `1/2/6 m2_input`（默认 hidden；`6/1` GTextInput edit + `6/2 addBtn 添加`）
+- 标签池 `1/2/7 m2_tagPoolList`：分组 `7/0` 玩法、`7/1` IP题材、`7/2` 风格、`7/3` 知识；每组 `list`（如 `7/0/2`）一行一个 GComponent(text=标签名)；
+  **行内 `GGraph intemTouchObj`（path 末 /3）才是接收点击的节点**；GComponent 本身点不动
+- 实测：fgui find text=树屋 → `1/2/7/0/2/1/5` → 点 `1/2/7/0/2/1/5/3` → 标题变「添加标签(1/7)」→ 点 `1/2/4 m2_sureBtn` 确定 → 表单出现「树屋」按钮
+- 关闭 `1/2/1/3` m2_btn_close
+
+**本轮实测（未提交）**：名称 modgen_test、标签=树屋、封面=cover_test_1280x640.png（pb121_mkcover.py 从截图裁）、描述 set 无效、点关闭回创作中心。**没点发布**。
+
+**坑**：
+- 点 `1/1/3/5 btn_changePic` 弹原生「打开」框 → MCP 超时 + CLIENT_DISCONNECTED；关框后 ~4–9s 恢复，继续 pb30/pb_tree 即可。
+- 标签项 GComponent 直接点没反应 → 必须点内部 `intemTouchObj`。
+- 「地图介绍」= GWebView HTML5 编辑器，本机空白。待解：webview JS 桥 or 非必填。
+- 发布按钮 `1/1/12` 是 guarded action（'发布'），要 confirm=true；且是真外发，**用户拍板前不点**。
+
+**待探查（未走）**：`ModPackageMgrMainFrameAutoGen` 模组发布（`0/5 project_btn`、`0/9 my_create_mod_btn`、`0/12 publishBtn`）、左栏「模组发布」「资源包发布」两个 tab。
+
+## ⑤ minidive3.0mcp 原生桥接接入（2026-12-26 下午，实测）
+
+**minidive3.0mcp**：`D:\123\迷你\minidive3.0mcp-原生桥接完整版-20261221\minidive3.0mcp`
+（venv 已重建 = Py3.13；44 个 MCP 工具；stdio；原生注入、不走 LoadLibrary，和 mwrc 是两条独立通道）
+接入方式：**不动旧的 mwrc 链路**，新增一条并行通道 `modgen/minidive_link.py` + `modgen.py world ...` 子命令组。
+
+### 用法（用 mwrc-main 的 venv python 跑）
+
+```
+python modgen\modgen.py world info                       # 玩家坐标 + world_token + 世界信息
+python modgen\modgen.py world get 212 73 800             # 读一格（可多组 x y z）
+python modgen\modgen.py world box 210 71 798 214 75 802  # 扫区域直方图（≤ --max 4096 格）
+python modgen\modgen.py world set 212 74 800 104         # 放一格（自动 journal，返回 op）
+python modgen\modgen.py world fill 212 74 800 213 74 801 104 [--replace] [--dry-run]
+python modgen\modgen.py world restore --op OP            # 还原
+```
+
+**world 通道不依赖 mwrc(11455)/miniworld-mcp(11460)**，只要 minidive keeper 已 attach 到游戏进程就能用。
+（本机 11455/11460 目前没在监听 → 旧的 state/run/trigger 等命令要先把 mwrc 起起来才能用）
+
+### 实测（modgen_test，owid 83491291913127，player (212,72,800)，world_token af1c2810…c4a2）
+
+- `world info`：player=[212,72,800]，world_info=`OWID=83491291913127 map=0 mode=god:true creative:false...`
+- `world box 210 71 798 214 75 802`（5×5×5=125 格）：air 107 / 224 小草 11 / 100 泥土 6 / 150069 ×1
+- 写入闭环（`tools\minidive_write_test.py` 与 `modgen.py world set` 都验过）：
+  读 (212,73,800)=0 → `apply_block_batch` 写 104 岩石 → 读回 104 → `restore_block_batch` → 读回 0；
+  journal 状态 `verified` → `restored`（文件 `<minidive>\runtime\operations\<op_id>.json`）
+- `world fill` 4 格 → verified 4 → restore ok
+- 另外做过一次 --keep 视觉检查（`shot_wtest_kept.png`，当时游戏开着暂停菜单没看到方块；状态读回 104 是硬证据）
+
+### 边界 / 坑
+
+- **get_block_states 只对已加载区块有效**：未加载区块返回 `id=4095`（哨兵）。
+  实测玩家在 (212,72,800) 时读 (8,80,8) 的狗屋蓝图区 → 343/343 全是 4095 → **站远处无法验证**之前 `blueprint place` 是否落盘。
+  要验证得玩家走近（加载区块），或用 minidive 的 exec_lua 把玩家挪过去。
+- `apply_block_batch` 只保「基础形状」方块（`PRIMITIVE_TYPES` 里的 Type 且 `GravityEffect` 为空/0）；实体/容器/重力方块会被拒。
+- operation_id 规则 `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`；同一 op_id 还原后不能复用，要换新的。
+- world_token 绑定 游戏 pid + create_time + CurWorld 指针 + owid + map；换图/重启会变（当前 `af1c2810525ec143a74c38f8aa8ea84067cfd46ec2866719d7565e8a0164c4a2`）。
+- `get_player_pos` 返回**纯文本**「玩家坐标: (212, 72, 800)」（不是 JSON），`minidive_link.py` 里已用正则解析。
+- 同一游戏进程同一时间只允许一个 bridge 客户端（`runtime/bridge.lock`）；每次 CLI 调用是短命 server 进程，跑完即释放。
+  若同时开着 Codex 等 MCP 客户端会话可能冲突。
+
+### 目录 / 语义 / 图标工具（试玩结论）
+
+- 工具：`tools\minidive_mcp_call.py list|schema|call <tool> '<json>' [--save-images DIR] [--out FILE]`
+- `search_block_catalog keyword=石头` → 2 条（804 奇怪石头 / 390031 水墨白石头围栏）—— 目录按名称模糊查；基础石头是 104 岩石。
+- `get_block_spec 104`：`engine_metadata` 全量（Type=basic / GravityEffect / Directionable …）+ 几何证据状态。
+- `get_native_block_semantics 749`（铜薄板 slab）：state "5" → thickness_quarters=3 / attachment=bottom / nominal_y_extent=[0,0.75] / slab_contact。
+- `resolve_native_block_color #fce0e3` → id=681 data=10（concrete 家族，lua_batch_eligible）。
+- `resolve_native_block_state` 的 intent 必须恰好匹配一个基础状态（乱传 `axis_side` 会报 `Need exactly one nominal foundation state`）。
+- `get_visual_semantic_coverage`：provider_icons 3568 / definitions 3577 / mcp_catalog_ids 3450；
+  `get_native_semantic_coverage`：catalog_ids 3449、state_pairs 18683、primitive_batch_ids 1431、decorative_add_only_ids 80。
+- `get_block_icons queries=[104,749,1623,224]` → 4 张 PNG（64/64/128/64）落盘到 `tools\icons\`；
+  童话沙发 1623 的 `image_content_index=6`（对应 content 第 6 项）。单图标 64×64 起、包里的是 128×128。
+- 注意 `get_block_icon` 返回的图片是 **ID 级**图标，不区分 data 态，也不代表可写/朝向。
+
+### 本轮新增文件
+
+- `modgen/minidive_link.py` — minidive MCP stdio 连接层（`open_minidive()` / `MiniDive.read/apply/restore/player_pos/status`）
+- `tools/minidive_mcp_call.py` — 通用 CLI：list / schema / call（支持 --save-images / --out）
+- `tools/minidive_write_test.py` — 写入闭环验收脚本（--keep 可保留现场）
+- `tools/minidive_schemas.txt`、`tools/icons\`、`tools/minidive_write_test_report.json`
+
+## ⑥ 瞬移验证：blueprint place 到底落没落盘（2026-12-26 下午，实测）
+
+新工具 `tools\minidive_lua.py --code "..."`（可多条 `--code`，同一 attach 会话顺序执行）：走原生桥接直接 exec_lua，不写 bridge.lock → 是「MCP 里没有的能力」的逃生口。
+
+### 瞬移 API（实测）
+- `_G.CurMainPlayer:setPosition(x*100, y*100, z*100)`（cm，1 格 = 100）
+- `_G.CurMainPlayer:getPosition(0,0,0)` → cm 字符串
+- 当前 `UGCGetInst('WorldRuleMgr').isEditorMode` = **true**（现在在编辑器里，不是试玩）；编辑器里 get_player_pos 也有值。
+
+### 结论：凌晨 `blueprint place` 的 placed=true **没有落盘**
+- 把玩家瞬移到 (11,90,12)（cm 1100,9000,1200）→ 区块加载，读出来不再是 4095：
+  - `world box 8 79 8 14 96 14`（882 格）→ **全 air**
+  - `world box 0 68 0 20 100 20`（14553 格）→ **全 air**
+  - 锚点 (8,80,8) / (8,88,8) 读 0/0
+  - 该处地面在 y≈63 以下（(10,*,10) 柱：104 岩石 / 3 / 1 / 101 等 63 格非空气）
+- 瞬移把玩家挪回来 (21169,7279,80131) 后，原位置 (212,72,800) 仍是 224 小草 ✓；(8,80,8) 又变回 4095（区块卸载了）。
+- 瞬移时 `m0\*.r` / `*.chu` 被重写（13:28）→ 瞬移会触发区块加载/保存。
+- 解读：要么 place_blueprint 只是编辑器内存里的「假落盘」，要么那次会话的改动被 13:03 的重启丢了 —— 无法回溯区分。
+  → **以后判定蓝图/放置是否成功，以 `world box` 读数为准，不能信 placed=true。**
+- 备注：编辑器里站在 212,800 区域，m0 下只有原点附近 5 个 .r 文件；瞬移后仍只有这 5 个（说明 212,800 那片是模板基础地形，未修改就不单独存文件）。
+
+## ⑦ 复测：mwrc 重启后，`blueprint place` 是真落盘的（2026-12-26 13:32~13:34）
+
+### 重启 mwrc 踩的坑（已修）
+- `mwrc\start.ps1` 用 `Start-Process -WindowStyle Hidden -RedirectStandardOutput/Error` 起服务端 → 崩：
+  `prompt_toolkit.output.win32.NoConsoleScreenBufferError: No Windows console found`。
+  原因：stdout 被重定向但 stdin 还是控制台 → `Console.run()` 里 `sys.stdin.isatty()` 为 true → 去建 PromptSession。
+- 修复：**stdin 也重定向到空文件**（`-RedirectStandardInput $env:TEMP\mwrc_stdin_empty.txt`）→ isatty=false →
+  走 `stdin is not a terminal; console commands are disabled` 分支，服务端常驻。已改 `mwrc/start.ps1`（保持 UTF-8 BOM）。
+- 起服务端后 `mw.ps1 ping` 报 No game client connected → `C:\Users\Roy\mwrc_inject\InjectorAPC.exe 5336 MwrcLoader_mm.dll --alert`
+  → 日志 `payload ok` → ping 返回 `{"pong":"ok"}`。**和 minidive 共存正常**（minidive 是 lua_getfield detour，mwrc 是 lua_pcall IAT hook + 一次性 payload）。
+- 当前：mwrc server pid 10148（11455/11460 在线）；`state` → editor=true，组件只有「世界组件1」(trigger)。
+  11460 在线时 `world` 通道照旧可用（两条路同时通）。
+
+### 复测结果
+1. `modgen.py blueprint place --name 狗屋 --x 8 --y 80 --z 8` → 一次就 `placed=true`（dim 6×6×6），结果存 `tools\bp_place_retest.json`。
+2. 瞬移玩家到 (11,90,12) → `world box 8 79 8 14 96 14`（882 格）：
+   **non_air 84**（之前是 0）→ 671/5 ×24、667/13 ×20、671/3 ×16、672/0 ×14、667/0 ×10。
+3. 瞬移走（卸载区块）→ 再瞬移回来 → 重读：**还是 84 格**（区块卸载重载后仍在，说明至少本会话内已写进 region）。
+4. 截图 `tools\shot_doghouse.png`：玩家视角在 (10,90,12) 附近、视角朝上/水中，只拍到一个大绿方块，没拍到狗屋全景（视角问题，非证据）。
+5. 玩家已瞬移回原位 (21169,7279,80131)，确认坐标一致。
+
+### 结论
+- **`place_blueprint` 在 mwrc/11460 在线时是真的落盘**；凌晨那次 placed=true 却没落盘，最可能是那次会话没存盘/被 13:03 的重启丢了（无法回溯确认）。
+- 以后判定放置：`blueprint place` 完 → 瞬移玩家（`CurMainPlayer:setPosition`）到附近 → `world box` 读数为准。
+- 狗屋 (8,80,8) 现在还留在世界里（84 格）；银白路灯 (8,88,8) 之前没落盘，这次没重放。
+
+## ⑧ 贴图导入封装 teximport.py —— 端到端实测通过（2026-12-26 14:40，run7）
+
+`modgen.py texture import --png <128/256 PNG> --owid 83491291913127` → **ok=true / applied=true / saved=true，12.5s**
+新 prefab `r0_7723497625186196391_9403`，回读 `materials=['8_s_599066279808376833']`。
+
+### 全流程（一条命令自动跑完）
+1. 探针 `GetInst("SceneProjectMgr"):GetCurProject()` + `GetInst("SceneTreeInterface"):IsScenePrefab(p)`；若在 prefab 编辑态 → `GetInst("UGCCommon"):ExitPrefabEditScene(true)`（否则点「创建资源」会被 GetS(307282)「不可重复打开预制编辑界面」拦掉）。
+2. `m2_addResBtn` → 新增窗(m2_btnList) → 创建资源 → 模板窗(m2_itemList) → 自定义方块 → 确认 → 预制体编辑器(com_Model)。
+   - 新增窗 8s 不出 → `UGCCommon:OpenUI("ResourceButtonListWindow", "miniui/miniworld/ugc_resource", "ResourceButtonListWindowAutoGen", {createSource="top_add", windowType=1})` 兜底（联机 mp!=0 时「新增」被「联机时无法新增资源」拦）。
+   - 模板窗 15s 不出 → `ExitPrefabEditScene(true)` 后整段重试一次。
+3. param_Model_materialGroup 里最大可点按钮（9/7 行）→ level2 → **材质行 iconBtn** → UGCSelectorMain。
+4. typeList「自定义」→ 点父 GButton（find 命中的是 title 子文本 …/5/4，要 rsplit 拿 3/2/1/2/11/5）。
+5. 记 pre_tiles → 点「新建」格：click 用 `asyncio.create_task` 后台发（fgui 调用会被原生框阻塞），主协程 `asyncio.to_thread(_run_windialog)` 立刻填 PNG 路径。
+6. 命名框 ResourceCommonBox「导入图片」→ 点 `comfirm`。
+7. 等**新** tile 出现（名字不在 pre_tiles 里）→ 点它 → 关选择器 → `prefab_session save` → `get_prefab_tree` 回读 material（须 `8_s_` 开头）。
+
+### 本轮踩的坑 & 修法（都在 modgen/teximport.py）
+- **同分 iconBtn**：level1「模型」行(3/1/5/3/9/0/10/4) 和 level2「材质」行(3/1/5/4/3/0/3/4) 都有 iconBtn → `_pick_button` 打平选错（开成模型选择器）。修：按 name_path 含 `materialGroup` 过滤。
+- **「自定义」命中 title 非 GButton**：点它不稳 → cls 不是 GButton 就 rsplit 点父 GButton。
+- **python subprocess 里 "powershell" 解析成 pwsh 7**（报 usage）→ 固定绝对路径 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（teximport.PS_EXE）。
+- **点「新建」阻塞 180s**（Bridge 的 asyncio.wait_for(180) 要等超时）→ create_task + to_thread 后整条 12.5s。
+- **uuid 认错**：刚点完「确认」`list_prefabs` 还没注册新 prefab → newp 空 → 旧 fallback cand[0] 拿到最老的「自定义方块」9345（还把它 save/回读了）→ 改成轮询最多 10s 等新 uuid；再不行用 `opened_in_ui=true` 兜底；最后才同名 fallback。
+- **tile 认错**：`rows>=2` 早成立（有旧图）→ 没等新 tile 就点了旧的第一张（9378 拿到 9353 的材质）→ 记 pre_tiles，等“不在 pre_tiles 里的名字”出现再点（run7 选中 图片4 → 新 id）。
+- 「上传失败」检测用的 `_snap(b,"4",…)` 拿到别屏文本（屏编号 4 动态不唯一）→ 仅日志噪音；要修就用全局 `find text 上传失败`。
+- `ExitPrefabEditScene` 后 fgui 里 3/1 ComponentParam / com_Model 节点仍在 → 不能拿它们当“是否 prefab 态”判据（要用上面 Lua 探针）。
+- `_pick_button(want=...)` 前缀坑（继承）：text 以 want 开头但更长 -4（「创建资源」vs「创建资源包」）。
+
+### 实测 UI 结构（1280x811）
+- 新增窗 ResourceButtonListWindowAutoGen：m2_btnList(GList)、m2_closeBtn；项 5/0「创建资源」、5/1「从其它地图导入」。
+- 导入图片命名框 ResourceCommonBoxAutoGen：1/6 input_editor（默认名 图片N）、1/9 comfirm、1/8 cancel、1/7 close。
+- 自定义 tile 列表：3/2/1/2/9/0/1（0=新建，1..n=已导入图片，新的在前）；tile 文本在 /title。
+- 回读：Model.materialGroup[0].value.material = "8_s_…"（每导入一张新图分配新 id）。
+- 残留：资源库「自定义方块」现有 9353/9378/9403/9328/9304 等多个测试 prefab（未清理）。
+
+### 新增工具
+- tools/mwcall.py：通用调 11460/mcp 任意工具，例 `python tools/mwcall.py prefab_session '{"action":"save","uuid":"r0_xxx"}' --out x.json`。
+
+## ⑨ MCP 直建 prefab 链路实测通过（2026-12-26 下午）
+
+结论：**建带材质的自定义方块 prefab 可以完全不走 UI**（秒级，11460/mcp）。
+
+1. `create_prefab {"source":"block","block_kind":"model","name":"mcp_texblock","owid":83491291913127,"save":true}`
+   → uuid `r0_7723498608733707175_9408`，template_id=templateModelBlock，3 组件 = BlockEdit / Model / ItemEdit，
+   saved=true bytes=4963，validation ok；返回的 save_status 里 ready=false/cfgId=0（要再 save 一次）。
+2. `array_op {"action":"list","prefab_uuid":…,"node_path":"0","component_name":"Model","property_name":"materialGroup"}`
+   → items[1].value.material = "mat_79000203"（占位材质）；CustomData 成员：alpha / color / matTemplate / pureColor / material。
+3. `array_op {"action":"set_member",…,"index":1,"member_name":"material","value":"8_s_599066279808376833"}` → applied=true。
+4. `prefab_session {"action":"save","uuid":…}` → saved=true bytes=5009；save_status: ready=true / cfgId=400008 /
+   mod_def_ready=true / resource_data_ready=true / memory_ready=true。
+5. `get_prefab_tree` 回读 → 含 `8_s_599066279808376833` ✓。
+
+### 坑
+- array_op 必须带 node 定位（node_path:"0" = 根节点），否则 INVALID_PARAMS「Missing node_uuid (or node_path/node_index/node_name)」。
+- create_prefab 之后一定要 `prefab_session save` 一次（status 才 ready、cfgId 才分配）。
+
+### 资源名 ↔ 材质 id（list_resources）
+- 导入的图片资源：`name:"图片4"`（assetType 5 / firstClassifyString 图片 / secondClassify 自定义）→ `uuid: s_599066279808376833`；
+  **材质 id = `"8_" + uuid`** = `8_s_599066279808376833`。
+- `list_resources {owid}` 默认 returned=100（total=173，deduped=true）→ 要按过滤查（别以为只有 100 条）。
+
+### 分工
+- PNG → 新的图片资源（s_xxx）：**目前只有 UI 那条路**（材质选择器→自定义→新建→原生 #32770 文件框，见 ⑧）。
+- 「已有图片 → 新 prefab + 材质」：纯 MCP 秒级（create_prefab → array_op set_member → save → get_prefab_tree 验证）。
+- 本轮测试 prefab：`r0_7723498608733707175_9408`（mcp_texblock，材质=图片4）。
+
+## ⑩ modgen 接入 MCP 快路径：`prefab materials` / `prefab create`（2026-12-26 下午）
+
+新增（全在 modgen.py）：
+- `modgen.py prefab --action materials [--filter 图片]`
+  list_resources {assetType:5, limit:500} → 只留 uuid 以 s_ 开头的 → 每条 {name, uuid, material:"8_"+uuid}。
+- `modgen.py prefab --action create --name <N> --material <图片名|s_xxx|8_s_xxx> [--kind model|basic] [--no-material] [--no-save]`
+  _resolve_material → create_block_prefab：
+    create_prefab(source=block, block_kind, name, owid, save=true, validate=true) → uuid
+    → array_op(set_member, node_path=0, Model.materialGroup, index=1, member_name=material, value=材质)
+    → prefab_session save → get_prefab_tree 校验材质串。
+  实测：`--name modgen_mcp_block --material 图片4` → ok, uuid r0_7723501348922842023_9413, elapsed 0.35s,
+  saved=true 5021B, verified=true。（测完 delete_asset kind=prefab confirm=true 删掉，deleted=true / prefab_deleted=true）
+
+### 关键映射（实测）
+- list_resources {name:"图片4"} 返回 2 条：c_599066279808376833（客户端副本）+ s_599066279808376833（firstClassifyString=图片）。
+  **材质 id = "8_" + s_ 那份的 uuid**；c_ 那份不能当材质。
+- 图片资源 assetType=5 / firstClassify=13。图片1/2 的 s_ 名字带 _1 后缀：图片1_1 → 8_s_598885879341424641；图片2_1 → 8_s_599065516520546306。
+
+### create_asset kind=material 探底（不是贴图那条路）
+- create_asset {kind:"material", owid, name, material_kind:"block"} → 异步 pending(request_id)，
+  结果是一条 MATERIAL 资源（assetTypeId 21 / resType 29 / firstClassifyString 材质）uuid s_599070002127347715，
+  不是 8_s_ 那种图片材质，也没有设贴图文件的参数 → 对贴图导入无帮助。（探针已 delete_asset kind=resource 删掉）
+- 41 个工具里没有「从文件导入 PNG」的工具 → PNG→新图片资源仍只能走 UI（texture import 12.5s 那条）。
+
+### 残留清理
+- 删了 6 个无名「自定义方块」测试 prefab（9345/9304/9328/9353/9378/9403），delete_asset kind=prefab confirm=true → deleted / prefab_deleted 都 true。
+- 世界 modgen_test 现存 prefab：r0_…_9340 modgen_texblock、r0_…_9408 mcp_texblock、r7_…_9328 modgen_demo。
+- 顺手删了探针 prefab r0_7723501348922842023_9413 与探针材质 s_599070002127347715。
+
+## ⑪ 模组发布/上传链路探查（2026-12-26 傍晚，未提交）
+
+### 入口（编辑器内，不用去大厅）
+- 编辑器工具栏「模组」按钮 → `SceneEditorMainFrameToolNode:OnModMgrBtnClick` →
+  `SceneEditorUIInterface:HotFixMvcClass("ModPackageMgrMainFrame"); SceneEditorUIInterface:OpenModManageFrame(1)`
+- exec_lua global 可直接调（**SceneEditorUIInterface 是全局表；GetInst("SceneEditorUIInterface") 返回 nil**）：
+  `SceneEditorUIInterface:HotFixMvcClass("ModPackageMgrMainFrame") SceneEditorUIInterface:OpenModManageFrame(1)`
+  → 屏幕 2/1 ModPackageMgrMainFrame（ModPackageMgrMainFrameAutoGen），FGUI_STRATA_INMAP。
+- where 参数：0=创建世界, 1=编辑器工具栏, 2=地图卡片/地图设置, 3=大厅, 4=地图设置
+- 误触记录：编辑器 `0/6/15/7/0 btn_back 返回` 只是弹出背包/资源库（ResourceFrame 2/0），人还在编辑器（isEditorMode 仍 true）。
+
+### 模组管理界面（屏幕 2/1，相对路径）
+- `0/12 publishBtn`「发布模组」—— guarded（文本含"发布"→ fgui click 报 CONFIRM_REQUIRED，要带 confirm=true）
+- `1/9 add_btn`「+ 创建模组」→ `SceneEditorUIInterface:OpenModCreateFrame(2)`（ModCreateFrame）
+- `1/10 manage_btn`「管理」；`1/8 close_btn`；`1/11 searchbar`
+- `0/5 project_btn`「项目」；`0/8 all_mod_btn` 全部；`0/9 my_create_mod_btn` 我创建的；`0/10 buy_mod_btn` 购买下载
+- `1/4 topTabList` 全部/已导入/已下载/未下载/可更新；`1/5 empty_tip`「去导入模组」；`1/7 list` 模组卡列表（空态 hid）
+
+### 发布模组 → 选资源
+- 点 `2/1/0/12` → `CreationCenterInterface:OpenUploadResGoodsSelectorView(RTYPE.PLUGINPACKAGE,{framestrata,framelevel})`
+  → 屏幕 2/2 UploadResGoodsSelector（tab「模组」）
+- 列表 `2/2/21 m2_pluginPackViewList` 现有 4 个模组包：
+  `21/0` 豆包测试模组（更新 2026-12-20）｜`21/1` Roy小优化（已发布，2026-07-06）｜`21/2` 手电筒（2026-03-21）｜`21/3` 丧尸
+- 点 `21/i` 选中 → 点 `2/2/2 m2_btnSure`「确认」 → `OpenCreateResGoodsView` → 打开 `UploadResGoodsPluginPack`（屏幕 2/2 复用）
+
+### 模组发布表单（UploadResGoodsPluginPackAutoGen，屏幕 2/2，相对路径）
+| 字段 | 路径 |
+| 资源版本 V1.0 | `3/0` m2_comSelRes（`3/0/4` m2_btnUpResVer 可更新、`3/0/3` m2_btnCancelUpResVer 撤销）|
+| 名称 | `3/1/2` m2_inputName（默认=模组名）|
+| 简介 | `3/2/2` m2_previewDesc 显示 / `3/2/4` m2_descTouchObj 点击区（HTML5 编辑器）/ `3/2/3` m2_limitDesc「19/1000」|
+| 标签 | `3/3/2` m2_btnAddTag「添加标签」|
+| 价格 | `3/4/1` m2_comboxPrice（默认 免费）|
+| 同意协议 | `4` m2_btnAgree（**默认未勾**）|
+| 发布 | `6` m2_btnRelease「发布」（guarded，需 confirm）|
+| 封面/截图 | `7/0` CompPluginPackSetPicsAutoGen：`7/0/2` m2_btnChangeCover 换封面；`7/0/5` m2_customPicList（封面图 + 截图1/9）|
+
+### 最后一公里（没点）
+- `UploadResGoodsPluginPackCtrl:DoUploadLogic()` 校验（协议勾选 → 名称/简介非空 → 敏感词 → 价格 → 标签 → 封面条件）→
+  `DoCreateGoodsLogic(viewParam)` → `GetInst("NewResourceDataService"):ReqCreateGoods(callBack, nil, resids, price_type, price, rtype, tags, name, desc_H5, thumb_urls, sale, price_ad, price_before_discount, discount_hours)`
+- **真实外发 + 审核，本轮没点。**
+- 界面右下角配额：上传 1.4MB/100GB，上传数 29。
+
+### 相关 Lua 入口（写自动化时用）
+- `SceneEditorUIInterface:OpenModManageFrame(where)` / `OpenModCreateFrame(where)`
+- `CreationCenterInterface:OpenUploadResGoodsSelectorView(PLUGINPACKAGE)`
+- `NewResourceDataService:ReqCreateGoods(...)`（最终提交）
+- `UGCMapResourceUpload:UpdateResouceListV3(...)`（地图资源上传队列，另一条线）
+- 关界面：`GetInst("MiniUIManager"):CloseUI("UploadResGoodsPluginPackAutoGen")` / `"UploadResGoodsSelectorAutoGen"` / `"ModPackageMgrMainFrameAutoGen"`
+- 资源上传状态：list_resources 里已导入图片 `uploadVersion 10 / resourceStatus 91` → 导入时已上传（toast 上传成功）
+
+## ⑫ 模组包创建/管理链路：`modgen.py modpack`（2026-12-26 晚，实测通过）
+
+一句话：**不点向导，直调 `modEditorToolInterface:createModForPlayer` 一步出 `.mod` 包**，已封装 4 个子命令。
+
+### 向导（ModCreateFrame）是什么样
+- 入口：`SceneEditorUIInterface:OpenModCreateFrame(2)` → 屏幕 2/1 `ModCreateFrameAutoGen`（5 步）
+  1. 模组信息 `4/0 ModInfo`：Cover / NameInput 4/0/19 / DescInput 4/0/21 / CanEditSwitchBtn 4/0/22 / OpenSourceSwitchBtn 4/0/25 / OpenResourceSwitchBtn 4/0/28
+  2. 玩法规则 `4/1 WorldRule`
+  3. 预制资源 `4/2 PrefabManage`：AddResBtn 4/2/0「去新增资源」、ItemList 4/2/2、TypeList 4/2/3
+  4. 广播/变量 `4/3 VarLib`
+  5. 完成 → `GetInst("modEditorToolInterface"):createModForPlayer(assetList, varsList, worldRuleInfo, descInfo)`
+- 第 5 步完成还会发 `SceneEditorMsgHandler:dispatcher(Package_Mod_Finish, uuid, 1, true)`；编辑态保存用 `saveMapModForPlayer(modId, assetList, varsList, worldRuleInfo, descInfo, assetsRemovedList, isVerifiedOwner)`。
+- `ModCreateFrameCtrl._childNode.modInfoNode:GetData()` 给的就是 descInfo 模板：`{uin, clientVer=81408, authorName, createTime, modDesc, iconUrl, openEdit, openMapPublish, openResource, modName}`（默认 openEdit=true, openMapPublish=true, openResource=false）
+- varsList 默认 `{ {},{},{} }`；worldRule 默认 `{}`。
+
+### 直调配方（实测有效）
+- `assetList` = 按 firstClassify 分组：`{ [i] = { firstClassifyID = rd.firstClassify, classifyStr = rd.firstClassifyString, [1..n] = rd } }`
+  rd 来自 `UGCGetInst("ResourceDataMgr"):GetResDataByuuid(uuid)`（prefab 的 firstClassify=1、assetType=7）。
+- descInfo：`{ uin=AccountManager:getUin(), clientVer=GetClientInfo():GetClientVersion(), authorName=AccountManager:getNickName(), createTime=os.time(), modDesc, iconUrl="", openEdit, openMapPublish, openResource, modName }`
+- 返回 uuid；之后 `GetInst("ModPacksDataManager"):ReloadModPackData()` → ALLLIB（modPacksData[2]）里就能看到。
+
+### ⚠ 最大的坑：本版本 `gFunc_copyWritePathFileOrDir` 拷文件只建空目录
+- 第一次 create 出来的 .mod 里 `prefabs/block/<id>.uprefab/` 是**空目录**（正常应是文件 ~2KB）。世界里的 prefab 存储 `data/w.../ugc/scene/prefabs/block/<id>.uprefab` 是加密 zip（正常旁边带 `<id>.uprefab_temp/` 解包目录；MCP 建的没有 _temp）。
+- create 内部 `CopyPrefabAndResource2Mod → CopyOnePrefabOrResource2Mod → CopyResourcePackagePath → gFunc_copyWritePathFileOrDir(src, dst)` 对**任何文件**都只建空目录返回 false（换绝对路径也一样）；对目录源才正常。
+- 试过无效：`gFunc_copyFileFromPkgToStdio/2`、`gFunc_copyPkgFileToWritePath`、`gFunc_ToPkgFullPath` 都没用。
+- **唯一能用的是 `gFunc_copyPkgFile(src, dst)`**（返回 true，自动建父目录，真的复制出文件）。
+- 解法：调 `createModForPlayer` 前临时替换全局（modgen.py 的 MODPACK_CREATE_LUA 已内置）：
+  ```lua
+  local orig = gFunc_copyWritePathFileOrDir
+  gFunc_copyWritePathFileOrDir = function(src, dst)
+    local ok, r = pcall(gFunc_copyPkgFile, src, dst)
+    if ok and r then return true end
+    return orig(src, dst)
+  end
+  local uuid = GetInst("modEditorToolInterface"):createModForPlayer(assetList, {{},{},{}}, {}, desc)
+  gFunc_copyWritePathFileOrDir = orig
+  ```
+
+### .mod 包结构（zip，加密；只能列目录与大小）
+```
+prefabs/block/<r0_xxx>.uprefab      2185   ← 加补丁后才有内容
+logic/cfg/custommsg/custommsg.db     146
+logic/cfg/tag/tag.DB                  18
+mod_mainfest.json                    693
+```
+- 位置 `data/ugc/mods/<uuid>.mod`；同时残留工作目录 `data/ugc/mods/<uuid>/`（不自动删）；uploadInfo `<uuid>_text.json`（48B 加密）。
+- 列表 `modPacksData[1]`=MAPLIB、`[2]`=ALLLIB、`[3]`=资源包。
+
+### 删除
+- `ModPacksDataManager:DeleteMods` 无效；用 `ModPackEditorMgr:GetInstancePtr():DeleteModPack(0, uuid)` + `ModPackMgr:SaveModPackList(0)` + `ModPackMgr:LoadTotalMods()` + `GetInst("ModPacksDataManager"):ReloadModPackData()`。
+- **坑：`gFunc_deleteStdioFile` / `gFunc_deleteFileByFullPath` 对 .mod 都静默失败**（返回 nil、文件仍在）。
+- 所以 `modpack delete` 让 Lua 只删列表 + 用 `gFunc_ToPkgFullPath` 回读绝对路径，**文件/目录由 Python 端 os.remove / shutil.rmtree 清**（重试 5 次×0.3s）。返回含 `list_deleted` / `disk_removed` / `disk_left`。
+
+### CLI 用法（modgen.py）
+```
+modgen.py modpack list [--lib all|map]
+modgen.py modpack create --name NAME --prefab <uuid|名字> [--prefab ...] [--desc S] [--owid N]
+                         [--open-resource] [--no-open-edit] [--no-open-publish]
+modgen.py modpack show --uuid U
+modgen.py modpack delete --uuid U
+```
+实测：
+- `create --name modgen_cli_test --prefab modgen_texblock` → uuid 19e54d67-… mod_size 4234，zip 里 `prefabs/block/r0_..._9340.uprefab` = 2185B ✅
+- `show` → res_list 正确；`delete` → list_deleted=true、disk_removed 全 true、list count 回到 9 ✅
+- `create --name modgen_cli_test2 --prefab r0_7723309230740724647_9340`（uuid 形式）→ mod_size 4225 → delete → ok=true，left=0 ✅
+- prefab 参数：以 `r` 开头且含 `_` 当 uuid 直接过；否则 `list_prefabs` 按名字找（唯一才收）。
+
+### 现存
+- ALLLIB 共 9 个模组包；含 `modgen_ai_pack3`（uuid `8b9f61f8-36c2-4cbe-bd9a-a9d0ad55486c`，4249B，里面带 2185B prefab）；CLI 测试包已删净。
+- 源码：`decrypted\pc_game_script_src\luascript\ugc\utils\modeditortool\modeditortoolinterface.lua`（189KB，含 3 个 NUL 字节，Read 前需剥离 → `%TEMP%\met_clean.lua`）；decrypted 版与运行版行号不一致。
+
+## ⑬ 操作日志：让「AI 干了什么」变成人话（终端摘要 / 置顶悬浮窗 / HTML 时间线，2026-12-26 15:39~15:45 实测）
+
+### 一览
+- 记录点：`modgen/actlog.py` → `log(tool, argv, summary, ok, ms, cmd, detail)` → 追加一行 JSON 到 `modgen/logs/actions.jsonl`
+- 埋点范围：`modgen.py` 全部子命令 + `tools/{lua,fgs,fgclick,mwcall,minidive_lua,minidive_mcp_call}.py`
+- 三种看板：
+  1. 终端：交互终端（stderr 是 tty）自动打一行摘要；管道/重定向时静默（不弄脏 stdout 的 JSON）
+  2. 悬浮窗：`tools\actlog_viewer.cmd` → `actlog_viewer.ps1`（PowerShell + WinForms，置顶不抢焦点）
+  3. 时间线：`python tools/actlog_report.py [--open] [--refresh 5] [--last 200]` → `modgen/logs/timeline.html`
+
+### actions.jsonl 一行结构
+```json
+{"ts": 1798270780.5, "time": "2026-12-26 15:39:40", "tool": "modgen", "cmd": "state",
+ "argv": ["state"], "summary": "编辑器=是 · 组件 1 个", "ok": true, "ms": 247, "detail": "{...json...}"}
+```
+- ok：true / false / null（命令没 ok 字段的按 true 记）；detail = 结果 JSON 前 4000 字符
+- 环境变量：`ACTLOG_OFF=1` 关记录；`ACTLOG_CONSOLE=1` 强制打摘要；`ACTLOG_FILE=...` 改文件
+
+### 摘要长什么样（`_modgen_summary` in modgen.py，各工具自己的 summary 在各脚本里）
+- state → `编辑器=是 · 组件 1 个`；list → `组件 1 个`
+- modpack list → `模组库(all) 9 个`；create → `建模组包「x」→ uuid（4249B，含 1 项资源）`；delete → `删模组包 uuid：列表=True 磁盘=...`
+- texture import → `贴图 xx.png → prefab r0_xxx, 材质 8_s_xxx`
+- prefab create → `建 prefab「x」→ uuid（xxxB）`；materials → `可用图片材质 N 个`
+- world info/get/box/set/fill/restore · blueprint place → `放蓝图 x @ (8,80,8) placed=True` · trigger · run/heal …
+- 失败 → `失败 @stage: 错误信息`
+- lua.py → `exec_lua 内联 return 1+1 (30B) → 2 {...}`；文件 → `exec_lua demo.lua (xxxB) → ...`
+- fgs.py → `界面列表: 22 个屏` / `find text 确认 → N 命中` / `快照 5/0 → count=40 trunc=False`
+- fgclick.py → `fgui click 4/4/5/0`（+ error 或「需要 confirm」提示）
+- mwcall.py → `调 MCP exec_lua({...}) → ok · { "returns": [ 4 ] }`
+- minidive_lua.py → `exec_lua 1 段 --code → code[0]→2`；minidive_mcp_call.py → `列 minidive 工具 含 bedrock`
+
+### 悬浮窗（tools/actlog_viewer.ps1）
+- PowerShell + WinForms 单进程；**已存为 UTF-8 BOM**（Windows PowerShell 5.1 读中文必须）
+- 无边框 `FormBorderStyle=None` · `TopMost=$true` · `ShowInTaskbar=$false` · `Opacity=0.92`
+- 不抢焦点：Shown 后 P/Invoke `SetWindowLong(hwnd, -20 /*GWL_EXSTYLE*/, ex -bor 0x08000000 /*WS_EX_NOACTIVATE*/)`
+  → 实测 `exstyle=0x08090008`、NOACTIVATE=True：用户点它也不会把前台焦点抢走，拖拽/右键照常
+- 拖动：标题栏或正文按住左键拖；双击标题栏 切换大小（560x330 ↔ 380x210）
+- 右键菜单：回到右下角 / 缩小·放大 / 清空显示（只清屏，不动文件）/ 退出
+- 轮询：Timer 700ms（FileShare.ReadWrite 读），内容签名变了才重绘；最多显示最后 16 条（`-MaxLines` 可调）
+- 颜色：OK 绿 · FAIL 红 · tool 蓝 · cmd 黄 · 时间/耗时灰
+- 单实例：`Local\Doubao_ActLogViewer` Mutex（第二次启动直接 exit 0）
+- 启动：`tools\actlog_viewer.cmd` 或 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\actlog_viewer.ps1`
+- 注意：本机 `powershell.exe` 实际被 PowerShellRedirect 转成了 pwsh 7（进程名是 pwsh.exe / pwsh-redirect.exe，找进程别只搜 powershell.exe）
+
+### HTML 时间线（tools/actlog_report.py，纯标准库）
+- `--last 500`（默认）· `--refresh N` 加 `<meta refresh>` · `--open` 默认浏览器打开 · `--out` 自定义
+- 深色主题 · 顶部统计 chips（条目 / OK / FAIL / 总耗时 / 时间范围）· 按日期分隔 · 每卡可展开 argv/detail · 右上搜索框纯前端过滤
+- 产物：`modgen/logs/timeline.html`
+
+### 实测记录
+- modgen state / list → jsonl 有行、summary 正确
+- tools/lua.py -e "return 1+1" → `exec_lua 内联 return 1+1 (30B) → 2 { "returns": [ 2 ] }`（246ms）
+- tools/fgs.py --screens → `界面列表: 22 个屏`（168ms）
+- tools/mwcall.py exec_lua … → ok（223ms）
+- tools/minidive_mcp_call.py list bedrock → `列 minidive 工具 含 bedrock`（5.8s：起 stdio server 慢）
+- tools/minidive_lua.py --code "return 1+1" → attached pid=13324 → code[0]→'2'（1ms）
+- 悬浮窗：截图确认显示在屏幕右下角；跑 `modgen.py list` 后 1.5s 内自动刷出 `15:44:46 [OK] modgen list 组件 1 个 (209ms)`，标题变「7 条」
+- timeline.html：7 条卡片、11KB、0 个未替换占位符
+
+### 坑
+- 终端摘要靠 `sys.stderr.isatty()`：AI 的 PowerShell 工具里 stdout/stderr 都被管道接走 → 不打；用户自己开终端跑才看得到
+- PowerShell 5.1 的 Get-Content / Select-String 默认按 ANSI 读无 BOM 文件 → 查 actions.jsonl 必须 `-Encoding utf8`
+- 含中文的 .ps1 必须 UTF-8 BOM，否则 5.1 乱码
+- `actlog.log()` 内部全 try/except 吞掉：日志模块坏了也不影响主流程
+- mwcall.py 起初把 json.loads 放在 try 外面，坏 JSON 不入日志 → 已把参数解析挪进 try
+
+## ⑭ 悬浮窗 v2：托盘图标 + 设置窗口（actlog_viewer.ps1，2026-12-26 15:50~15:57 实测）
+
+### 托盘图标（任务栏小图标，类似微信）
+- `System.Windows.Forms.NotifyIcon`，图标为脚本自绘 32x32 位图（深色圆 + 三条彩色日志线，`$script:TrayBmp` 保引用防 GC）
+- Tooltip：`AI 操作记录（左键显示/隐藏 · 右键菜单）`
+- 左键单击 → 切换悬浮窗显示/隐藏（`$ni.Add_MouseClick` 判断 `MouseButtons::Left`）
+- 右键菜单：`隐藏悬浮窗/显示悬浮窗`（文字随状态变）· `设置…` · `回到右下角` · 分隔 · `退出`
+- 显示/隐藏：P/Invoke `ShowWindow(hwnd, 0 /*SW_HIDE*/)` / `ShowWindow(hwnd, 4 /*SW_SHOWNOACTIVATE*/)`，脚本自维护 `$script:OverlayVisible`
+- 悬浮窗自己的右键菜单也扩充为：设置… / 隐藏到托盘 / 回到右下角 / 缩小·放大 / 清空显示 / 分隔 / 退出
+- Win11 默认把它折进「显示隐藏的图标」溢出面板里（要拖出来固定才会常驻任务栏）
+
+### 设置窗口（Open-Settings）
+- 单实例 `$script:SettingsForm`；无边框 FixedDialog，ClientSize 388x246，TopMost，浅灰底
+- 控件：轮询间隔(ms) 200~5000 步进 100（默认 700）· 最多显示条数 3~60（默认 16）· 不透明度 % 30~100（默认 92）· ☑悬浮窗始终置顶（默认开）
+- 按钮：应用 · 恢复默认 · 清空显示（只清屏不动文件）· 回到右下角 · 隐藏悬浮窗 · 关闭
+- 持久化 `modgen/logs/viewer_settings.json`：`{"intervalMs":700,"maxLines":16,"opacity":0.92,"topMost":true}`
+  - 启动顺序：内置默认 → 命令行参数（`-IntervalMs -MaxLines -Opacity -TopMost`）→ 文件覆盖 → clamp
+- 命令行 `-Settings`：启动就弹设置窗
+- 「应用」→ 写 `$script:Cfg` → Apply-Cfg（timer.Interval / form.Opacity / form.TopMost）→ Save-Cfg 写文件
+
+### ⚠ 大坑：PowerShell WinForms 事件处理器拿不到「函数局部变量」
+- 第一版把 `$numInterval/$numLines/$numOpacity/$chkTop/$sf` 定义在 `Open-Settings` 函数里，`$btn.Add_Click({...})` 引用它们
+- 实测点「应用」后 `$numInterval` 等全是 `$null` → `[int]$null`=0 → 写出 `{"intervalMs":0,"maxLines":0,"opacity":0.0,"topMost":false}`；`$sf.Close()` 变成对 $null 调用 → 「关闭」没反应
+- 修法：控件存 `$script:SCtl = @{Interval=..;Lines=..;Opacity=..;Top=..;ShowHide=..}`，处理器里 `$script:SCtl.Interval.Value`；关窗用 `$script:SettingsForm.Close()`
+- 脚本顶层（脚本作用域）的 handler 引用 `$form/$rtb/$ni/$timer` 等没问题——只有函数局部作用域会丢
+- 曾经写出坏的全 0 settings 文件要删掉，否则下次启动按 clamp 变成 200/3/0.3/false
+
+### 实测（UIA 自动化）
+- 托盘图标存在：Win11 溢出面板（`TopLevelWindowForOverflowXamlIsland`）UIA 后代里有 `AI 操作记录（左键显示/隐藏 · 右键菜单）` ✓
+- 设置窗：点「应用」→ 文件 `700/16/0.92/true` ✓；改「最多显示条数」=10 → 应用 → maxLines=10 ✓；「恢复默认」+应用 → 16 ✓；「关闭」→ 窗消失、悬浮窗还在 ✓
+- 托盘左键点击切换：UIA Invoke 连点 4 次 → visible `False→True→False→True→False` 全部按预期 ✓（一次首轮点击在面板刚开时被吞，之后稳定）
+- 最终状态：悬浮窗显示在右下角（8 条），设置窗已关，viewer 进程存活（2 个：pwsh-redirect + pwsh）
+
+### UIA 自动化坑（测托盘用）
+- `[UIA]::RootElement` 的后代里同一个名字会有 3 个元素：ToolTip / Text(TextBlock) / Button(SystemTray.NormalButton)
+  → **必须按 `ControlType -eq Button` 过滤**再 `GetCurrentPattern(InvokePattern)`，否则抛 `Unsupported Pattern`
+- P/Invoke 的 `FindWindow($null, '标题')` 在 PowerShell 里 `$null` 会变空串导致找不到 → 用 `EnumWindows` + `GetWindowText` 找 hwnd
+- 外部直接 `ShowWindow(hwnd,4)` 能把窗显示出来，但不会改脚本里的 `$script:OverlayVisible`（测试自己搞出来的状态错位，正常用托盘/菜单不会）
