@@ -1388,6 +1388,61 @@ async def _ui_open_tree(b, uiid):
     return None, note
 
 
+# ---- 缺口 2~7 的补全脚本（global-Lua 直调 UIEditorResolver / UIEditorModel，实测见 NOTES ⑰）----
+UI_ANCHOR_LUA = r'''
+local R = require("luascript.ugc.mcp.tools.UIEditorResolver")
+local ok, model = pcall(R.ResolveModelFresh, %s)
+if not ok or not model then return "ERR\tNO_MODEL\t" .. tostring(model) end
+local node = R.FindNode(model, %s)
+if not node then return "ERR\tNO_NODE" end
+local out = {}
+local function try(label, fn) local ok2, err = pcall(fn) out[#out + 1] = label .. "=" .. tostring(ok2) .. (ok2 and "" or (":" .. tostring(err))) end
+%s
+return table.concat(out, " | ")
+'''
+
+UI_OPT_LUA = r'''
+local R = require("luascript.ugc.mcp.tools.UIEditorResolver")
+local ok, model = pcall(R.ResolveModelFresh, %s)
+if not ok or not model then return "ERR\tNO_MODEL\t" .. tostring(model) end
+local out = {}
+local function try(label, fn) local ok2, err = pcall(fn) out[#out + 1] = label .. "=" .. tostring(ok2) .. (ok2 and "" or (":" .. tostring(err))) end
+local function g(label, fn) local ok3, v = pcall(fn) out[#out + 1] = label .. "=" .. (ok3 and tostring(v) or "ERR") end
+%s
+%s
+return table.concat(out, " | ")
+'''
+
+UI_DUP_LUA = r'''
+local R = require("luascript.ugc.mcp.tools.UIEditorResolver")
+local ok, model = pcall(R.ResolveModelFresh, %s)
+if not ok or not model then return "ERR\tNO_MODEL\t" .. tostring(model) end
+local src = model:getNodeById(%s)
+if not src then return "ERR\tNO_NODE" end
+local okc, rc = pcall(model.CopyNodeInfoToPasteboard, model, %s)
+local pb = model.pasteboardInfo
+if type(pb) ~= "table" then return "ERR\tCOPY_FAILED\t" .. tostring(rc) end
+local state = nil
+for _, v in pairs(pb.nodeStates or {}) do state = v break end
+if state == nil then return "ERR\tNO_STATE" end
+local parentId = %s
+if parentId == "" then parentId = pb.parentId end
+local parent = model:getNodeById(parentId)
+if not parent then return "ERR\tNO_PARENT\t" .. tostring(parentId) end
+local before = {}
+for _, c in ipairs(parent.children or {}) do before[c.id] = true end
+local okp, errp = pcall(model.PasteNode, model, state, parentId)
+local newId = nil
+for _, c in ipairs(parent.children or {}) do if not before[c.id] then newId = c.id end end
+if not newId then return "ERR\tPASTE_FAILED\t" .. tostring(errp) end
+return "OK\t" .. tostring(newId) .. "\t" .. tostring(errp or "")
+'''
+
+
+def _flag_on(v):
+    return str(v).strip().lower() in ("1", "on", "true", "yes", "开")
+
+
 async def cmd_ui(b, args):
     act = args.ui_cmd or "list"
 
@@ -1515,6 +1570,109 @@ async def cmd_ui(b, args):
             return {"ok": False, "error": "ui delete 需要 --confirm（删 UI 工程不可恢复）"}
         r = await b.call("delete_asset", {"kind": "ui_project", "uuid": uiid, "confirm": True})
         return {"ok": True, "action": "delete", "result": r}
+
+    if act == "get":
+        if not args.node:
+            return {"ok": False, "error": "ui get 需要 --node"}
+        r = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": args.node})
+        return {"ok": True, "action": "get", "uiid": uiid, "node_id": args.node, "result": r}
+
+    if act == "del-node":
+        if not args.node:
+            return {"ok": False, "error": "ui del-node 需要 --node"}
+        if not args.confirm:
+            return {"ok": False, "error": "ui del-node 需要 --confirm（删节点不可恢复）"}
+        r = await b.call("delete_asset", {"kind": "ui_node", "uiid": uiid, "node_id": args.node, "confirm": True})
+        return {"ok": True, "action": "del-node", "uiid": uiid, "node_id": args.node, "result": r}
+
+    if act == "dup":
+        if not args.node:
+            return {"ok": False, "error": "ui dup 需要 --node"}
+        txt = await b.lua(UI_DUP_LUA % (lua_str(uiid), lua_str(args.node), lua_str(args.node), lua_str(args.to or "")))
+        if not isinstance(txt, str) or not txt.startswith("OK\t"):
+            return {"ok": False, "action": "dup", "error": "复制失败（需工程编辑器开着：先 ui open）", "raw": str(txt)[:500]}
+        parts = txt.split("\t")
+        new_id = parts[1].strip() if len(parts) > 1 else ""
+        paste_note = parts[2].strip() if len(parts) > 2 else ""
+        renamed = None
+        if args.name and new_id:
+            try:
+                await b.call("ui_set", {"target": "node", "uiid": uiid, "node_id": new_id, "props": {"name": args.name}})
+                renamed = args.name
+            except ToolError as e:
+                renamed = "ERR " + e.message[:160]
+        # PasteNode 只写了模型状态；save→close→open 重开工程，视图节点才会被重建并落盘
+        saved = reopened = None
+        try:
+            r = await b.call("ui_project", {"action": "save", "uiid": uiid})
+            saved = r.get("saved")
+            await b.call("ui_project", {"action": "close", "uiid": uiid})
+            r2 = await b.call("ui_project", {"action": "open_editor", "uiid": uiid})
+            reopened = r2.get("opened_editor") if r2.get("opened_editor") is not None else r2.get("opened")
+        except ToolError as e:
+            paste_note = (paste_note + " | reopen: " + e.message[:160]).strip(" |")
+        return {"ok": True, "action": "dup", "uiid": uiid, "source_node": args.node, "new_node_id": new_id,
+                "renamed": renamed, "saved": saved, "reopened": reopened, "paste_note": paste_note}
+
+    if act == "anchor":
+        if not args.node:
+            return {"ok": False, "error": "ui anchor 需要 --node"}
+        lines = []
+        if args.relation_h is not None:
+            lines.append('try("relationH(1,%d)", function() node:SetRelation(1, %d) end)' % (args.relation_h, args.relation_h))
+        if args.relation_v is not None:
+            lines.append('try("relationV(2,%d)", function() node:SetRelation(2, %d) end)' % (args.relation_v, args.relation_v))
+        if args.size_relation is not None:
+            lines.append('try("sizeRelation(%d)", function() node:SetSizeRelation(%d) end)' % (args.size_relation, args.size_relation))
+        if args.pivot_x is not None or args.pivot_y is not None:
+            px = 0.5 if args.pivot_x is None else args.pivot_x
+            py = 0.5 if args.pivot_y is None else args.pivot_y
+            lines.append('try("pivot(%s,%s)", function() node:SetNodePivot(%s, %s) end)' % (px, py, px, py))
+        for key, label, setter in (("pos_x_per", "posXIsPer", "SetPosXIsPer"), ("pos_y_per", "posYIsPer", "SetPosYIsPer"),
+                                    ("w_per", "widthIsPer", "SetWidthIsPer"), ("h_per", "heightIsPer", "SetHeightIsPer")):
+            v = getattr(args, key)
+            if v is not None:
+                lines.append('try("%s", function() node:%s(%s) end)' % (label, setter, lua_lit(_flag_on(v))))
+        if not lines:
+            return {"ok": False, "error": "ui anchor 至少给一个：--relation-h/--relation-v/--size-relation/--pivot-x/--pivot-y/--pos-x-per/--pos-y-per/--w-per/--h-per"}
+        txt = await b.lua(UI_ANCHOR_LUA % (lua_str(uiid), lua_str(args.node), "\n".join(lines)))
+        # 回读
+        attrs = {}
+        try:
+            g = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": args.node})
+            attrs = g.get("attrs") or (g.get("result") or {}).get("attrs") or {}
+        except ToolError:
+            pass
+        keys = ("relation", "sizeRelation", "pivotX", "pivotY", "posXIsPer", "posYIsPer", "widthIsPer", "heightIsPer")
+        return {"ok": isinstance(txt, str) and not txt.startswith("ERR") and "=false" not in txt,
+                "action": "anchor", "uiid": uiid, "node_id": args.node, "applied": txt,
+                "readback": {k: attrs.get(k) for k in keys if k in attrs}}
+
+    if act == "opt":
+        sets, gets = [], []
+        for key, setter, getter in (
+                ("open_show_mouse", "setOpenShowMouse", "getOpenShowMouse"),
+                ("open_other_close_me", "setOpenOherCloseMe", "getOpenOtherCloseMe"),
+                ("mask", "setMaskSwitch", "getMaskSwitch"),
+                ("mask_touch", "setMaskTouchSwitch", "getMaskTouchSwitch")):
+            v = getattr(args, key)
+            if v is not None:
+                sets.append('try("%s(%s)", function() model:%s(%s) end)' % (setter, _flag_on(v), setter, lua_lit(_flag_on(v))))
+                gets.append('g("%s", function() return model:%s() end)' % (getter, getter))
+        if args.level is not None:
+            sets.append('try("setLayerLevel(%d)", function() model:setLayerLevel(%d) end)' % (args.level, args.level))
+            gets.append('g("getLayerLevel", function() return model:getLayerLevel() end)')
+        if not sets:
+            return {"ok": False, "error": "ui opt 至少给一个：--open-show-mouse/--open-other-close-me/--mask/--mask-touch/--level"}
+        txt = await b.lua(UI_OPT_LUA % (lua_str(uiid), "\n".join(sets), "\n".join(gets)))
+        saved = None
+        try:
+            r = await b.call("ui_project", {"action": "save", "uiid": uiid})
+            saved = r.get("saved")
+        except ToolError as e:
+            saved = "ERR " + e.message[:160]
+        return {"ok": isinstance(txt, str) and not txt.startswith("ERR"), "action": "opt", "uiid": uiid,
+                "applied": txt, "saved": saved}
 
     return {"ok": False, "error": "未知 ui 子命令: %s" % act}
 
@@ -1654,15 +1812,30 @@ def _mp_row(line):
 
 
 async def _resolve_prefab_arg(b, owid, s):
-    """prefab 参数：uuid（含 _ 且以 r 开头）直接用；否则按名字在 list_prefabs 里找。"""
+    """prefab 参数：uuid（含 _ 且以 r 开头）直接用；UI 工程 uiid（纯数字-数字）也直接放行；
+    否则按名字在 list_prefabs 里找，再按名字在 ui_project list 里找。"""
+    import re as _re
     if s.startswith("r") and "_" in s and len(s) > 12:
         return s, None
+    if _re.match(r"^\d{8,}-\d+$", s):
+        return s, "ui_project"
     r = await b.call("list_prefabs", {"owid": owid})
     hit = [p for p in (r.get("prefabs") or []) if p.get("name") == s or p.get("uuid") == s]
     if not hit:
         hit = [p for p in (r.get("prefabs") or []) if s.lower() in str(p.get("name") or "").lower()]
     if len(hit) == 1:
         return hit[0].get("uuid"), hit[0].get("name")
+    if not hit:
+        # UI 工程（firstClassify=5 界面）也能进模组包：按工程名找
+        try:
+            up = await b.call("ui_project", {"action": "list", "include_templates": False})
+            uh = [p for p in (up.get("projects") or []) if p.get("name") == s or p.get("uiid") == s or p.get("uuid") == s]
+            if len(uh) == 1:
+                return (uh[0].get("uiid") or uh[0].get("uuid")), uh[0].get("name")
+            if uh:
+                return None, uh
+        except ToolError:
+            pass
     return None, hit
 
 
@@ -2044,7 +2217,7 @@ def build_parser():
     add_out(wr)
 
     # ---- ui: 自定义 UI 工程（CustomUI / UGC 3.0）----
-    ui = sub.add_parser("ui", help="自定义 UI：list/create/tree/add/set/setcomp/move/save/open/close/delete/templates/types/images")
+    ui = sub.add_parser("ui", help="自定义 UI：list/create/tree/add/set/setcomp/move/get/del-node/dup/anchor/opt/save/open/close/delete/templates/types/images")
     us = ui.add_subparsers(dest="ui_cmd")
 
     ul = us.add_parser("list", help="列出世界里的 UI 工程（uiid/name/nodecount）")
@@ -2105,6 +2278,50 @@ def build_parser():
     ud.add_argument("--confirm", action="store_true")
     add_out(ud)
 
+    ug = us.add_parser("get", help="读单节点全量属性（ui_node get，含 relation/sizeRelation/pivot/IsPer）")
+    ug.add_argument("--uiid", required=True)
+    ug.add_argument("--node", required=True)
+    add_out(ug)
+
+    udn = us.add_parser("del-node", help="删除一个 UI 节点（delete_asset kind=ui_node，需 --confirm）")
+    udn.add_argument("--uiid", required=True)
+    udn.add_argument("--node", required=True)
+    udn.add_argument("--confirm", action="store_true")
+    add_out(udn)
+
+    udp = us.add_parser("dup", help="复制节点子树（模型层 CopyNodeInfoToPasteboard+PasteNode；自动 save+重开刷新视图）")
+    udp.add_argument("--uiid", required=True)
+    udp.add_argument("--node", required=True, help="源节点 id（整棵子树一起复制）")
+    udp.add_argument("--to", default=None, help="新父节点 id（省略 = 跟原节点同父）")
+    udp.add_argument("--name", default=None, help="复制出来的新节点改名")
+    add_out(udp)
+
+    uan = us.add_parser("anchor", help="锚点/对齐/自适应：relation/sizeRelation/pivot/IsPer（global-Lua 直调 UIEditorNodeData setter）")
+    uan.add_argument("--uiid", required=True)
+    uan.add_argument("--node", required=True)
+    uan.add_argument("--relation-h", dest="relation_h", type=int, choices=[1, 2, 3], default=None,
+                     help="水平锚点：1=居中 2=左对齐 3=右对齐")
+    uan.add_argument("--relation-v", dest="relation_v", type=int, choices=[1, 2, 3], default=None,
+                     help="垂直锚点：1=居中 2=顶对齐 3=底对齐")
+    uan.add_argument("--size-relation", dest="size_relation", type=int, choices=[1, 2, 3], default=None,
+                     help="尺寸随谁变：1=双向 2=宽 3=高")
+    uan.add_argument("--pivot-x", dest="pivot_x", type=float, default=None)
+    uan.add_argument("--pivot-y", dest="pivot_y", type=float, default=None)
+    uan.add_argument("--pos-x-per", dest="pos_x_per", default=None, help="on/off：X 用百分比定位")
+    uan.add_argument("--pos-y-per", dest="pos_y_per", default=None, help="on/off：Y 用百分比定位")
+    uan.add_argument("--w-per", dest="w_per", default=None, help="on/off：宽度用百分比")
+    uan.add_argument("--h-per", dest="h_per", default=None, help="on/off：高度用百分比")
+    add_out(uan)
+
+    uo = us.add_parser("opt", help="工程级开关：openShowMouse/openOtherCloseMe/mask/maskTouch/level（UIEditorModel setter，改完自动 save）")
+    uo.add_argument("--uiid", required=True)
+    uo.add_argument("--open-show-mouse", dest="open_show_mouse", default=None, help="on/off：打开 UI 时显示鼠标（玩家能点按钮的前提）")
+    uo.add_argument("--open-other-close-me", dest="open_other_close_me", default=None, help="on/off")
+    uo.add_argument("--mask", default=None, help="on/off：遮罩")
+    uo.add_argument("--mask-touch", dest="mask_touch", default=None, help="on/off：遮罩是否吃点击")
+    uo.add_argument("--level", type=int, default=None, help="UI 层级（默认 1，越大越靠上）")
+    add_out(uo)
+
     add_out(us.add_parser("templates", help="列出内置模板名"))
     add_out(us.add_parser("types", help="列出 UI 元素类型名"))
 
@@ -2154,6 +2371,17 @@ def _modgen_summary(args, out):
         if sub in ("add", "set", "setcomp", "move"):
             r = out.get("result") or {}
             return "UI %s → nodecount=%s" % (sub, r.get("nodecount"))
+        if sub == "get":
+            return "UI 节点属性 %s" % getattr(args, "node", "")
+        if sub == "del-node":
+            return "UI 删节点 %s → removed=%s" % (getattr(args, "node", ""), (out.get("result") or {}).get("removed"))
+        if sub == "dup":
+            return "UI 复制 %s → 新节点 %s%s" % (getattr(args, "node", ""), out.get("new_node_id"),
+                                              ("（改名 %s）" % out.get("renamed")) if out.get("renamed") else "")
+        if sub == "anchor":
+            return "UI 锚点 %s → %s" % (getattr(args, "node", ""), str(out.get("applied"))[:140])
+        if sub == "opt":
+            return "UI 工程开关 → %s" % str(out.get("applied"))[:140]
         if sub == "save":
             return "UI 保存 %s saved=%s" % (getattr(args, "uiid", ""), out.get("saved"))
         if sub == "delete":

@@ -1041,3 +1041,108 @@ modgen.py ui delete --uiid U --confirm                       删工程（delete_
 
 - `modgen/modgen.py`：+ `cmd_ui` / `_ui_tree_lines` / `_ui_open_tree` / `UI_TEMPLATES` / `UI_TYPES` / `ui` argparse 子命令组 / dispatch / `_modgen_cmd`·`_modgen_summary` 分支
 - 同步到 `miniworld-ce\modgen\modgen.py`、`miniworld-ce\references\NOTES.md`、两份 SKILL.md、`miniworld-ce\README.md`
+
+## ⑰ UI 七缺口补全（自定义 UI 全链路：改节点 / 运行期 / 模组包 / 持久化）
+
+> 2026-12-26 第二轮「先不急着收尾，把那 7 个能力都补上」的实机结论。
+> 测试工程：`mcp_probe_g5`（uiid `7723553000199543719-9366`，模板 hud_status_panel）；世界 `83491291913127`。
+
+### 0. 七缺口结论总表
+
+| # | 缺口 | 状态 | 结论 |
+|---|------|------|------|
+| 1 | UI 工程 → 模组包/发布 | ✅ | `modgen modpack create --prefab <uiid>` 直接认 UI 工程（uiid 或工程名）→ 产出 `.mod`（`res_list=[uiid]`），`modpack show/delete` 正常 |
+| 2 | 按钮点击 → Lua 回调 | ⚠️ 半通 | 注册通（`AddTriggerEvent(TriggerEvent.UIButtonClick/UIBtnClick/UIButtonTouchBegin)` 均 ok），但 fgui `emit`/`click`/`hit` 三种模拟都不触发回调 → 原生触发通路未证实；详见 §2 |
+| 3 | 运行时动态改 UI 属性 | ✅ | `CustomUI:SetText/SetFontSize/SetColor/SetTexture/SetPosition/SetSize/SetAlpha/RotateElement/HideElement/ShowElement` 全部 true（fgui snapshot 核验 `_2` rect 变 240x32 text='RUNTIME-TEXT-OK'）；**`CustomUI:GetSize` 不存在**（脚本导出表里是 `getSize`） |
+| 4 | 自定义 UI 贴图导入 | ❌ | 走「资源中心-自定义图片」云上传（`ResourceCenterCustomPicMgrInterface:OnUploadPicForPicSelector(resClass, folderIndex)` / `ResourceDataManager:SelectUploadPicFile`），无本地文件→resId 的纯脚本通道；见 §4 |
+| 5 | 节点删除/复制/改名 | ✅ | 改名 `ui set props{name}`；删节点 `ui del-node --confirm`（`delete_asset kind=ui_node` → `{removed:true,nodecount}`）；复制 `ui dup`（`UIEditorModel:CopyNodeInfoToPasteboard` + `PasteNode`，见 §5） |
+| 6 | 锚点/对齐/多分辨率 | ✅ | `ui_set` **不支持** relation/IsPer；走 global-Lua 直调 `UIEditorNodeData:SetRelation(i,idx)/SetSizeRelation(n)/SetNodePivot(x,y)/Set{PosX,PosY,Width,Height}IsPer(bool)`，已封装 `ui anchor` |
+| 7 | 持久化回读 | ✅ | save → close → 重开 → 读树：改名/relation [2,2]/pivot/sizeRelation/angle/IsPer 全部保留，删掉的节点不再出现 |
+
+### 1. 缺口1：UI 工程 → 模组包（实测）
+
+```
+modgen.py modpack create --name mcp_probe_ui_mod2 --prefab 7723553000199543719-9366 --no-open-edit --no-open-publish
+→ ok=true uuid=31b8896f-73c8-4f06-a2fe-9a60ff830ba5 mod_size=15149 res_list=["7723553000199543719-9366"]
+modgen.py modpack show --uuid <uuid> → res_list=[uiid] ✅
+modgen.py modpack delete --uuid <uuid> → ok（已清掉两个测试包）
+```
+- `_resolve_prefab_arg` 现在认三种：prefab uuid（`r..._...`）、UI 工程 uiid（`^\d{8,}-\d+$`）、UI 工程名（回退查 `ui_project list`）。
+- 底层仍是 `MODPACK_CREATE_LUA`（`createModForPlayer(assetList,{{},{},{}},{},desc)`），UI 工程的 `ResourceDataMgr` rd：`firstClassify=5 「界面」/secondClassify=150/folderIdx=150/uniqueID=RES_10122_<uiid>`。
+
+### 2. 缺口2：按钮点击回调（⚠️ 只做到「注册通」，触发未证实）
+
+- 运行时脚本（`modgen/probe_ui_rt.lua`，组件 `ui_rt2` uiid `c77235550918486168719369`）：
+  - `TriggerEvent.UIButtonClick = "UI.Button.NewClick"`、`TriggerEvent.UIBtnClick = "UI.Button.Click"`、`UIButtonTouchBegin = "UI.Button.TouchBegin"`
+  - `self:AddTriggerEvent(TriggerEvent.UIButtonClick, fn, "<nodeid>")` 与不传第三参都返回 ok（nil 错误）；
+  - `CustomUI` 表存在；`Player:OpenUIView(uin, uiid)` 返回 true。
+- 试过但**没有**触发 `CLICK_*` 日志的四条路：
+  1. `fgui act op=emit event=UIEventType_Click`（`dispatchEvent(13)`，返回 ok）→ 无回调；ClickItem/TouchBegin/TouchEnd 同样无
+  2. `fgui act op=click target=<btn>`（`InputProcessor:simulateClick`）→ 无回调
+  3. `fgui hit x y` → 命中被挡：先被 `groot/6` 的 `miniui.Window`（试玩工具条「开始试玩/重置地图」，全屏 touchable，invoke `hide` 可隐）挡住；隐掉后又被 `2/0 InMapSetMainAutoGen`（GComponent，没有 `hide` 方法）挡住 → **我们 UI 在 `FGUI_STRATA_BACKGROUND` 层（groot/0/4），游戏 HUD/InMapSet 都在它上面**
+  4. 关掉 openShowMouse 的问题：工程 `openShowMouse` 默认 **false** → `modgen ui opt --open-show-mouse on` 置 true（`UIEditorModel:setOpenShowMouse`）+ save；再试仍未触发
+- 结论/下一步：`UI.Button.NewClick` 的派发只在**真实原生输入**（或更高层的 CustomUI 管理器）里发生，Lua 侧 `dispatchEvent` 不产生 ScriptSupport 事件。要验证得靠：真鼠标点（需游戏窗口可见，本轮桌面截图里看不到游戏窗口）或把 UI 提到 `systemLevel/level`（`UIProjectSet.systemLevel` 4=背包上 / `level` 越大越上）后再试。命令已就位：`ui opt --level N`、`ui anchor`。**发布前请保守：按钮回调按「已注册，待真机确认」写。**
+
+### 3. 缺口3：运行期改 UI 属性（已封装成可用写法）
+
+```lua
+-- 试玩里的 UGC 脚本
+local uin = Player:GetHostUin()
+local ok = CustomUI:SetText(uin, UIID, NODE, "RUNTIME-TEXT-OK")
+CustomUI:SetPosition(uin, UIID, NODE, 30, 14)
+CustomUI:SetSize(uin, UIID, NODE, 240, 32)
+```
+- 全套：`SetText/SetFontSize/SetColor/SetTexture/SetPosition/SetSize/SetAlpha/RotateElement/HideElement/ShowElement/SetRelationPosition/SetRelationSize/SetLoaderModel*/SetProgressBar*/Smooth*/PlayElementAnim/CreateElement/CloneElement/ChangeParent`（`luascript/ugc/logic/api/customui.lua`，注意都是**小写开头**的字段名）。
+- 注意：`Player:GetHostUin()`（=1422646183）与 `OpenUIView` 的 objid 一致，不是 `GetLocalPlayerUin` 之类；`CustomUI:GetSize` 不存在。
+- 视觉核验：`fgui snapshot` 里节点名是生成的（`<uiid>_10` 之类），**不是**编辑器里起的 `btn_tap`；`name_path` 里有原 id 路径可对：`FGUI_STRATA_BACKGROUND/DeveloperUIRoot//<uiid>/<uiid>_1/<uiid>_10`。
+
+### 4. 缺口4：自定义 UI 贴图（没通，记下线索）
+
+- 自定义图片是资源中心「云端上传」条目：`ui/mobile/mvc/resource/resourcehelper/resourceservice.lua`
+  - `uploadedCustomPicList`、上限 50 张（`uploadCustomPicMaxLimit`）、总空间 52428800 B、`CUSTOM_PIC_TYPE`、`PUBLIC_LIB/MAP_LIB`
+  - 上传入口：`ResourceCenterCustomPicMgrInterface:OnUploadPicForPicSelector(resClass, folderIndex)`（UI 选择器 `uieditorpicselector/*` 调）、`ResourceDataManager:SelectUploadPicFile(callback)`（弹文件选择框）
+  - 上传成功回调才 `SetResourceID/AddUploadedCustomPic/SetFileStatus(filePath,91)`
+- `create_asset` 的 kind 只有 skybox|filter|emitter|material|effect；`list_editor_catalog ui_image` 只能读官方图库（1279 张）。→ **纯脚本无本地→resId 通道**；要么驱动图片选择器 UI（含系统文件对话框），要么之后逆向其网络协议。
+
+### 5. 缺口5：`ui get / ui del-node / ui dup`（都实测过）
+
+```
+modgen.py ui get      --uiid U --node N                  # ui_node get：attrs 全量（含 relation/sizeRelation/pivotX/posXIsPer…）
+modgen.py ui del-node --uiid U --node N --confirm        # delete_asset kind=ui_node → {removed:true,nodecount}
+modgen.py ui dup      --uiid U --node N [--to P] [--name 新名]
+```
+- `ui dup` 实现：global-Lua → `model:CopyNodeInfoToPasteboard(nodeId)` → `pb = model.pasteboardInfo` → 取 `pb.nodeStates` 里唯一 state → `model:PasteNode(state, parentId)`（parentId 省略用 `pb.parentId`）。
+  - PasteNode 会在结尾抛一个 `attempt to index field 'pComponentNode' (a nil value)`（UIEditorModel.lua:2510）——**节点已经建出来了**（模型树里 id+1、坐标为原节点 +20,+20），只是视图节点没建；所以 `ui dup` 随后自动 `save → close → open_editor`，重开时从磁盘态重建视图 → 树里能看到（实测 `_12 btn_tap_dup` 在，nodecount 10→11→12）。
+  - `--name` 用 `ui_set {name:...}` 改；删掉复制出来的节点后 nodecount 回落、树里消失。
+  - 注意 PasteNode 会**先**在 `pasteboardInfo.parentId` 填原父节点（复制的是原父），所以 `--to` 改父时直接传新父 id 即可（PasteNode 第二个参数）。
+- 坑：`ui_node add` 前必须 `ui open`（否则 `SESSION_UNAVAILABLE`）；`add` 会被 `WithNodeDefaults` 把 relation/sizeRelation/IsPer 强制回默认 → 这些只能事后 `ui anchor`。
+
+### 6. 缺口6：`ui anchor`（global-Lua 直调，已封装）
+
+```
+modgen.py ui anchor --uiid U --node N \
+   [--relation-h 1|2|3] [--relation-v 1|2|3] [--size-relation 1|2|3] \
+   [--pivot-x 0.5 --pivot-y 0.5] [--pos-x-per on|off] [--pos-y-per on|off] [--w-per on|off] [--h-per on|off]
+```
+- 值域（源码 `miniui/module/ugc/uieditor/base/uieditorfunction.lua:369-410`）：relation[1] 水平 1=Center_Center,2=Left_Left,3=Right_Right；relation[2] 垂直 1=Middle_Middle,2=Top_Top,3=Bottom_Bottom；sizeRelation 1=Size(双向),2=Width,3=Height。
+- 实测：`--relation-h 3 --relation-v 1 --size-relation 2 --pivot-x 0 --pivot-y 0 --pos-x-per on --w-per on` → 回读 `relation [3,1] / sizeRelation 2 / pivot 0,0 / posXIsPer true / widthIsPer true` ✅
+- 方法名：`node:SetRelation(i, idx)`、`node:SetSizeRelation(n)`、`node:SetNodePivot(x,y)`、`node:SetPosXIsPer(b)`、`node:SetPosYIsPer(b)`、`node:SetWidthIsPer(b)`、`node:SetHeightIsPer(b)`；入口 `local R=require("luascript.ugc.mcp.tools.UIEditorResolver"); local m=R.ResolveModelFresh(uiid); local node=R.FindNode(m, nodeid)`。
+
+### 7. 缺口7：持久化回读（实测）
+
+`ui save` → `ui close` → `ui tree`（自动 open_editor 兜底）→ nodecount/改名/删节点/relation/pivot/sizeRelation/angle 全部与 save 前一致 → 再 `ui save` 落盘。
+
+### 8. `ui opt`（工程级开关，实测）
+
+```
+modgen.py ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|off] [--mask on|off] [--mask-touch on|off] [--level N]
+```
+- `UIEditorModel` setter：`setOpenShowMouse / setOpenOherCloseMe(注意拼写) / setMaskSwitch / setMaskTouchSwitch / setLayerLevel`，对应 getter `getOpenShowMouse / getOpenOtherCloseMe / getMaskSwitch / getMaskTouchSwitch / getLayerLevel`。
+- 实测：`--open-show-mouse on --level 2` → `setOpenShowMouse(True)=true | setLayerLevel(2)=true | getOpenShowMouse=true | getLayerLevel=2`，saved=true。
+- `openShowMouse` 默认 false（玩家点不到 UI 按钮）；`systemLevel`（相对系统层级 0~4）不在 model 上，要走 `UgcMsgHandler:GetUIEditor():dispatcher(UIEditorMsg.UIEDITOR_MSG.set_ui_select_system_ui_layer_define, v)`，未封装。
+
+### 9. 本轮新增/改动
+
+- `modgen/modgen.py`：`cmd_ui` + `get / del-node / dup / anchor / opt` 五个子命令 + `UI_ANCHOR_LUA / UI_OPT_LUA / UI_DUP_LUA`；`_resolve_prefab_arg` 认 UI 工程 uiid/名字；`_modgen_summary` 补 5 个分支；`ui` 子命令 help 更新。
+- 探针脚本：`modgen/probe_ui_rt.lua`（运行期读/写 CustomUI + 四种触发器注册；print 必须带 display_name `ui_rt2` 才被 `modgen run` grep 到）。
+- 测试残留（没删，等收尾统一清）：UI 工程 `7723553000199543719-9366`（12→11 节点，含 `_11` 重复按钮、`_5` anchor 改过、openShowMouse=true、level=2）；脚本组件 `ui_rt2`（`c77235550918486168719369`）；试玩状态可能仍开着（`modgen state` 看）。
