@@ -1218,3 +1218,29 @@ modgen.py ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|o
 - 待做：**自己创建子会话**（RDP ActiveX `ConnectToChildSession`，豆包是 pip_main 的 CreateShadowSession 自带画面窗口，我们得自己写 WinForms + mstscax AxMsRdpClient9 宿主）、子会话生命周期管理（豆包退出子会话销毁）、在 session 7 里常驻一个 agent（截图/点击/按键，文件或 socket 通信），再把 mwctl 的 fgclick 等改道。
 - 同用户 → 文件系统/注册表/游戏数据目录共享：session 7 读的就是 E:\游戏\迷你世界 同一份资源（实测更新资源成功）。
 - 临时工具都在 `%TEMP%\g24_*`（syslaunch/sysjob/shot/input/pair/run_s7）；SYSTEM 任务 `g24_syslaunch` 还在；session 7 是豆包建的，豆包关了它就没了。
+### 20.5 自己创建子会话：成功（同日 21:39 起）
+
+原型：`tools/child_session/child_session_host.cs`（= `%TEMP%\g25_host.cs` 原样入库；`csc /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll` 编译）。
+WinForms `AxHost` 承载 `MsRdpClient`，CLSID `A0C63C30-F08D-4AB4-907C-34905D770C7D`（MaaFramework 用的同一个）。
+
+**成功序列（照 MaaFramework `ChildDesktop.cpp` 抄的）**
+
+1. `AxHost.GetOcx()` 拿 control（`object ocx = ax.Oc`）→ `QueryInterface` 成 `IMsRdpExtendedSettings`
+   （GUID `302D8188-0052-4807-806A-362B628F9AC5`，纯 IUnknown vtable：`[0]=put_Property(BSTR,VARIANT*)`、`[1]=get_Property(BSTR,VARIANT*)`，不是 IDispatch）。
+2. `put_Property("ConnectToChildSession", true)` → get 回读 True；`put_Property("IgnoreServerGeneratedMouseMoves", true)`。
+3. 设属性：Server=localhost、DesktopWidth=1920、DesktopHeight=1080、ColorDepth=32；
+   取 `AdvancedSettings8` → EnableCredSspSupport=true、EnableAutoReconnect=false、RedirectClipboard=false、RedirectDrives=false。
+4. 等窗体 Shown（~1.5s）后调 `Connect`。
+
+**坑**
+
+- 缺上面那套 AdvancedSettings/分辨率配置时，`Connect` 直接抛 **E_INVALIDARG (0x80070057)**（参数校验不过，不是连不上）；补齐配置后 Connect 立刻成功。
+- **单实例**：若已有活动子会话（当时豆包的 7），`Connected` 卡在 `2`（connecting）永远不成立。先 `WTSLogoffSession(7)` 腾槽（管理员即可，返回 True）→ 再 Connect → `Connected=1` → `WTSGetChildSessionId()=8`，`qwinsta` 出现 `7a78855482a04fa781dc#0 Roy 8 Active`。
+- **-hidden（Opacity=0 + ShowInTaskbar=false）也能连**：Connected=1，childSessionId=9，用户桌面无感。
+- 杀宿主进程 → 子会话变 Disc（进程还在，占槽）；重开 host 再 Connect 会**复用同一个 id**（9）恢复 Active。
+  真要清干净：`WTSLogoffSession(id)`（管理员）→ 变 Down → 消失。
+- 会话 8 内完整复测通过：syslaunch job 写 8 → `MicroMiniNew.exe` → ~15s `minigameapp.exe` → 主界面 1.62.0.0（FPS 78.5）→ fg2 切前台成功 → click (1490,298) 关掉「系统公告」→ 回到「进入游戏」；全程 session 1 光标 (771,837)、前台豆包不变。
+- 杂项：s8 第一次起游戏时 explorer 冒出过一个 `taskmgr.exe /4`（ppid=explorer），我们杀掉了，不影响；来源不明（可能 launcher 自己弹的）。
+- 本次把豆包原来的子会话 7 注销了；收尾已 logoff 9，系统现在没有活动子会话（console 1 + listener 而已）。豆包下次开「虚拟桌面」需自己重建。
+
+**还差的（接下来要做）**：把 host + syslaunch 这俩拼成 MWCE 的正式入口（一条命令开/关虚拟桌面、自动拿 session id、自动在子会话里起 agent），再改道 mwctl/modgen 的点击类操作。
