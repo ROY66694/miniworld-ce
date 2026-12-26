@@ -2,14 +2,14 @@
 
 > MiniWorld Creation Engine · GitHub: https://github.com/ROY66694/miniworld-ce · License: MIT
 
-《迷你世界》PC 1.61（开发 3.0）的 **AI 模组生成工具链** —— 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 道具 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 发布。
+《迷你世界》PC 1.61（开发 3.0）的 **AI 模组生成工具链** —— 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 道具 prefab / 模组包（.mod）/ 触发器 / 自定义 UI 界面 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 发布。
 2026-12-26 打包。
 
 ---
 
 ## 这是什么
 
-- **modgen 主力通道**：mwrc 把 Lua 注入游戏的 `lua_State`，miniworld-mcp 把 UGC 3.0 编辑器暴露成 41 个 MCP 工具；`modgen/modgen.py` 把这些包成一条条 CLI 子命令。**不点鼠标、不抢焦点、不读屏**。
+- **modgen 主力通道**：mwrc 把 Lua 注入游戏的 `lua_State`，miniworld-mcp 把 UGC 3.0 编辑器暴露成 41 个 MCP 工具；`modgen/modgen.py` 把这些包成一条条 CLI 子命令。**不点鼠标、不抢焦点、不读屏**。（含自定义 UI 工程：`modgen ui` 建工程/套模板/增改挪节点/保存/删除，脚本 `Player:OpenUIView` 打开、`bind_to_scene` 工程在试玩自动显示）
 - **mwctl 兜底通道**：`scripts/mwctl.py`（OCR 读屏 + 模拟鼠标 + 界面层级地图）。只有 mwrc 连不上时才用。
 - **全程留痕**：每个命令自动记操作日志 `modgen/logs/actions.jsonl` → 悬浮窗 / HTML 时间线。
 
@@ -79,6 +79,14 @@ $mg = '<PKG>\modgen\modgen.py'
 
 # 模组包
 & $py $mg modpack create --name MyMod --prefab <uuid或名字> --desc "演示"
+
+# 自定义 UI 界面（建工程套模板 → 看树 → 加节点 → 改文本 → 保存；试玩时自动显示）
+& $py $mg ui create --name my_hud --template hud_status_panel
+& $py $mg ui tree --uiid <uiid>
+& $py $mg ui add --uiid <uiid> --type label --parent <父id> --name my_label --attrs '{"text":"你好","x":20,"y":20,"width":160,"height":28}'
+& $py $mg ui setcomp --uiid <uiid> --node <节点id> --property text --value "新文本"
+& $py $mg ui save --uiid <uiid>
+& $py $mg ui delete --uiid <uiid> --confirm
 
 # 看 AI 干了什么
 & $py $tools\actlog_report.py --open      # → modgen/logs/timeline.html

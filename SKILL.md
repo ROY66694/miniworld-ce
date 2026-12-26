@@ -1,6 +1,6 @@
 ---
 name: miniworld-ce
-description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、用 minidive 读写世界方块；也保留 mwctl.py 的 OCR 读屏点击兜底。当用户要求为迷你世界生成模组/地图/道具/方块/贴图、写或改 Lua 脚本、试玩校验、看日志、发布模组、或直接操控迷你世界时使用。
+description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除）、用 minidive 读写世界方块；也保留 mwctl.py 的 OCR 读屏点击兜底。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、发布模组、或直接操控迷你世界时使用。
 ---
 
 # 迷你造物引擎 MWCE（miniworld-ce）v1.0 — 迷你世界 AI 模组生成工具链
@@ -73,6 +73,18 @@ world box X0 Y0 Z0 X1 Y1 Z1 [--top 20]  扫长方体区域 → 方块直方图�
 world set X Y Z id [--data D]           设一格（自动 journal，可 restore）
 world fill X0 Y0 Z0 X1 Y1 Z1 id [--replace] [--dry-run]
 world restore --op OP                  按 operation_id 还原
+ui list [--include-templates]           自定义 UI：列世界里的 UI 工程（uiid/name/nodecount）
+ui templates | types | images [--name-contains S]   内置模板名 / 14 种元素类型 / 官方图库(1279 张)
+ui create --name N [--template dialog_panel|hud_status_panel|shop_panel|evaluation_panel|quest_tracker|inventory_panel|skill_bar|scoreboard_panel|status_panel|tutorial_popup|simple]
+          [--open-editor] [--keep-open] [--no-bind]      建 UI 工程（默认 bind_to_scene）
+ui tree --uiid U [--json]               节点树（自动 open_editor 兜底）
+ui add --uiid U --type label|texture|button|progressbar|grid|... [--parent P] [--name N] [--attrs JSON] [--children JSON|@file]
+                                        加节点；--children 可一次加整棵子树
+ui set --uiid U --node N --props JSON   改节点 x/y/width/height/alpha/visible…
+ui setcomp --uiid U --node N --property text|resId|fontSize|color|... --value V     改元件属性
+ui move --uiid U --node N --to PARENT [--index I]    挪节点
+ui save|open|close --uiid U             保存 / 打开编辑器 / 关闭（改完必须 save）
+ui delete --uiid U --confirm            删 UI 工程
 shot                                    截屏（返回 PNG 路径）
 ```
 
@@ -159,6 +171,22 @@ python <PKG>\scripts\mwctl.py ask "帮我改一下代码 C:\work\x.lua 看到 MY
 
 （依赖 Python + Pillow；界面层级表见 references/ui-tree.md，命令见 references/commands.md）
 
+### F. 自定义 UI（界面工程，`modgen ui`）
+
+1. 建：`ui create --name my_hud --template hud_status_panel` → 记下 uiid（**空白工程不能直接 add，一定先套模板**）
+2. 看：`ui tree --uiid <U>`（缩进树：类型 / name / id / x y 宽 高 / text / resId）
+3. 改：
+   - `ui add --uiid <U> --type label --parent <父id> --name my_title --attrs '{"x":20,"y":16,"width":160,"height":28,"text":"标题"}'`
+   - `ui add … --children '{"ui_type":"texture",...}|@tree.json'` 一次加整棵子树
+   - `ui setcomp --uiid <U> --node <N> --property text --value "新文本"`（resId / fontSize / color 同理）
+   - `ui set --uiid <U> --node <N> --props '{"x":30,"y":40,"width":260,"height":36}'`
+   - `ui move --uiid <U> --node <N> --to <新父id> --index 0`
+4. 存：`ui save --uiid <U>` → `saved:true`
+5. 显示（试玩里）：`create` 默认 `bind_to_scene=true` → 试玩时 UI 自动挂在 `DeveloperUIRoot` 下显示（`UIProjectSet.enterGameShow`）；脚本里也能 `Player:OpenUIView(Player:GetHostUin(), "<uiid>")` / `Player:HideUIView(uin, "<uiid>")`
+   - ⚠ `HideUIView` 返回 true **不校验 uiid**；核验要看 `shot` 截图或 fgui snapshot 的 DeveloperUIRoot 子树（ref 要写 `{"ref":"2551","path":"groot/0/4"}`）
+6. 删：`ui delete --uiid <U> --confirm`
+- 细节 & 实测：`references/NOTES.md` ⑯ 节
+
 ## 5. AI 干了什么（actlog 操作日志）
 
 - 每个 modgen / tools 命令结束自动往 `modgen/logs/actions.jsonl` 追加一条（tool / cmd / summary / ok / ms）
@@ -173,6 +201,7 @@ python <PKG>\scripts\mwctl.py ask "帮我改一下代码 C:\work\x.lua 看到 MY
 - 别并发多个 modgen / mwctl（串行调用）
 - 别重启 / 杀 `minigameapp.exe`（会要重新注入）
 - 别臆造没验证过的 Lua API
+- UI 工程别直接写盘（`customui\userdefault\<uiid>\project.proj` 是 `\xe7MWE` 魔数的加密私有二进制）→ 一律走 `modgen ui`；试玩回编辑器后 `ui list` 可能少工程、`get_ui_tree` 可能报 C++ exception → `ui tree` 内部会自动 `open_editor` 兜底
 - `--expect` 用纯 ASCII 大写标记
 - 删组件用 `modgen delete / cleanup`，别在游戏里乱点
 - exec_lua 用 `mode=global`（mwrc config 已开 `allow_global_exec:true`；换机器要确认）
@@ -182,7 +211,7 @@ python <PKG>\scripts\mwctl.py ask "帮我改一下代码 C:\work\x.lua 看到 MY
 
 | 文件 | 内容 |
 |---|---|
-| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog |
+| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot） |
 | `references/lua-api.md` | 迷你世界 Lua 脚本 API 边界 + 最小模板 |
 | `references/modgen-pipeline.md` | 六层流水线总览（规格/脚本/触发器/贴图模型/地形建筑/装配发布） |
 | `references/save-generation.md` | 存档/世界 ID/wdesc/云同步/发布 硬事实 |

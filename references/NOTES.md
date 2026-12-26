@@ -926,3 +926,118 @@ modgen.py prefab --action create --kind item --item-kind <mess|tool|bow|projecti
 ### 5. 本轮新增/改动的文件
 - `modgen/modgen.py`：+ `ITEM_KINDS` / `create_item_prefab()` / cmd_prefab create 的 item 分支 / prefab argparse 新参数（--item-kind --icon --desc --stack --props；--kind 加 item）
 - 同步到 `miniworld-ce\modgen\modgen.py`、`miniworld-ce\references\NOTES.md`、两份 SKILL.md
+---
+
+## ⑯ 自定义 UI（CustomUI / 界面工程）—— MCP 直建 + `modgen ui` 封装（2026-12-26 夜，实测）
+
+**结论：UI 工程三层面全部打通 —— 工程面 ✅（MCP 建工程/套模板/加节点/改属性/挪节点/save）· 运行面 ✅（exec_lua 调 `Player:OpenUIView(uin, uiid)`）· 展示面 ✅（试玩截图里真的画出来了 + fgui 运行时节点树可断言）。**
+
+### 1. 三层面 & 存储
+
+| 层 | 通道 | 状态 |
+|---|---|---|
+| 工程面（建 / 改 / 存 UI 工程） | miniworld-mcp：`ui_project` / `ui_node` / `ui_set` / `get_ui_tree` | ✅ 实测 |
+| 运行面（脚本开 / 关 UI） | exec_lua(ugc)：`Player.OpenUIView(uin, uiid)` / `Player.HideUIView(uin, uiid)` | ✅ 实测 |
+| 展示面（真的画到屏幕上） | 试玩 `modgen shot` 截图 + `fgui snapshot`（via=snapshot_with_ui） | ✅ 截图证实 |
+
+- 落盘：`%APPDATA%\miniworddata110\data\w83491291913127\customui\userdefault\<uiid>\project.proj`（+ `showPic.png`）。
+- **`project.proj` 是加密私有二进制，魔数 `\xe7MWE`**（空工程 648B → 加节点后 2123B）→ **别直接写盘**，只能走 MCP。
+- uiid 形如 `7723546609288207271-9363`（`<uid>-<自增号>`）；节点 id 形如 `<uiid>_<n>`（`…-9363_9`）；root 的 id == uiid、name=null、1280x720。
+- UI 工程默认 `bind_to_scene=true`（BindUIProjectToScene → UIObjectMgr:AddNewUIProject）→ 它就是这个世界的 UI 工程。
+
+### 2. 实操硬规则（踩过的坑）
+
+1. **空白工程不能 `ui_node add`**：root 下没有 children 时 add 会失败 → 要么 `ui create --template` 先套内置模板，要么 `open_editor=true` + `keep_open=true` 把编辑器开起来再 add（`keep_open` 必须配 `open_editor=true`，无头 keep_open 被拒）。
+2. `ui_node add` 的 `children` 参数一次可以加**整棵子树**（texture 父 + 若干 label/button 子），nodecount 9→13 一次到位 ✅。
+3. `ui_node move` 能把先建的孤儿节点挪进面板（`--to <父id> --index 0` 排第一）✅。
+4. `ui_set` 两种：`target=node`（x/y/width/height/alpha/visible…）和 `target=component`（property=text/resId/fontSize/color…）都 applied ✅。
+5. 改完必须 `ui_project action=save`（内部 UIEditorModelManager.saveEditorProject）→ `saved:true` 才落盘 ✅。
+6. 删工程：`delete_asset {kind:"ui_project", uuid, confirm:true}` → `ui_project_cleaned:true, resource_cleaned:true, resource_rows_deleted:N` ✅。
+7. ⚠ **进出试玩会让 `ui_project` 索引错乱**：从试玩回编辑器后 `ui_project list` 少了一批工程（9358~9361 消失）、9356 的 nodecount 显示 1，但磁盘目录还在；`get_ui_tree` 报 `UPSTREAM_ERROR: UI project sync failed: C++ exception` → **调一次 `ui_project action=open_editor` 后 get_ui_tree 就恢复**（`cmd_ui` 的 `_ui_open_tree` 已做自动兜底）。从 list 消失的工程照样能按 uuid 用 `delete_asset` 删掉。
+
+### 3. 内置模板（实测 dump 了 6 套自带模板的布局）
+
+| 模板名 | 内容 | 节点数 |
+|---|---|---|
+| dialog_panel | 对话面板：底板 + 标题 + 正文 + 确认按钮 | 8 |
+| hud_status_panel | 左上状态 HUD：底板 + 标题 + 血条 bg/bar + 数值 + 能量条… | 9 |
+| shop_panel | 商店 | 53 |
+| evaluation_panel | 评价面板 | 50 |
+| quest_tracker | 任务追踪 | 7 |
+| inventory_panel | 背包 | 34 |
+
+（`UI_TEMPLATES` 共 11 个：上面 6 个 + skill_bar / scoreboard_panel / status_panel / tutorial_popup / simple，后 5 个未逐一 dump）
+- dump 文件：`%TEMP%\ui_tpl_all.json`（6 套模板树）、`ui_tree_tpl_dialog.json`、`ui_tree_tpl_hud.json`。
+
+### 4. UI 元素类型（14 种）+ 官方图库
+
+- `UI_TYPES`（`list_editor_catalog section=ui_type`）：texture / label / button / input / richtext / progressbar / scrollpane / grid / gloader3d / spine / beacon / component / minigold / touch。
+  每类属性数量不同：beacon 16 / button 4 / component 1 / gloader3d 9 / grid 12 / input 7 / label 3 / minigold 8 / progressbar 11 / richtext 13 / scrollpane 10 / spine 14 / texture 2 / touch 15。
+- 官方 UI 图库（`list_editor_catalog ui_image`）：**1279 张**，resId 是裸数字字符串（如 `"10001"` `"10211"` `"23002"` `"10242"`）→ 写进 texture 节点的 `resId`。
+- 工具 schema 快照：`%TEMP%\ui_tool_schemas.json`。
+
+### 5. 运行期显示：两条路
+
+**路 1：脚本 `OpenUIView`**（`modgen/probe_ui_open.lua`，实测）
+
+```lua
+local Script = {}
+Script.openFnArgs = { OnStart = true }        -- 只有 OnStart/OnTick 会触发
+function Script:OnStart()
+  local Player = Player                        -- ugc 环境里的全局 Player 表
+  local uin = Player:GetHostUin()              -- = 1422646183（房主/自己 uin）
+  local ok, r = Player:OpenUIView(uin, "7723543065940188071-9356")   -- ok=true r=true
+  print("UIPROBE OPEN ok=" .. tostring(ok) .. " r=" .. tostring(r))
+end
+return Script
+```
+
+- ✅ `Player:GetHostUin()` 存在（=1422646183）；❌ `Player:GetMainPlayerUin` **不存在（nil）**，别用。
+- ⚠ `Player:HideUIView(uin, uiid)` **不校验 uiid**——传错 uiid 也返回 true；必须传对 uiid 才真的隐藏（实测：传对 `7723543443897310119-9359` 后截图里 evaluation 面板消失）。
+- 所以验证不能看返回值，**必须看截图 / fgui snapshot**。
+- 官方 wiki：`dev-wiki.mini1.cn/ugc-wiki/apis/player.html` → `OpenUIView(objid, uiname, effectid, time)`、`HideUIView(objid, uiname)`，示例 `Player:OpenUIView(playerId, "7482986899365911542-22886")`；`customui.html` 列了 58 个 CustomUI 方法（**没有 CreateScreen**）。
+
+**路 2：`bind_to_scene` 自动显示（实测对照）**
+
+- 对照实验：脚本换成不调 OpenUIView 的 noop 版 → 试玩截图里 dialog + hud **仍然显示**。
+- 原因：`bind_to_scene=true` 的 UI 工程在试玩时挂在 `DeveloperUIRoot` 下自动显示。框架组件 `UIProjectSet`（`decrypted\pc_game_script_src\luascript\ugc\framework\components\ui\uiprojectset.lua`）属性：`enterGameShow`（进游戏显示）/ `openShowMouse` / `openOtherCloseMe` / `level` / `systemLevel`。
+- 结论：**试玩要看到 UI 不一定要脚本** —— 绑场景 + enterGameShow 就会显示。
+
+### 6. fgui 运行时节点树（UI 自动化断言）
+
+- `fgui snapshot`（scope=ui，via=`snapshot_with_ui`）能直接读到**自定义 UI 的运行时节点树**：
+  - groot 下 `DeveloperUIRoot`：ref 对象**必须**写成 `{"ref":"2551","path":"groot/0/4"}`（只传字符串 ref 会报 INVALID_PARAMS）
+  - 其子树里按 uiid 挂了一排 GComponent（当时 9352/9355/9356 dialog/9357 hud，均 visible=true）
+  - 每个节点有 `name` / `rect` / `text` / `visible` → 可做 UI 断言。
+- 截图产物：`%APPDATA%\miniworddata110\data\http\fgui_*.png`（本轮：1798277912_1=OpenUIView 后 · 1798277996_2=HideUIView(eval) 后 · 1798278052_3=noop 试玩 · 1798278372_4=回编辑器）。
+
+### 7. `modgen ui` 子命令（已封装，全部实测）
+
+```
+modgen.py ui list [--include-templates]                      列 UI 工程（uiid/name/nodecount）
+modgen.py ui templates                                       内置模板名（UI_TEMPLATES）
+modgen.py ui types                                           14 种元素类型
+modgen.py ui images [--category C] [--name-contains S] [--limit N] [--offset N]   官方 UI 图库
+modgen.py ui create --name N [--template T] [--open-editor] [--keep-open] [--no-bind]
+modgen.py ui tree   --uiid U [--json]                        打印节点树（自动 open_editor 兜底）
+modgen.py ui add    --uiid U --type T [--parent P] [--name N] [--attrs JSON] [--children JSON|@file]
+modgen.py ui set    --uiid U --node N --props JSON           改节点通用属性（x/y/width/height/alpha/visible…）
+modgen.py ui setcomp --uiid U --node N --property P --value V   改元件属性（text/resId/fontSize/color…）
+modgen.py ui move   --uiid U --node N --to PARENT [--index I]   把节点挪到新父下
+modgen.py ui save|open|close --uiid U
+modgen.py ui delete --uiid U --confirm                       删工程（delete_asset）
+```
+
+- ⚠ PowerShell 里 `"$u_9"` 会被当成变量 `$u_9`（空串）→ 用 `${u}_9` 或直接字面量。
+- 实测链路 1（9356 dialog 模板）：`tree` → `add label …_7` → `setcomp text="MCP_TEST_LABEL2"` → `save` → `tree` 回读一致。
+- 实测链路 2（9363 hud 模板，CLI 全程）：`add --children`（texture c_panel + label c_title/c_body + button c_ok，nodecount 9→13）→ `add label c_orphan`（14）→ `move c_orphan → c_panel` → `set {x,y,width,height}` → `setcomp text` → `add label c_cli`（15）→ `setcomp text="CLI 改文本"` → `set {x:20,y:320,w:240}` → `move c_cli → c_panel index 0` → `save` ✅ → `tree` 15 节点全部到位。
+
+### 8. 本轮清理
+
+- 全部探针已删：UI 工程 9352/9355/9356/9357/9358/9359/9360/9361/9363 → `ui list` total=0；脚本组件 `ui_probe_d` 已 `modgen delete` → `state` 只剩 世界组件1(trigger)，`count=1`。
+- 探针临时文件：`modgen/probe_ui_open.lua`、`modgen/probe_ui_noop.lua`（可删，或留作 OpenUIView 用法样例）。
+
+### 9. 本轮新增/改动的文件
+
+- `modgen/modgen.py`：+ `cmd_ui` / `_ui_tree_lines` / `_ui_open_tree` / `UI_TEMPLATES` / `UI_TYPES` / `ui` argparse 子命令组 / dispatch / `_modgen_cmd`·`_modgen_summary` 分支
+- 同步到 `miniworld-ce\modgen\modgen.py`、`miniworld-ce\references\NOTES.md`、两份 SKILL.md、`miniworld-ce\README.md`

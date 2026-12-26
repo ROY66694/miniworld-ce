@@ -1333,6 +1333,192 @@ async def cmd_shot(b, args):
     return {"ok": bool(p), "path": p, "width": r.get("width"), "height": r.get("height"), "via": r.get("via")}
 
 
+# --------------------------------------------------------------------------- #
+# ui —— 自定义 UI（CustomUI / UGC 3.0 界面工程）整条链路
+#   * 工程：ui_project create（可套内置模板）/ list / save / close / open_editor
+#   * 节点：ui_node add（支持 children 一次加整棵子树）/ move / get；ui_set（node/component）
+#   * 资源：list_editor_catalog ui_type / ui_image
+#   * 显示：试玩里脚本 Player:OpenUIView(uin, uiid) 打开、Player:HideUIView 关闭
+#         （实测返回 true 不校验 uiid，必须用 fgui snapshot 的 DeveloperUIRoot 子树或 shot 核验）
+#   * 坑 1：ui_node add 要求「编辑器里开着该工程」+「root 有 children」→ 空白工程先套模板再改
+#   * 坑 2：试玩退出后 UI 编辑器模型会掉（get_ui_tree 报 C++ exception）→ 调一次 open_editor 重新附上
+#   * 坑 3：keep_open 必须配 open_editor=true（无头 keep_open 被拒）
+# --------------------------------------------------------------------------- #
+UI_TEMPLATES = ["dialog_panel", "hud_status_panel", "shop_panel", "evaluation_panel",
+                "quest_tracker", "inventory_panel", "skill_bar", "scoreboard_panel",
+                "status_panel", "tutorial_popup", "simple"]
+UI_TYPES = ["texture", "label", "button", "input", "richtext", "progressbar",
+            "scrollpane", "grid", "gloader3d", "spine", "beacon", "component",
+            "minigold", "touch"]
+
+
+def _ui_tree_lines(node, depth=0, out=None):
+    if out is None:
+        out = []
+    pad = "  " * depth
+    line = "%s- [%s] %s id=%s x=%s y=%s %sx%s" % (
+        pad, node.get("uiTypeName") or node.get("uiType"), node.get("name"), node.get("id"),
+        node.get("x"), node.get("y"), node.get("width"), node.get("height"))
+    if node.get("text") not in (None, ""):
+        line += " text=%r" % node.get("text")
+    if node.get("resId") not in (None, ""):
+        line += " resId=%r" % node.get("resId")
+    out.append(line)
+    for c in node.get("children") or []:
+        _ui_tree_lines(c, depth + 1, out)
+    return out
+
+
+async def _ui_open_tree(b, uiid):
+    """读工程的界面树；模型掉了（C++ exception）就 open_editor 重新附上再读。返回 (tree|None, note)。"""
+    note = None
+    for attempt in (0, 1):
+        try:
+            t = await b.call("get_ui_tree", {"uiid": uiid})
+            if isinstance(t, dict) and t.get("root"):
+                return t, note
+            note = str(t)[:200]
+        except ToolError as e:
+            note = e.message[:200]
+        if attempt == 0:
+            try:
+                await b.call("ui_project", {"action": "open_editor", "uiid": uiid})
+            except ToolError as e:
+                return None, "open_editor failed: " + e.message[:200]
+    return None, note
+
+
+async def cmd_ui(b, args):
+    act = args.ui_cmd or "list"
+
+    if act == "templates":
+        return {"ok": True, "templates": UI_TEMPLATES}
+    if act == "types":
+        return {"ok": True, "ui_types": UI_TYPES}
+
+    if act == "images":
+        a = {"section": "ui_image", "limit": args.limit or 40}
+        if args.category:
+            a["category"] = args.category
+        if args.name_contains:
+            a["name_contains"] = args.name_contains
+        if args.offset:
+            a["offset"] = args.offset
+        r = await b.call("list_editor_catalog", a)
+        return {"ok": True, "result": r}
+
+    if act == "list":
+        r = await b.call("ui_project", {"action": "list", "include_templates": bool(args.include_templates)})
+        return {"ok": True, "editor_open": r.get("editor_open"), "total": r.get("total"),
+                "projects": r.get("projects") or [], "raw_keys": list(r.keys())[:8]}
+
+    if act == "create":
+        a = {"action": "create", "name": args.name}
+        if args.template:
+            a["template"] = args.template
+        if args.open_editor:
+            a["open_editor"] = True
+        if args.keep_open:
+            a["keep_open"] = True
+        if args.no_bind:
+            a["bind_to_scene"] = False
+        r = await b.call("ui_project", a)
+        proj = r.get("ui_project") or {}
+        uiid = proj.get("uiid") or proj.get("uuid") or r.get("uiid")
+        return {"ok": bool(uiid), "uiid": uiid, "name": args.name, "template": args.template,
+                "opened_editor": r.get("opened_editor"), "kept_open": r.get("kept_open"),
+                "node_count": (r.get("ui_template") or {}).get("node_count"), "result": r}
+
+    uiid = getattr(args, "uiid", None)
+    if not uiid:
+        return {"ok": False, "error": "ui %s 需要 --uiid" % act}
+
+    if act == "tree":
+        t, note = await _ui_open_tree(b, uiid)
+        if not t:
+            return {"ok": False, "uiid": uiid, "error": note or "get_ui_tree failed"}
+        root = t.get("root") or {}
+        lines = _ui_tree_lines(root)
+        return {"ok": True, "uiid": uiid, "nodecount": t.get("nodecount"), "lines": lines,
+                "note": note, **({"root": root} if args.json_tree else {})}
+
+    if act == "add":
+        if not args.type:
+            return {"ok": False, "error": "ui add 需要 --type（如 label/texture/button）"}
+        a = {"action": "add", "uiid": uiid, "ui_type": args.type}
+        if args.parent:
+            a["parent_id"] = args.parent
+        if args.name:
+            a["name"] = args.name
+        if args.attrs:
+            try:
+                a["attrs"] = json.loads(args.attrs)
+            except Exception as exc:
+                return {"ok": False, "error": "--attrs 不是合法 JSON: %s" % exc}
+        if args.children:
+            raw = args.children
+            if raw.startswith("@"):
+                raw = read_text(raw[1:])
+            try:
+                a["children"] = json.loads(raw)
+            except Exception as exc:
+                return {"ok": False, "error": "--children 不是合法 JSON: %s" % exc}
+        r = await b.call("ui_node", a)
+        return {"ok": True, "action": "add", "result": r}
+
+    if act == "set":
+        if not args.node or not args.props:
+            return {"ok": False, "error": "ui set 需要 --node 与 --props '{...}'"}
+        try:
+            props = json.loads(args.props)
+        except Exception as exc:
+            return {"ok": False, "error": "--props 不是合法 JSON: %s" % exc}
+        r = await b.call("ui_set", {"target": "node", "uiid": uiid, "node_id": args.node, "props": props})
+        return {"ok": True, "action": "set", "result": r}
+
+    if act == "setcomp":
+        if not args.node or not args.property:
+            return {"ok": False, "error": "ui setcomp 需要 --node 与 --property"}
+        raw = args.value if args.value is not None else ""
+        val = raw
+        try:
+            val = json.loads(raw)
+        except Exception:
+            pass
+        r = await b.call("ui_set", {"target": "component", "uiid": uiid, "node_id": args.node,
+                                    "property": args.property, "value": val})
+        return {"ok": True, "action": "setcomp", "result": r}
+
+    if act == "move":
+        if not args.node or not args.to:
+            return {"ok": False, "error": "ui move 需要 --node 与 --to（新父节点 id）"}
+        a = {"action": "move", "uiid": uiid, "node_id": args.node, "new_parent_id": args.to}
+        if args.index is not None:
+            a["index"] = args.index
+        r = await b.call("ui_node", a)
+        return {"ok": True, "action": "move", "result": r}
+
+    if act == "save":
+        r = await b.call("ui_project", {"action": "save", "uiid": uiid})
+        return {"ok": True, "action": "save", "saved": r.get("saved"), "via": r.get("via")}
+
+    if act == "open":
+        r = await b.call("ui_project", {"action": "open_editor", "uiid": uiid})
+        return {"ok": True, "action": "open", "opened_editor": r.get("opened_editor") or r.get("opened")}
+
+    if act == "close":
+        r = await b.call("ui_project", {"action": "close", "uiid": uiid})
+        return {"ok": True, "action": "close", "closed": r.get("closed"), "saved": r.get("saved")}
+
+    if act == "delete":
+        if not args.confirm:
+            return {"ok": False, "error": "ui delete 需要 --confirm（删 UI 工程不可恢复）"}
+        r = await b.call("delete_asset", {"kind": "ui_project", "uuid": uiid, "confirm": True})
+        return {"ok": True, "action": "delete", "result": r}
+
+    return {"ok": False, "error": "未知 ui 子命令: %s" % act}
+
+
 async def cmd_texture(b, args):
     """texture import：资源库→新建自定义方块→材质→自定义→新建→填 PNG→应用→保存→回读验证。"""
     from teximport import import_texture
@@ -1857,13 +2043,86 @@ def build_parser():
     wr.add_argument("--op", action="append", required=True)
     add_out(wr)
 
+    # ---- ui: 自定义 UI 工程（CustomUI / UGC 3.0）----
+    ui = sub.add_parser("ui", help="自定义 UI：list/create/tree/add/set/setcomp/move/save/open/close/delete/templates/types/images")
+    us = ui.add_subparsers(dest="ui_cmd")
+
+    ul = us.add_parser("list", help="列出世界里的 UI 工程（uiid/name/nodecount）")
+    ul.add_argument("--include-templates", action="store_true", help="含官方模板/库条目")
+    add_out(ul)
+
+    uc = us.add_parser("create", help="新建 UI 工程（可套内置模板，如 dialog_panel/hud_status_panel）")
+    uc.add_argument("--name", required=True, help="工程显示名")
+    uc.add_argument("--template", default=None, choices=UI_TEMPLATES,
+                    help="内置模板：dialog_panel/hud_status_panel/shop_panel/evaluation_panel/...")
+    uc.add_argument("--open-editor", action="store_true", help="创建后打开 UI 编辑器窗口（改节点前需要）")
+    uc.add_argument("--keep-open", action="store_true", help="保持工程开着（必须配 --open-editor）")
+    uc.add_argument("--no-bind", action="store_true", help="不绑定到场景（默认随 Tool3 绑定）")
+    add_out(uc)
+
+    ut = us.add_parser("tree", help="打印 UI 工程的节点树（缩进文本；--json 带完整 root）")
+    ut.add_argument("--uiid", required=True)
+    ut.add_argument("--json", dest="json_tree", action="store_true")
+    add_out(ut)
+
+    ua = us.add_parser("add", help="加 UI 节点（--children 可一次加整棵子树）")
+    ua.add_argument("--uiid", required=True)
+    ua.add_argument("--type", required=True, help="元素类型：label/texture/button/progressbar/grid/... 或 uiType 数字")
+    ua.add_argument("--parent", default=None, help="父节点 id（省略则挂根）")
+    ua.add_argument("--name", default=None)
+    ua.add_argument("--attrs", default=None, help='属性 JSON，如 \'{"x":20,"y":20,"width":200,"height":32,"text":"标题"}\'')
+    ua.add_argument("--children", default=None, help='子节点数组 JSON 或 @文件；每项 {ui_type/name/attrs/children}')
+    add_out(ua)
+
+    use = us.add_parser("set", help="改节点通用属性（x/y/width/height/alpha/visible/...）")
+    use.add_argument("--uiid", required=True)
+    use.add_argument("--node", required=True)
+    use.add_argument("--props", required=True, help='JSON，如 \'{"x":30,"y":40,"width":260,"height":36,"alpha":90}\'')
+    add_out(use)
+
+    usc = us.add_parser("setcomp", help="改节点元件属性（text/resId/fontSize/color/value/...）")
+    usc.add_argument("--uiid", required=True)
+    usc.add_argument("--node", required=True)
+    usc.add_argument("--property", required=True)
+    usc.add_argument("--value", default=None, help='值（能当 JSON 解析就解析，否则按字符串）')
+    add_out(usc)
+
+    um = us.add_parser("move", help="把节点挪到新父节点下")
+    um.add_argument("--uiid", required=True)
+    um.add_argument("--node", required=True)
+    um.add_argument("--to", required=True, help="新父节点 id")
+    um.add_argument("--index", type=int, default=None)
+    add_out(um)
+
+    for nm, hp in (("save", "保存 UI 工程到磁盘"), ("open", "打开 UI 编辑器（模型掉了就靠它重新附上）"),
+                   ("close", "关闭 UI 工程（异步等待模型释放）")):
+        p_ = us.add_parser(nm, help=hp)
+        p_.add_argument("--uiid", required=True)
+        add_out(p_)
+
+    ud = us.add_parser("delete", help="删除 UI 工程（不可恢复，需 --confirm）")
+    ud.add_argument("--uiid", required=True)
+    ud.add_argument("--confirm", action="store_true")
+    add_out(ud)
+
+    add_out(us.add_parser("templates", help="列出内置模板名"))
+    add_out(us.add_parser("types", help="列出 UI 元素类型名"))
+
+    ui_img = us.add_parser("images", help="官方 UI 图库（list_editor_catalog ui_image，1279 张）")
+    ui_img.add_argument("--category", default=None)
+    ui_img.add_argument("--name-contains", dest="name_contains", default=None)
+    ui_img.add_argument("--limit", type=int, default=40)
+    ui_img.add_argument("--offset", type=int, default=None)
+    add_out(ui_img)
+
     return ap
 
 
 def _modgen_cmd(args):
     c = getattr(args, "cmd", "") or ""
     sub = (getattr(args, "mp_cmd", None) or getattr(args, "tex_cmd", None)
-           or getattr(args, "bp_cmd", None) or getattr(args, "world_cmd", None))
+           or getattr(args, "bp_cmd", None) or getattr(args, "world_cmd", None)
+           or getattr(args, "ui_cmd", None))
     if sub:
         return "%s %s" % (c, sub)
     if c == "prefab":
@@ -1877,11 +2136,31 @@ def _modgen_summary(args, out):
         return str(out)[:200]
     c = getattr(args, "cmd", "") or ""
     sub = (getattr(args, "mp_cmd", None) or getattr(args, "tex_cmd", None)
-           or getattr(args, "bp_cmd", None) or getattr(args, "world_cmd", None) or "")
+           or getattr(args, "bp_cmd", None) or getattr(args, "world_cmd", None)
+           or getattr(args, "ui_cmd", None) or "")
     if out.get("ok") is False or out.get("error"):
         err = out.get("error") or out.get("message") or out.get("raw") or ""
         stage = (" @%s" % out["stage"]) if out.get("stage") else ""
         return "失败%s: %s" % (stage, str(err)[:220])
+
+    if c == "ui":
+        if sub in ("list", None):
+            return "UI 工程 %s 个（editor_open=%s）" % (out.get("total"), out.get("editor_open"))
+        if sub == "create":
+            return "建 UI 工程「%s」→ %s%s" % (getattr(args, "name", ""), out.get("uiid"),
+                                              ("（%s 节点）" % out.get("node_count")) if out.get("node_count") else "")
+        if sub == "tree":
+            return "UI 树 %s：%s 节点" % (getattr(args, "uiid", ""), out.get("nodecount"))
+        if sub in ("add", "set", "setcomp", "move"):
+            r = out.get("result") or {}
+            return "UI %s → nodecount=%s" % (sub, r.get("nodecount"))
+        if sub == "save":
+            return "UI 保存 %s saved=%s" % (getattr(args, "uiid", ""), out.get("saved"))
+        if sub == "delete":
+            return "删 UI 工程 %s" % getattr(args, "uiid", "")
+        if sub in ("templates", "types"):
+            return "UI %s %d 项" % (sub, len(out.get(sub) or []))
+        return "UI %s %s" % (sub, json.dumps(out, ensure_ascii=False)[:120])
 
     if c == "state":
         return "编辑器=%s · 组件 %s 个" % ("是" if out.get("editor") else "否", out.get("count"))
@@ -2011,6 +2290,8 @@ async def main(argv):
                         out = await cmd_texture(b, args)
                     elif args.cmd == "modpack":
                         out = await cmd_modpack(b, args)
+                    elif args.cmd == "ui":
+                        out = await cmd_ui(b, args)
                     else:
                         ap.print_help()
                         return 0
