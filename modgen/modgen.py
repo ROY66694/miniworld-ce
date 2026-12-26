@@ -1662,8 +1662,12 @@ async def cmd_ui(b, args):
         if args.level is not None:
             sets.append('try("setLayerLevel(%d)", function() model:setLayerLevel(%d) end)' % (args.level, args.level))
             gets.append('g("getLayerLevel", function() return model:getLayerLevel() end)')
+        if getattr(args, "system_level", None) is not None:
+            lv = args.system_level
+            sets.append('try("setSystemUILayerDefine(%d)", function() model:setSystemUILayerDefine(%d) end)' % (lv, lv))
+            gets.append('g("GetSystemLayerDefine", function() return model:GetSystemLayerDefine() end)')
         if not sets:
-            return {"ok": False, "error": "ui opt 至少给一个：--open-show-mouse/--open-other-close-me/--mask/--mask-touch/--level"}
+            return {"ok": False, "error": "ui opt 至少给一个：--open-show-mouse/--open-other-close-me/--mask/--mask-touch/--level/--system-level"}
         txt = await b.lua(UI_OPT_LUA % (lua_str(uiid), "\n".join(sets), "\n".join(gets)))
         saved = None
         try:
@@ -2320,6 +2324,7 @@ def build_parser():
     uo.add_argument("--mask", default=None, help="on/off：遮罩")
     uo.add_argument("--mask-touch", dest="mask_touch", default=None, help="on/off：遮罩是否吃点击")
     uo.add_argument("--level", type=int, default=None, help="UI 层级（默认 1，越大越靠上）")
+    uo.add_argument("--system-level", dest="system_level", type=int, default=None, help="系统层级 0~4：0=无 1=小地图下 2=小地图上 3=背包下 4=背包上（UIProjectSet.systemLevel）")
     add_out(uo)
 
     add_out(us.add_parser("templates", help="列出内置模板名"))

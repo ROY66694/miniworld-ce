@@ -91,7 +91,7 @@ ui dup --uiid U --node N [--to P] [--name 新名]   复制节点（模型层 Pas
 ui anchor --uiid U --node N [--relation-h 1|2|3] [--relation-v 1|2|3] [--size-relation 1|2|3]
           [--pivot-x F --pivot-y F] [--pos-x-per on|off] [--pos-y-per on|off] [--w-per on|off] [--h-per on|off]
                                           锚点/百分比/轴心（ui_set 不支持这些，必须走这里；改完要 ui save）
-ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|off] [--mask on|off] [--mask-touch on|off] [--level N]
+ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|off] [--mask on|off] [--mask-touch on|off] [--level N] [--system-level 0~4]
                                           工程级开关（openShowMouse 默认 false=玩家点不到按钮；level 越大越上层）
 shot                                    截屏（返回 PNG 路径）
 ```

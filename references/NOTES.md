@@ -1052,7 +1052,7 @@ modgen.py ui delete --uiid U --confirm                       删工程（delete_
 | # | 缺口 | 状态 | 结论 |
 |---|------|------|------|
 | 1 | UI 工程 → 模组包/发布 | ✅ | `modgen modpack create --prefab <uiid>` 直接认 UI 工程（uiid 或工程名）→ 产出 `.mod`（`res_list=[uiid]`），`modpack show/delete` 正常 |
-| 2 | 按钮点击 → Lua 回调 | ⚠️ 半通 | 注册通（`AddTriggerEvent(TriggerEvent.UIButtonClick/UIBtnClick/UIButtonTouchBegin)` 均 ok），但 fgui `emit`/`click`/`hit` 三种模拟都不触发回调 → 原生触发通路未证实；详见 §2 |
+| 2 | 按钮点击 → Lua 回调 | ⚠️ 半通 | 注册通（`AddTriggerEvent(TriggerEvent.UIButtonClick/UIBtnClick/UIButtonTouchBegin)` 均 ok）；第二轮已能把 hit 打到我们按钮上（隐掉 10 个挡路 BG frame），但 fgui `simulateClick` / `dispatchEvent(13)` 仍不触发 → 原生 C++ 派发未证实；详见 §2 |
 | 3 | 运行时动态改 UI 属性 | ✅ | `CustomUI:SetText/SetFontSize/SetColor/SetTexture/SetPosition/SetSize/SetAlpha/RotateElement/HideElement/ShowElement` 全部 true（fgui snapshot 核验 `_2` rect 变 240x32 text='RUNTIME-TEXT-OK'）；**`CustomUI:GetSize` 不存在**（脚本导出表里是 `getSize`） |
 | 4 | 自定义 UI 贴图导入 | ❌ | 走「资源中心-自定义图片」云上传（`ResourceCenterCustomPicMgrInterface:OnUploadPicForPicSelector(resClass, folderIndex)` / `ResourceDataManager:SelectUploadPicFile`），无本地文件→resId 的纯脚本通道；见 §4 |
 | 5 | 节点删除/复制/改名 | ✅ | 改名 `ui set props{name}`；删节点 `ui del-node --confirm`（`delete_asset kind=ui_node` → `{removed:true,nodecount}`）；复制 `ui dup`（`UIEditorModel:CopyNodeInfoToPasteboard` + `PasteNode`，见 §5） |
@@ -1081,7 +1081,14 @@ modgen.py modpack delete --uuid <uuid> → ok（已清掉两个测试包）
   2. `fgui act op=click target=<btn>`（`InputProcessor:simulateClick`）→ 无回调
   3. `fgui hit x y` → 命中被挡：先被 `groot/6` 的 `miniui.Window`（试玩工具条「开始试玩/重置地图」，全屏 touchable，invoke `hide` 可隐）挡住；隐掉后又被 `2/0 InMapSetMainAutoGen`（GComponent，没有 `hide` 方法）挡住 → **我们 UI 在 `FGUI_STRATA_BACKGROUND` 层（groot/0/4），游戏 HUD/InMapSet 都在它上面**
   4. 关掉 openShowMouse 的问题：工程 `openShowMouse` 默认 **false** → `modgen ui opt --open-show-mouse on` 置 true（`UIEditorModel:setOpenShowMouse`）+ save；再试仍未触发
-- 结论/下一步：`UI.Button.NewClick` 的派发只在**真实原生输入**（或更高层的 CustomUI 管理器）里发生，Lua 侧 `dispatchEvent` 不产生 ScriptSupport 事件。要验证得靠：真鼠标点（需游戏窗口可见，本轮桌面截图里看不到游戏窗口）或把 UI 提到 `systemLevel/level`（`UIProjectSet.systemLevel` 4=背包上 / `level` 越大越上）后再试。命令已就位：`ui opt --level N`、`ui anchor`。**发布前请保守：按钮回调按「已注册，待真机确认」写。**
+- **第二轮再试（仍未通，但把「hit 被挡」这个障碍清掉了）**：
+  1. `ui opt --uiid <U> --system-level 4 --level 4 --open-show-mouse on` → 全 true、saved=true（`UIEditorModel:setSystemUILayerDefine(4)`，0=无/1=小地图下/2=小地图上/3=背包下/4=背包上；运行时 UI 仍在 `FGUI_STRATA_BACKGROUND/DeveloperUIRoot` 下，没换层）。
+  2. 重跑 `probe_ui_rt.lua`（START / RT1 / RT2-READY 全中，进试玩）→ `fgui find cls=GButton limit=900` 找到我们的两个按钮：`…_10` ref 71891 rect(336,124,142,61)、`…_11` ref 71894 rect(356,144,142,61)。`fgui hit 407 154` 命中 `MainInterfaceAutoGen/chatBtn`（全屏假按钮）。
+  3. **global Lua 隐藏挡路层**：`GRoot:getInstance()`（注意是冒号调用；`GRoot.getInstance` 无参 pcall 会报 wrong number of arguments）→ `getChildAt(0)`（=FGUI_STRATA_BACKGROUND）→ `numChildren()/getChildAt(i)`；把除 `DeveloperUIRoot` 和 `PlayMainFrameAutoGen` 之外的 10 个 frame 全部 `setVisible(false)`（MainInterfaceOperate / GameWaterMarkAutoGen / StoreInGameCastAutoGen / miniMap / SceneEditorMainframeAutoGen / SceneTreeMainAutoGen / ObjOperateFrameAutoGen / MainInterfaceAutoGen / ResourceBagMainAutoGen / RankAutoGen）。⚠ 千万别隐 PlayMainFrameAutoGen（`ensure_editor` 要点它的 `m2_EditorBackBtn` 回编辑器）。
+  4. 再 `fgui hit 407 154` → **命中我们自己的按钮 `7723553000199543719-9366_11`**（GButton，ref 71894）。
+  5. 对它 `fgui act op=click target={"ref":"71894"}`（`InputProcessor:simulateClick`，返回 ok=true）→ **仍无 CLICK 日志**；对 `…_10` 本体 `fgui act op=emit event=UIEventType_Click target={"ref":"71891"}` → 也无（read_debug_log grep UIRT2 total 仍=3）。注：`act` 的 `target` 必须传对象 `{"ref":"…"}`，传字符串会 INVALID_PARAMS；action 用 `{"action":"act","op":"click"}`。
+  6. 回编辑器：`ensure_editor` 正常（before="false" → after="true"），隐层不影响返回。
+- 结论（两轮合并）：**挡路问题已解决（能命中到我们的按钮），但 fgui 的 simulateClick / dispatchEvent 都不会产生 ScriptSupport 触发** → `UI.Button.Click/NewClick` 的派发应在原生 C++ CustomUI 运行时（真点击时），Lua 层模拟不了。要最终定论只能：真鼠标点（游戏窗口可见时）或发布后真机点。**发布前请保守：按钮回调按「已注册，待真机确认」写。**
 
 ### 3. 缺口3：运行期改 UI 属性（已封装成可用写法）
 
@@ -1135,7 +1142,7 @@ modgen.py ui anchor --uiid U --node N \
 ### 8. `ui opt`（工程级开关，实测）
 
 ```
-modgen.py ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|off] [--mask on|off] [--mask-touch on|off] [--level N]
+modgen.py ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|off] [--mask on|off] [--mask-touch on|off] [--level N] [--system-level 0~4]
 ```
 - `UIEditorModel` setter：`setOpenShowMouse / setOpenOherCloseMe(注意拼写) / setMaskSwitch / setMaskTouchSwitch / setLayerLevel`，对应 getter `getOpenShowMouse / getOpenOtherCloseMe / getMaskSwitch / getMaskTouchSwitch / getLayerLevel`。
 - 实测：`--open-show-mouse on --level 2` → `setOpenShowMouse(True)=true | setLayerLevel(2)=true | getOpenShowMouse=true | getLayerLevel=2`，saved=true。
