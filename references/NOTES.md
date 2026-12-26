@@ -1092,6 +1092,19 @@ modgen.py modpack delete --uuid <uuid> → ok（已清掉两个测试包）
   6. 回编辑器：`ensure_editor` 正常（before="false" → after="true"），隐层不影响返回。
 - 结论（两轮合并）：**挡路问题已解决（能命中到我们的按钮），但 fgui 的 simulateClick / dispatchEvent 都不会产生 ScriptSupport 触发** → `UI.Button.Click/NewClick` 的派发应在原生 C++ CustomUI 运行时（真点击时），Lua 层模拟不了。要最终定论只能：真鼠标点（游戏窗口可见时）或发布后真机点。**发布前请保守：按钮回调按「已注册，待真机确认」写。**
 
+- **第三轮（真 SendInput 真光标，2026-12-26 晚）—— 同一套输入通路下：原生按钮能收 touch_begin，我们的按钮不能**
+  1. 试玩里默认是「准星/捕获」态：SendInput 绝对坐标移到 (727,345) 后光标被立刻吸回屏幕中心 (960,551) → 直接点根本点不到别处。
+  2. `python mwctl.py do '发键 `'`（PostMessage 反引号）→ 光标释放：SendInput 移到 (727,345) 停住不弹回。
+  3. 试玩里先 `fgui act op=invoke method=hide target={"ref":"<miniui.Window ref>"}`（groot/6，每次进试玩 ref 都变，例 117636 / 112005），再 global-Lua 跑 `%TEMP%\g20_hide_all.lua` 隐 18 个挡路层（保留 DeveloperUIRoot + PlayMainFrameAutoGen）。
+  4. 隐完：`fgui hit 407 154` → 命中我们按钮（GLoader `icon` → click_target GButton `…_11`）；global Lua `GRoot:getInstance():getObjByPos({x=407,y=154})` **引擎自己的命中测试也返回 `icon`**；从 icon 往上 `getParent` 走：icon→_11→_1→<uiid>→匿名→DeveloperUIRoot→FGUI_STRATA_BACKGROUND→GRoot，isTouchable/isVisible 全 true。
+  5. **对照组（同一状态）**：SendInput 点左下 ⏸（`PlayMainFrameAutoGen/m2_EditorBackBtn`，屏幕 (416,828)）→ `fgui events poll` 立刻抓到 `touch_begin`（seq 33）✅，也证明 events 订阅在试玩里是活的。
+  6. **实验组（清空 events 后）**：SendInput 点我们按钮屏幕 (727,345) → `next_seq` 不动、0 条 touch_begin（连空 target 的 entry 都没有 ⇒ 根本没冒泡到 GRoot）。`发键 \`` 前后各试一次，结果一样。
+  7. 工程状态：`ui opt --system-level 4 --level 4 --open-show-mouse on` 已 saved；运行时 UI 仍挂 `FGUI_STRATA_BACKGROUND/DeveloperUIRoot`（没换层）；openShowMouse=true 并不会让试玩自动放光标（仍要按 `）。
+  8. 进出：UI 编辑器开着时 `modgen run` 点 runModel **30s 进不去试玩**（playtest_not_started）。要「保存退出」(fGUI click QuickBtns/n1) → 回「背包·界面」屏 → 点右上 ✕（约屏幕 1562,235）→ 回世界编辑视图 → 再 run 正常（4s 进试玩）。
+  9. 源码发现：官方 UI 工程的「界面组件触发器」本来就有 UI 按钮事件：`scriptsupporttriggerfactor.lua` 1120001="UI.Button.Click"、1120004="UI.Button.TouchBegin"、1120006="UI.Button.Click<1>"（带 uielement 参数）、1120007="UI.Button.TouchBegin<1>"；`developeredittriggerctrl.lua:AddCustomUIBtnTrigger(btnid)` → `AddItemData(1,1120006)` + `libraryParam1={factor=14,param=btnid}`；`componentdef.lua`：UIButtonClick="UI.Button.NewClick"、UIBtnClick="UI.Button.Click"。
+  10. UI 编辑器路径（试到一半卡住、**没保存**）：顶栏「触发器」(QuickBtns/n4) → 「添加触发器」(VisualCodeMainViewAutoGen/topTouchNode) → 事件选「当前界面的 按钮 被点按」→ 生成块 `当前界面的 [❗元件 ▾] 被 [点击 ▾]` → 点「元件 ▾」→「选择元件 → 未选择 → 选择 >」→ 进「层级设置」面板（GTree mailList，根行 `mcp_hud_root`）→ **点根行树不展开**（simulateClick 无效或树要别的展开手势）→ 卡住。另有不需要选元件的事件「当前界面任意按钮被 点击」(1120001) 可绕开选元件这一步（未试到）。
+  - 第三轮结论：**问题不在「挡路/命中」也不在「光标没释放」** —— 同一状态同一次真点击，原生按钮能收 touch_begin、我们的 CustomUI 按钮不能（尽管引擎 hit 返回我们）。卡在「命中节点 → MiniUIEventDispatcher 派发 touch 冒泡」这一步（疑似 DeveloperUIRoot 子树不参与 GRoot touch 冒泡，或要 UI 工程的界面组件触发器/交互开关注册后才接）。**下一步候选**：① UI 编辑器加「当前界面任意按钮被 点击」事件 → 保存 → 同一套真点击测 events 有没有 touch_begin；② 查 UI 工程有没有「交互」开关字段。
+
 ### 3. 缺口3：运行期改 UI 属性（已封装成可用写法）
 
 ```lua
@@ -1171,3 +1184,37 @@ modgen.py ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|o
 - `modgen/modgen.py`：`cmd_ui` + `get / del-node / dup / anchor / opt` 五个子命令 + `UI_ANCHOR_LUA / UI_OPT_LUA / UI_DUP_LUA`；`_resolve_prefab_arg` 认 UI 工程 uiid/名字；`_modgen_summary` 补 5 个分支；`ui` 子命令 help 更新。
 - 探针脚本：`modgen/probe_ui_rt.lua`（运行期读/写 CustomUI + 四种触发器注册；print 必须带 display_name `ui_rt2` 才被 `modgen run` grep 到）。
 - 测试残留（没删，等收尾统一清）：UI 工程 `7723553000199543719-9366`（12→11 节点，含 `_11` 重复按钮、`_5` anchor 改过、openShowMouse=true、level=2）；脚本组件 `ui_rt2`（`c77235550918486168719369`）；试玩状态可能仍开着（`modgen state` 看）。
+---
+
+## 20. 豆包虚拟桌面解剖 = Windows 子会话(child session)，已在其中把迷你世界跑起来（2026-12-26 晚）
+
+**结论：豆包的「虚拟桌面」就是 Windows 8+ 的 child session（子会话）。** 独立的桌面/光标/前台窗口/输入队列，但同一用户、同一份文件系统与注册表、窗口互不可见；系统同一时刻只允许一个活动子会话，随父会话一起走。
+
+### 20.1 实锤
+
+- `qwinsta`：`7a78855482a04fa781dc#0  Roy  7  Active`；session 7 内 csrss/winlogon/dwm/explorer/sihost/rdpclip/rdpinput + `pip_main.exe --type=helper` 共 27 个进程（20:34 起）。
+- 事件日志 TerminalServices-LocalSessionManager：id 41/42 会话仲裁 + id 21 登录成功 + id 22 Shell 启动通知；id 59 来源 `pip_main.exe --channel=10255 --type=main --auto_destroy_shadow_session`。
+- `WTSIsChildSessionsEnabled()`=True；从 session 1 调 `WTSGetChildSessionId()` 得 7 → session 7 是 session 1 的子会话。
+- pip_main.exe 字符串：`CreateShadowSession / DestroyShadowSession / SetShadowSessionVisible / SetShadowSessionRect / SetShadowSessionDisplaySettings / ConnectToShadowSession / TryRemoteInjectionShadowSession / WTSGetChildSessionId / WTSEnumerateProcessesW`。
+- 微软文档 child-sessions：WTSEnableChildSessions 打开；客户端要用 RDP ActiveX（mstscax.dll）设 `IMsRdpExtendedSettings.ConnectToChildSession = TRUE` 再 Connect，自动无凭据登录。
+
+### 20.2 往子会话里起进程（已打通）
+
+- 死路：拿 session 7 各进程 token 走 CreateProcessAsUser（除 CrossDeviceResume 全 err=5；且它的 token 起的进程秒退 0x8007045A）。
+- 可行：**SYSTEM 计划任务** `g24_syslaunch` → `%TEMP%\g24_syslaunch.exe`：读 `%TEMP%\g24_sysjob.txt`（行1=sessionId，行2=命令行，行3=可选 cwd）→ `WTSQueryUserToken(7)` → `DuplicateTokenEx(TokenPrimary)` → `CreateProcessAsUser`。
+  **三个必踩的坑**：① lpEnvironment 必须 IntPtr.Zero（传 CreateEnvironmentBlock 的 env → err=87）；② lpDesktop 必须 null（设 "winsta0\default" 进程秒退）；③ launcher 不能 WaitForSingleObject（等待版子进程不活）。
+- 验证：WinForms 探针 `g24_probe_exe.exe` 在 session 7 存活，GetCursorPos / SetCursorPos / 截图(1920x1080) / 窗体正常；`g24_shot.exe` 截 session 7 全屏 = 与用户桌面同壁纸同图标、无任何用户窗口。
+
+### 20.3 把迷你世界整个搬进子会话（实测 OK）
+
+1. sysjob 起 `E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe`（cwd 同目录）→ ~15s 后 `minigameapp.exe` 也在 session 7 起来，窗口类 `WinPlayer` 标题「迷你世界」。
+2. 首次启动自动下资源（462MB/1GB @24MB/s）→ 合并 core_res → 到 1.62.0.0 主界面（FPS 78.3）。
+3. session 7 里前台切换：单独 `SetForegroundWindow` 返回 False；`AttachThreadInput(当前线程, 前台线程)` + ShowWindow(9) + SetForegroundWindow + BringWindowToTop + SetFocus → 前台变成「迷你世界」。**同时间 session 1（用户）光标 (466,1064) 和前台窗口（豆包）纹丝不动。**
+4. session 7 里 `SetCursorPos(1490,298)` + `mouse_event(LEFTDOWN/UP)` 点掉「系统公告」弹窗的 X → 再截图：弹窗真的关了，回到「进入游戏」。**session 1 光标仍 (466,1064)、前台仍是豆包 —— 一点都不抢。**
+
+### 20.4 对 MWCE 的意义 / 下一步
+
+- 把游戏放进子会话后，模拟点击/键盘/光标全部消费在 session 7 自己的输入队列里，用户那边完全无感 → 「不抢焦点」可以靠这个同款机制彻底解决。
+- 待做：**自己创建子会话**（RDP ActiveX `ConnectToChildSession`，豆包是 pip_main 的 CreateShadowSession 自带画面窗口，我们得自己写 WinForms + mstscax AxMsRdpClient9 宿主）、子会话生命周期管理（豆包退出子会话销毁）、在 session 7 里常驻一个 agent（截图/点击/按键，文件或 socket 通信），再把 mwctl 的 fgclick 等改道。
+- 同用户 → 文件系统/注册表/游戏数据目录共享：session 7 读的就是 E:\游戏\迷你世界 同一份资源（实测更新资源成功）。
+- 临时工具都在 `%TEMP%\g24_*`（syslaunch/sysjob/shot/input/pair/run_s7）；SYSTEM 任务 `g24_syslaunch` 还在；session 7 是豆包建的，豆包关了它就没了。
