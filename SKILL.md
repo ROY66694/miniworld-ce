@@ -15,6 +15,7 @@ description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1
 | **mwctl.py**（兜底） | OCR 读屏 + 模拟鼠标点击（自带界面层级地图 `ui` / `what`，0 秒查） | mwrc 连不上 / 没注入 / 只有 UI 能干的事 |
 
 > 下面 `<PKG>` = 本 SKILL.md 所在目录（包根）。PowerShell 里先 `$env:PYTHONUTF8='1'`。
+> ⚠ 若本 SKILL.md 被单独装进 skill 目录（那里只有 `SKILL.md + references + scripts`，没有 `modgen/ tools/ mwrc/ third_party/`），`<PKG>` 要指回真正的包根目录（见 README 的安装位置）。
 
 ## 0. 路径速记
 
@@ -25,7 +26,7 @@ description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1
 | 链路 | `<PKG>\mwrc\start.ps1`（起服务 + 注入）· `<PKG>\mwrc\mw.ps1`（`& $mw ping` 等） |
 | 小工具 | `<PKG>\tools\lua.py` `fgs.py` `fgclick.py` `mwcall.py` `minidive_lua.py` `minidive_mcp_call.py` |
 | 日志看板 | `<PKG>\tools\actlog_viewer.ps1`（悬浮窗）· `<PKG>\tools\actlog_report.py`（HTML 时间线） |
-| 全量实测档案 | `<PKG>\references\NOTES.md`（74KB：逆向 + 实测，遇到怪事先去里面搜） |
+| 全量实测档案 | `<PKG>\references\NOTES.md`（~127KB：逆向 + 实测，遇到怪事先去里面搜） |
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -216,7 +217,6 @@ python <PKG>\tools\vdesk\vdesk.py shot out.png | click X Y | key 0D | fg 迷你�
 4. 存：`ui save --uiid <U>` → `saved:true`
 5. 显示（试玩里）：`create` 默认 `bind_to_scene=true` → 试玩时 UI 自动挂在 `DeveloperUIRoot` 下显示（`UIProjectSet.enterGameShow`）；脚本里也能 `Player:OpenUIView(Player:GetHostUin(), "<uiid>")` / `Player:HideUIView(uin, "<uiid>")`
    - ⚠ `HideUIView` 返回 true **不校验 uiid**；核验要看 `shot` 截图或 fgui snapshot 的 DeveloperUIRoot 子树（ref 要写 `{"ref":"2551","path":"groot/0/4"}`）
-6. 删：`ui delete --uiid <U> --confirm`
 6. 删：`ui delete --uiid <U> --confirm`
 7. 进阶（2026-12-26 ⑰ 节，全部实测）：
    - 锚点/百分比：`ui anchor --uiid <U> --node <N> --relation-h 3 --relation-v 1 --size-relation 2 --pivot-x 0 --pivot-y 0 --w-per on`（relation 水平 1居中/2左/3右；垂直 1居中/2上/3下；sizeRelation 1双向/2宽/3高）→ **改完记得 `ui save`**

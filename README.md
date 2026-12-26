@@ -24,7 +24,7 @@
 | `mwrc/` | `start.ps1` 一键起服务+注入 · `mw.py`/`mw.ps1` 调试 CLI · `README.md` |
 | `inject/` | 注入所需 4 个文件副本（`InjectorAPC.exe` `MwrcLoader_mm.dll` `inject.lua` `mwrc_connect.json`） |
 | `scripts/` | 旧通道：`mwctl.py` `ocr.ps1` `probe_direct.py` `probe_world.py` `examples/` |
-| `references/` | 文档：`NOTES.md`（74KB 实测全记录）+ 10 份专题（lua-api / ui-tree / save-generation / pitfalls …） |
+| `references/` | 文档：`NOTES.md`（~127KB 实测全记录）+ 11 份专题（lua-api / ui-tree / save-generation / pitfalls / mwctl-readme …） |
 | `third_party/` | `mwrc-main/`（mwrc 服务端源码）· `miniworld-mcp-main/`（MCP 插件源码）——**不含 `.venv`** |
 
 ## 环境要求
@@ -113,7 +113,7 @@ $mg = '<PKG>\modgen\modgen.py'
 
 | 平台 | 放哪 / 怎么说 |
 |---|---|
-| **豆包**（本机） | 已装好 skill：`…\.user_skills\mini-world-console\SKILL.md`（v6 已并入 modgen）。直接说：「帮我用 modgen 生成一个 XX 模组」即可触发 |
+| **豆包**（本机） | 已装好两份同内容的 skill：`…\.user_skills\miniworld-ce\SKILL.md` 与 `…\.user_skills\mini-world-console\SKILL.md`（文档+scripts 副本；`<PKG>` 指回本仓库目录）。直接说：「帮我用 modgen 生成一个 XX 模组」即可触发 |
 | **Claude Code** | 把包目录拷到 `~/.claude/skills/miniworld-ce/`（`SKILL.md` 在根），之后说「用 miniworld-ce 帮我…」；或者不入库，直接说「先读 `<PKG>\SKILL.md` 然后照做」 |
 | **Codex / 其它 agent** | 包里带 `AGENTS.md`，工作目录设成 `<PKG>` 就会提示读 `SKILL.md` |
 | **任何有 shell 的 AI** | 一句话模板：「你在 `<PKG>` 有迷你世界工具链。先读 `SKILL.md` 和 `references/NOTES.md`，然后照 SKILL 的命令帮我做：<你的需求>」 |
