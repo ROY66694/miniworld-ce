@@ -1,6 +1,6 @@
 ---
 name: miniworld-ce
-description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建模组包(.mod)、放官方蓝图、触发器、用 minidive 读写世界方块；也保留 mwctl.py 的 OCR 读屏点击兜底。当用户要求为迷你世界生成模组/地图/道具/方块/贴图、写或改 Lua 脚本、试玩校验、看日志、发布模组、或直接操控迷你世界时使用。
+description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、用 minidive 读写世界方块；也保留 mwctl.py 的 OCR 读屏点击兜底。当用户要求为迷你世界生成模组/地图/道具/方块/贴图、写或改 Lua 脚本、试玩校验、看日志、发布模组、或直接操控迷你世界时使用。
 ---
 
 # 迷你造物引擎 MWCE（miniworld-ce）v1.0 — 迷你世界 AI 模组生成工具链
@@ -60,7 +60,9 @@ blueprint list [--filter S]             官方蓝图目录
 blueprint place (--name N | --key K) --x X --y Y --z Z [--rotate 90] [--mirror] [--replace-all]
 prefab --action list | tree [--uuid U]
 prefab --action materials [--filter 图片]           已导入图片 → 材质 id（8_s_xxx）
-prefab --action create --name N --material 图片4|8_s_xxx|s_xxx [--kind model|basic] [--no-save]
+prefab --action create --name N --material 图片4|8_s_xxx|s_xxx [--kind model|basic] [--no-save]   自定义方块
+prefab --action create --kind item --item-kind food --name N [--icon 图片名|s_xxx] [--desc S] [--stack N] [--props JSON]
+                                        道具 prefab（item-kind: mess|tool|bow|projectile_item|food|equipment|gun；秒级）
 texture import --png F [--no-save] [--keep-open]    128/256 PNG → 图片资源 + 自定义方块 prefab + 保存（~12.5s）
 modpack list [--lib all|map]            模组库
 modpack create --name N --prefab U|名字 [--prefab ...] [--desc S]   → data/ugc/mods/<uuid>.mod
@@ -133,8 +135,10 @@ $mg = '<PKG>\modgen\modgen.py'
 
 1. `texture import --png <128x128.png>` → 返回 prefab uuid（建 图片资源 → 自定义方块 → 材质 → 保存）
 2. `prefab --action materials` 看可用材质（`8_s_xxx`）→ `prefab --action create --name my_block --material 图片4`
-3. `modpack create --name MyMod --prefab <uuid 或名字> --desc "..."` → `data/ugc/mods/<uuid>.mod`
-4. 发布走游戏内「发布」UI（见 NOTES ⑪）
+3. 道具：`prefab --action create --kind item --item-kind food --name my_item --icon 图片4 --desc "回复生命" --stack 32 [--props '{"usable":true}']`
+   → 0.5s 出道具 prefab（ItemEdit：name/desc/stackMax/icon…；image 图标 = customicon=true + icon=s_xxx）
+4. `modpack create --name MyMod --prefab <uuid 或名字> --desc "..."` → `data/ugc/mods/<uuid>.mod`（方块/道具 prefab 都能进包）
+5. 发布走游戏内「发布」UI（见 NOTES ⑪）
 
 ### C. 世界方块（minidive 通道，不依赖 11460）
 

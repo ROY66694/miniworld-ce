@@ -865,3 +865,64 @@ modgen.py modpack delete --uuid U
   → **必须按 `ControlType -eq Button` 过滤**再 `GetCurrentPattern(InvokePattern)`，否则抛 `Unsupported Pattern`
 - P/Invoke 的 `FindWindow($null, '标题')` 在 PowerShell 里 `$null` 会变空串导致找不到 → 用 `EnumWindows` + `GetWindowText` 找 hwnd
 - 外部直接 `ShowWindow(hwnd,4)` 能把窗显示出来，但不会改脚本里的 `$script:OverlayVisible`（测试自己搞出来的状态错位，正常用托盘/菜单不会）
+
+## ⑮ 道具 prefab（ItemEdit）—— MCP 直建打通 + modgen 封装（2026-12-26 晚，实测）
+
+**结论：道具 prefab 可以完全不走 UI、纯 MCP 秒级创建**：`create_prefab(source=item, item_kind=…)` → `node_component set ItemEdit` → `prefab_session save` → 回读；还能直接 `modpack create` 拉进 `.mod`。整条 CLI 一次 0.47s。
+
+### 1. create_prefab source=item 的 7 种 item_kind（都试过，全部 ok）
+
+| item_kind | template_id | 组件（get_prefab_tree 回读） |
+|---|---|---|
+| `mess` | templateMess | （本轮没细记组件；创建/删除都 ok） |
+| `tool` | templateTool | ItemEdit / Model / ToolEdit / DurabilityEdit |
+| `bow` | templateBow | （本轮没细记组件；创建/删除都 ok） |
+| `projectile_item` | templateProjectileItem | （本轮没细记组件；创建/删除都 ok） |
+| `food` | templateFood | ItemEdit / Model / FoodEdit |
+| `equipment` | templateEquipment | ItemEdit / Model / EquipEdit / DurabilityEdit |
+| `gun` | templateGun | ItemEdit / Model / GunEdit（上百个属性：rpm/baseDamage/bulletId/动画…） |
+
+- 不传 `item_kind` → 报错 `item_kind required`；合法值在上表。
+- `create_prefab` 的 `source` 枚举（文档）：`empty|template|block|item|object|official|preset`；`source=item` 必带 `item_kind`。
+- 默认 `classType=7`，`nodecount=1`，`node.instanceparam.meshtype=-1/objtype=7`。
+- gun 模板自带 `customicon=true, icon="1_15000"`（**说明 Picture 也可以是「数字_数字」串**）；equipment 模板默认 `icon={icon:"",itemid:10114}`、`desc="增加些许防御"`、`copyid=10114`、`stackMax=1`。
+
+### 2. ItemEdit 属性怎么改：`node_component action=set`
+
+```
+node_component {"action":"set","owid":…,"prefab_uuid":"r2_…","node_uuid":"s_…",
+                "component_name":"ItemEdit","property_name":"<name>","value":<v>}
+```
+- `node_uuid` = `get_prefab_tree` → `tree.root.uuid`（`s_…`，不是 prefab 的 r2_…）。
+- 实测可写并回读一致：`name`(String) / `desc`(String) / `stackMax`(Number) / `usable`(Bool) / `customicon`(Bool) / `icon`(Picture 传字符串)。
+- 其它常用（ItemEdit 属性表，取自 decrypted `…\framework\mod\item\itemedit.lua` `Item.propertys`）：
+  `name, desc, customicon, icon, stackMax, wieldScale, thirdPersonScale, qualityLevel, qualityIcon, useType,
+   usable, dropItemSize, showFPSHand, useType, triggerType, copyid, productType, newOperation, addSkills, effects…`
+- ⚠ 顺序：先 `customicon=true` 再 `icon=s_xxx`；都要在 `prefab_session save` 之前设。save 后再 set 不生效（要再 save）。
+
+### 3. 道具图标（贴图）= `customicon=true` + `icon="s_<uuid>"`（图片资源 uuid 字符串）
+
+- 实测写入：`icon` 原文 `{"__type__":"Picture","value":"s_599066279808376833"}`，`customicon=true` → **回读一致**，保存 ready。`s_599066279808376833` 就是之前 `texture import` 传的「图片4」的 `s_` 资源 uuid。
+- 依据（decrypted `miniui\module\ugc\sidebar\componentlist\params\paramobjtype.lua` ~L98）：Picture 值是字符串时走 `ResourceDataMgr:GetResDataByuuid(value)`（→ 资源 uuid），是 table 时走 `{icon, itemid}`（原版道具图标）。所以「自定义图片图标 = 图片资源的 s_ 串」格式对得上。
+- ⚠ **未做 UI 目视验证**：没在编辑器里点开道具预制体肉眼看图标是否渲染成图片（回读/保存是硬证据，渲染效果待人工确认）。
+- `get_prefab_dependencies` 只有 `["item_11012"]`（模型），不含图标资源 s_xxx（和方块材质的依赖表一样不列/或素材依赖不入 dependIds，别拿它判有没有挂上）。
+
+### 4. modgen 封装（已加）
+
+```
+modgen.py prefab --action create --kind item --item-kind <mess|tool|bow|projectile_item|food|equipment|gun>
+         --name <N> [--icon 图片名|s_xxx|8_s_xxx] [--desc S] [--stack N] [--props '{"usable":true}'] [--no-save]
+```
+- 也接受 `--material` 当图标（同 `--icon`）；不传 `--kind` 但传了 `--item-kind` 自动按 item 走；道具默认名 `modgen_item`。
+- 内部 `create_item_prefab()`（modgen.py）：create_prefab(source=item, item_kind, save=true, validate=true) → get_prefab_tree 取 root.uuid → node_component set（name + desc + stackMax + props + customicon/icon）→ prefab_session save → get_prefab_tree 回读校验（icon/desc 串在树里）。返回 `{ok,uuid,kind:"item",item_kind,icon,props[],verified,saved,elapsed,steps[],icon_info}`。
+- 实测（run1）：`--kind item --item-kind food --name modgen_item_test --icon 图片4 --desc "AI 造的道具：吃了回血" --stack 32 --props '{"usable":true}'`
+  → ok=true，uuid `r2_7723538182562372519_9347`，templateFood，icon `s_599066279808376833`，save bytes 2699，ready=true，cfgId=10000009，**0.47s**。
+  回读：组件 `[ItemEdit, Model, FoodEdit]`，`name=modgen_item_test / desc=… / stackMax=32 / customicon=True / icon=s_599066279808376833 / usable=True` ✓
+- 接 modpack：`modpack create --name "AI道具测试包" --prefab r2_7723538182562372519_9347` → ok，uuid `46ebcf3f-…`，mod_size 3691B ✓（测完已删）。
+- 清理：`delete_asset {kind:"prefab", uuid, confirm:true}` → deleted/prefab_deleted=true；`prefab --action list` 不再显示。
+  ⚠ 盘上 `ugc\scene\prefabs\item\<uuid>.uprefab` / `.uprefab_temp` 文件在 delete 后可能仍留在目录里（list 不显示，同 block）；不影响使用，但不齐整。
+- 本轮清掉了全部探针：`modgen_item_probe*`（7 个 kind 探针 + 最初 tool 探针 `r2_7723535936294476711_9304`）与 `modgen_item_test`、测试模组包。现在世界 prefab 列表回到 `[modgen_texblock, mcp_texblock, modgen_demo]`。
+
+### 5. 本轮新增/改动的文件
+- `modgen/modgen.py`：+ `ITEM_KINDS` / `create_item_prefab()` / cmd_prefab create 的 item 分支 / prefab argparse 新参数（--item-kind --icon --desc --stack --props；--kind 加 item）
+- 同步到 `miniworld-ce\modgen\modgen.py`、`miniworld-ce\references\NOTES.md`、两份 SKILL.md

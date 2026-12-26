@@ -1172,6 +1172,80 @@ async def create_block_prefab(b, owid, name, material=None, block_kind="model", 
             "elapsed": round(time.time() - t0, 2), "steps": steps}
 
 
+ITEM_KINDS = ["mess", "tool", "bow", "projectile_item", "food", "equipment", "gun"]
+
+
+async def create_item_prefab(b, owid, name, item_kind, icon=None, props=None, do_save=True):
+    """MCP 快路径建道具 prefab（NOTES ⑮）：
+       create_prefab(source=item, item_kind) → 取根节点 uuid → node_component set
+       （ItemEdit: name/desc/stackMax/customicon/icon/...）→ prefab_session save → get_prefab_tree 回读校验。
+       icon: 图片资源 uuid（s_xxx；传 8_s_xxx 会自动去掉 8_ 前缀）。"""
+    t0 = time.time()
+    steps = []
+    try:
+        r = await b.call("create_prefab", {"source": "item", "item_kind": item_kind, "name": name,
+                                            "owid": owid, "save": True, "validate": True})
+    except ToolError as exc:
+        return {"ok": False, "stage": "create_prefab", "error": str(exc), "elapsed": round(time.time() - t0, 2)}
+    uuid = _find_prefab_uuid(r)
+    steps.append({"step": "create_prefab", "ok": bool(uuid), "uuid": uuid,
+                  "template_id": r.get("requested_template_id") if isinstance(r, dict) else None})
+    if not uuid:
+        return {"ok": False, "stage": "create_prefab", "raw": r, "elapsed": round(time.time() - t0, 2)}
+
+    try:
+        tr = await b.call("get_prefab_tree", {"uuid": uuid, "owid": owid})
+    except ToolError as exc:
+        return {"ok": False, "stage": "get_prefab_tree", "error": str(exc), "uuid": uuid,
+                "elapsed": round(time.time() - t0, 2)}
+    node_uuid = (((tr or {}).get("tree") or {}).get("root") or {}).get("uuid")
+    if not node_uuid:
+        return {"ok": False, "stage": "get_prefab_tree", "error": "no root.uuid", "uuid": uuid,
+                "elapsed": round(time.time() - t0, 2)}
+
+    to_set = {"name": name}
+    to_set.update(props or {})
+    if icon:
+        to_set["customicon"] = True
+        to_set["icon"] = icon[2:] if icon.startswith("8_") else icon
+    for k, v in to_set.items():
+        try:
+            await b.call("node_component", {"action": "set", "owid": owid, "prefab_uuid": uuid,
+                                            "node_uuid": node_uuid, "component_name": "ItemEdit",
+                                            "property_name": k, "value": v})
+        except ToolError as exc:
+            return {"ok": False, "stage": "node_component set %s" % k, "error": str(exc), "uuid": uuid,
+                    "elapsed": round(time.time() - t0, 2)}
+    steps.append({"step": "node_component set ItemEdit", "ok": True, "props": sorted(to_set)})
+
+    saved = None
+    if do_save:
+        try:
+            sv = await b.call("prefab_session", {"action": "save", "uuid": uuid, "owid": owid})
+            saved = bool(sv.get("saved"))
+            ss = sv.get("save_status") if isinstance(sv.get("save_status"), dict) else {}
+            steps.append({"step": "prefab_session save", "ok": saved, "bytes": sv.get("bytes"),
+                          "ready": ss.get("ready"), "cfgId": ss.get("cfgId")})
+        except ToolError as exc:
+            return {"ok": False, "stage": "prefab_session save", "error": str(exc), "uuid": uuid,
+                    "elapsed": round(time.time() - t0, 2)}
+
+    verified = None
+    try:
+        tr2 = await b.call("get_prefab_tree", {"uuid": uuid, "owid": owid})
+        s = json.dumps(tr2, ensure_ascii=False)
+        checks = [str(to_set[k]) in s for k in ("icon", "desc") if k in to_set]
+        verified = all(checks) if checks else True
+        steps.append({"step": "get_prefab_tree verify", "ok": verified})
+    except ToolError as exc:
+        steps.append({"step": "get_prefab_tree verify", "ok": False, "error": str(exc)[:200]})
+
+    ok = (not do_save or saved is not False) and (verified is not False)
+    return {"ok": bool(ok), "uuid": uuid, "name": name, "kind": "item", "item_kind": item_kind,
+            "icon": to_set.get("icon"), "props": sorted(to_set), "verified": verified, "saved": saved,
+            "elapsed": round(time.time() - t0, 2), "steps": steps}
+
+
 async def cmd_prefab(b, args):
     act = args.action
     if act == "tree":
@@ -1195,7 +1269,40 @@ async def cmd_prefab(b, args):
         return {"ok": True, "total": len(mats), "materials": mats}
 
     if act == "create":
-        name = getattr(args, "name", None) or "modgen_block"
+        kind = getattr(args, "kind", None) or ("item" if getattr(args, "item_kind", None) else "model")
+        name = getattr(args, "name", None) or ("modgen_item" if kind == "item" else "modgen_block")
+        if kind == "item":
+            item_kind = getattr(args, "item_kind", None)
+            if not item_kind:
+                return {"ok": False, "stage": "args",
+                        "error": "--kind item 需要 --item-kind（%s）" % "|".join(ITEM_KINDS)}
+            if item_kind not in ITEM_KINDS:
+                return {"ok": False, "stage": "args", "error": "未知 --item-kind: %s" % item_kind,
+                        "valid": ITEM_KINDS}
+            icon_id = None
+            icon_info = None
+            icon_spec = getattr(args, "icon", None) or getattr(args, "material", None)
+            if icon_spec:
+                mat_id, icon_info = await _resolve_material(b, icon_spec, args.owid)
+                if not mat_id:
+                    return {"ok": False, "stage": "resolve_icon",
+                            "error": "找不到图标图片: %s" % icon_spec, "info": icon_info}
+                icon_id = mat_id[2:] if mat_id.startswith("8_") else mat_id
+            props = {}
+            if getattr(args, "desc", None) is not None:
+                props["desc"] = args.desc
+            if getattr(args, "stack", None) is not None:
+                props["stackMax"] = args.stack
+            raw_props = getattr(args, "props", None)
+            if raw_props:
+                try:
+                    props.update(json.loads(raw_props))
+                except Exception as exc:
+                    return {"ok": False, "stage": "args", "error": "--props 不是合法 JSON: %s" % exc}
+            res = await create_item_prefab(b, args.owid, name, item_kind, icon=icon_id, props=props,
+                                            do_save=not getattr(args, "no_save", False))
+            res["icon_info"] = icon_info
+            return res
         mat_id = None
         mat_info = None
         if not getattr(args, "no_material", False) and getattr(args, "material", None):
@@ -1204,7 +1311,7 @@ async def cmd_prefab(b, args):
                 return {"ok": False, "stage": "resolve_material", "error": "找不到材质: %s" % args.material,
                         "info": mat_info}
         res = await create_block_prefab(b, args.owid, name, material=mat_id,
-                                        block_kind=getattr(args, "kind", None) or "model",
+                                        block_kind=kind,
                                         do_save=not getattr(args, "no_save", False))
         res["material_info"] = mat_info
         return res
@@ -1657,14 +1764,21 @@ def build_parser():
     bpp.add_argument("--type", default="official")
     add_out(bpp)
 
-    pf = sub.add_parser("prefab", help="世界 prefab 库：--action list|tree|create|materials")
+    pf = sub.add_parser("prefab", help="世界 prefab 库：--action list|tree|create|materials（create: --kind model|basic=方块, item=道具）")
     pf.add_argument("--action", default="list", choices=["list", "tree", "create", "materials"])
     pf.add_argument("--uuid", default=None)
     pf.add_argument("--owid", type=int, default=DEFAULT_OWID)
-    pf.add_argument("--name", default=None, help="create: prefab 名（默认 modgen_block）")
+    pf.add_argument("--name", default=None, help="create: prefab 名（方块默认 modgen_block；道具默认 modgen_item）")
     pf.add_argument("--material", default=None,
-                    help="create: 材质 8_s_xxx / 图片 uuid s_xxx / 图片名（如 图片4）")
-    pf.add_argument("--kind", default="model", help="create: block_kind model|basic")
+                    help="create: 方块材质 8_s_xxx / 图片 uuid s_xxx / 图片名（如 图片4）；道具时当 --icon 用")
+    pf.add_argument("--kind", default=None, choices=["model", "basic", "item"],
+                    help="create: model|basic=自定义方块（默认）, item=道具 prefab（需 --item-kind）")
+    pf.add_argument("--item-kind", dest="item_kind", default=None, choices=ITEM_KINDS,
+                    help="道具类型: mess|tool|bow|projectile_item|food|equipment|gun")
+    pf.add_argument("--icon", default=None, help="道具图标: 图片名 / s_xxx / 8_s_xxx")
+    pf.add_argument("--desc", default=None, help="道具描述")
+    pf.add_argument("--stack", type=int, default=None, help="道具最大堆叠 stackMax")
+    pf.add_argument("--props", default=None, help='道具额外 ItemEdit 属性 JSON，如 \'{"usable":true}\'')
     pf.add_argument("--no-material", action="store_true", help="create: 不设材质（保留默认占位材质）")
     pf.add_argument("--no-save", action="store_true", help="create: 不调 prefab_session save")
     pf.add_argument("--filter", default=None, help="materials: 名称子串过滤")

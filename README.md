@@ -2,7 +2,7 @@
 
 > MiniWorld Creation Engine · GitHub: https://github.com/ROY66694/miniworld-ce · License: MIT
 
-《迷你世界》PC 1.61（开发 3.0）的 **AI 模组生成工具链** —— 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 发布。
+《迷你世界》PC 1.61（开发 3.0）的 **AI 模组生成工具链** —— 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 道具 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 发布。
 2026-12-26 打包。
 
 ---
@@ -73,6 +73,9 @@ $mg = '<PKG>\modgen\modgen.py'
 
 # 贴图 → 自定义方块 prefab
 & $py $mg texture import --png C:\work\pic128.png
+
+# 道具 prefab（item-kind: mess|tool|bow|projectile_item|food|equipment|gun）
+& $py $mg prefab --action create --kind item --item-kind food --name my_item --icon 图片4 --desc "回复生命" --stack 32
 
 # 模组包
 & $py $mg modpack create --name MyMod --prefab <uuid或名字> --desc "演示"
