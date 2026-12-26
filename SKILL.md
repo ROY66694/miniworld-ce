@@ -192,9 +192,16 @@ python <PKG>\tools\vdesk\vdesk.py shot out.png | click X Y | key 0D | fg 迷你�
 ```
 
 - **开着 vdesk 时 `mwctl.py` 所有命令自动改道进子会话**（`_vdesk_forward`：`%TEMP%\mwce_vdesk\state.json` 在 + 当前不在子会话 → 整条命令交给 vdesk.py 在子会话里跑）→ **照旧调 mwctl 即可**，点击/按键/截图都发生在子会话，用户光标/前台纹丝不动。关改道：`MWCE_NO_VDESK=1`
+- **开着 vdesk 时 `modgen.py world …`（minidive 通道）也自动改道进子会话**（`_vdesk_forward_world` → `vdesk.py run`）。原因：minidive 的共享内存/互斥体是 `Local\`（按会话隔离）+ `EnumWindows` 找窗口只枚举本会话 → MCP/keeper 必须和游戏在同一个会话里。**其它 modgen 子命令（state/run/trigger/ui/prefab/…走 11460 MCP 的）不用改道，照旧在 session 1 跑。**
+- **整条模组开发进 vdesk 的标准流程**（全部从 session 1 发命令）：
+  1. `vdesk.py start` → `vdesk.py exec '"E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe"' --cwd 'E:\游戏\迷你世界\miniworldLauncher'` → 等 ~50s 到主界面（已自动登录 1422646183 夏候姐姐）
+  2. `powershell -File <PKG>\mwrc\start.ps1`（跨会话注入子会话里的 minigameapp：InjectorAPC exit 0 → bridge alive；11460 已在 session 1 听着就复用）
+  3. 进测试世界编辑器（design 坐标，`mwctl click`，每步隔 2~4s）：`进入游戏 650 545` → 大厅弹窗（若有，如「百变换装间」）点 X `1205 134` → `开始游戏 795 270` → 世界卡片 `568 320`（modgen_test）→ `编辑模式 715 555` → `mwctl state` 应回 `world_captured`
+  4. `modgen.py state` / `list` / `ui list`（11460）→ OK；`modgen.py world info`（自动转投子会话）→ OK
+- 子会话进程是**用户环境块**（vdesk_launcher 用 `CreateEnvironmentBlock(hdup)` + `CreateProcessAsUser(..., CREATE_UNICODE_ENVIRONMENT)`）→ APPDATA/USERPROFILE 指向 `C:\Users\Roy`，游戏才会登录、才能看到用户世界。（不传时继承 SYSTEM 环境 → 未登录、点进入游戏弹「注册新迷你号」）
 - 需要**管理员**；子会话与用户同账户（文件/注册表共享、窗口互不可见）；同一时刻只允许一个子会话（豆包「虚拟桌面」占着时先 `vdesk.py kill-session`）
 - ⚠ 子会话刚出现时 `WTSQueryUserToken` 会 err=1008，要 ~25s 就绪（start 已内置每 4s 重投、75s 超时）；子会话里跑 mwctl 要用带 Pillow 的 python（PATH 上的 `python` 有，venv 没有）→ vdesk.py 自动挑
-- 细节：`references/NOTES.md` §20（20.5 自制子会话、20.6 正式入口）
+- 细节：`references/NOTES.md` §20（20.5 自制子会话、20.6 正式入口、20.7 模组开发全链路进 vdesk）
 
 ### F. 自定义 UI（界面工程，`modgen ui`）
 

@@ -1288,3 +1288,45 @@ python tools/vdesk/vdesk.py mwctl --timeout 120 <mwctl 参数…>   # 在子会�
 - 限制：需要管理员；系统同一时刻只允许一个子会话（豆包「虚拟桌面」占着会提示 `kill-session`）；`stop` 后 WTSGetChildSessionId 会短暂还返回旧 id（等 ~1–2s 才消失）。
 
 **收尾**：实验用的 session 10 已注销；`%TEMP%\g24_*` / `g25_*` 旧探针还在（不在仓库）；工作副本 `迷你世界控制台\` 已同步（mwctl.py + tools\vdesk + tools\child_session）；GitHub `ROY66694/miniworld-ce` 已提交推送。
+
+---
+
+## 20.7 模组开发全链路搬进 vdesk（2026-12-26 夜，实测通车）
+
+**目标**：以后模组开发（游戏进程 / mwrc 注入 / mwctl 点击 / modgen 全链路）都跑在 vdesk 子会话里；actlog 置顶悬浮窗留在 session 1。
+
+### 改了哪几处（已修）
+
+1. **`vdesk_launcher.cs`：子进程环境块必须用用户环境**。原来 `CreateProcessAsUser(..., lpEnvironment = null)` → 子会话进程继承 SYSTEM 的环境（`APPDATA=C:\WINDOWS\system32\config\systemprofile\AppData\Roaming`、`TEMP=C:\WINDOWS\TEMP`、`USERNAME=DESKTOP-O7U3MPI$`）→ 迷你世界读不到 `%APPDATA%\miniworddata110` → 主界面右上角「账号登录」、点「进入游戏」弹「注册新迷你号」。
+   修法：`CreateEnvironmentBlock(out env, hdup, false)` → `CreateProcessAsUser(hdup, ..., flags=0x400 CREATE_UNICODE_ENVIRONMENT, env, ...)` → `DestroyEnvironmentBlock(env)`。
+   坑：不带 `CREATE_UNICODE_ENVIRONMENT(0x400)` 会 `err=87 ERROR_INVALID_PARAMETER`。
+   修后：子会话 `cmd /c set` → `USERPROFILE=C:\Users\Roy`、`APPDATA=C:\Users\Roy\AppData\Roaming`、`USERNAME=Roy`；游戏主界面显示「1422646183(夏候姐姐)」，右上角变「账号管理」。
+2. **`tools/vdesk/vdesk.py` 新增 `run` 子命令**：`vdesk.py run [--timeout N] [--cwd D] -- <exe> [args...]`，机制同 mwctl（写 mbcs 的 `%TEMP%\mwce_vdesk\run_child.cmd` → 计划任务 `run_in_session` 投递 → 轮询 `run_rc.txt` → 回传 `run_out.txt` 原文 + 退出码）；脚本里 `set MWCE_VDESK_INNER=1`、`set PYTHONUTF8=1`。
+3. **`modgen/modgen.py` 的 `world` 子命令自动转投子会话**（`_vdesk_forward_world`，放在 `main()` 最前）：
+   **原因**：minidive 原生桥接的共享内存/互斥体是 `Local\mwb-<guid>-<pid>`（Local = 按会话命名空间隔离），`_main_window_tid()` 用 `EnumWindows`（只枚举本会话窗口）→ MCP/keeper 在 session 1 attach 子会话里的游戏永远超时（实测 `state=waiting`，20s 后 `AttachTimeout`）。
+   做法：`%TEMP%\mwce_vdesk\state.json` 在且当前 session ≠ `state.session_id` → `subprocess.run([sys.executable, "-X", "utf8", vdesk.py, "run", "--timeout", "300", "--", sys.executable, "-X", "utf8", modgen.py, "world", ...])`，原样返回退出码。`MWCE_VDESK_INNER=1` / `MWCE_NO_VDESK=1` 关闭。
+   **只有 `world` 需要转投**：其它 modgen 子命令走 11460 MCP（streamable HTTP，session 1 的 mwrc 服务端提供）→ 不受会话隔离影响。
+
+### 通车实测记录（2026-12-26 22:28~22:52，session 13 / 游戏 pid 20548）
+
+| 步骤 | 命令（都在 session 1 发） | 结果 |
+|---|---|---|
+| ① 开虚拟桌面 | `vdesk.py stop`（旧 s12）→ `vdesk.py start --verbose` | 重编 vdesk_launcher.exe；host session=13 → agent pid 21212（首次 err=87 → 加 0x400 后 ok env=user） |
+| ② 验证 env | `vdesk.py exec "cmd /c set > %TEMP%\g27_env_s13.txt"` | APPDATA=C:\Users\Roy\AppData\Roaming、USERNAME=Roy ✓ |
+| ③ 起游戏 | `vdesk.py exec '"E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe"' --cwd <同目录>` → 等 ~50s | `list` 见 WinPlayer「迷你世界」pid 20548；主界面已登录 1422646183(夏候姐姐) |
+| ④ 注入 mwrc | `powershell -File <PKG>\mwrc\start.ps1`（11460 复用 session 1 已有 pid） | InjectorAPC exit 0 → attached to pid 20548 → payload ok → **bridge alive（跨会话注入 OK）** |
+| ⑤ 进编辑器 | `mwctl click 650 545` → 弹窗 X `click 1205 134` → `click 795 270` → `click 568 320` → `click 715 555` → 等 15s | `mwctl state` → **world_captured**（window 1296×759，k=1.0；窗口左上 (312,160)，screen = design + (312,160)） |
+| ⑥ modgen 11460 | `modgen.py state` / `list` / `ui list` | editor=true，count=2（ui_rt2 脚本 + 世界组件1 触发器）✓；ui list 10 个工程 ✓ |
+| ⑦ modgen world | `modgen.py world info`（session 1 发，自动转投） | 10s 返回 player [211,71,801]、world_token c26944…、OWID=83491291913127 mode=god ✓；actions.jsonl 记 `world info` ok:true |
+
+### 导航坐标（本次实测，design，1296×759）
+
+主界面「进入游戏」 650,545 → 大厅可能弹活动弹窗（这次是「百变换装间上线」），右上 X design 1205,134 → 「开始游戏」卡 795,270 → 地图列表「modgen_test」卡 568,320（旧 ui-tree 写的 470,300 会点到「创建新世界」）→ 卡片详情「编辑模式」715,555。
+旧配方（ui-tree 行 25）的「世界卡片 470,300」按实际列表位置为准；活动弹窗每次标题不同，先截图确认，design = 屏幕坐标 − (312,160)。
+
+### 注意
+
+- actlog 置顶悬浮窗（`tools/actlog_viewer.cmd`）留在 session 1 手起；它读的 `<PKG>\modgen\logs\actions.jsonl` 是同一用户共享文件 → 子会话里 modgen 写入的也照常显示。
+- minidive 的 keeper 在子会话里是「游戏启动后才 attach」（`_adopt(initial=True)`）——本次成功；若以后遇到 ACE `protected`，按 minidive 的提示：先在子会话里跑一次 `modgen world info`（把 MCP/keeper 起在子会话里）再起游戏。
+- `vdesk.py run` 默认 `--timeout 180`；modgen world 转发用 300s。
+- 子会话 `stop` 会注销 session（游戏一起没）；下次开发重新走 ①→⑤。

@@ -475,6 +475,63 @@ def cmd_exec(a):
     print("sent to session %d: %s" % (cs, a.cmdline))
 
 
+def cmd_run(a):
+    """在子会话里跑任意命令行，把 stdout/stderr 原样带回来，并返回它的退出码。
+
+    用法: vdesk.py run [--timeout N] [--cwd D] -- <exe> [args...]
+    机制同 cmd_mwctl：写一个 .cmd（mbcs）→ SYSTEM 计划任务投递到子会话 → 轮询 rc 文件。
+    脚本里设 MWCE_VDESK_INNER=1（给会自我转发的脚本做防递归标记）。
+    """
+    st = load_json(STATE) or {}
+    cs = st.get("session_id") or child_session_id()
+    if not cs:
+        raise SystemExit("没有子会话，先 vdesk.py start")
+    argv = list(a.argv or [])
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        raise SystemExit("用法: vdesk.py run [--timeout N] [--cwd D] -- <exe> [args...]")
+    out = os.path.join(BASE, "run_out.txt")
+    rc = os.path.join(BASE, "run_rc.txt")
+    for p in (out, rc):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+    argline = subprocess.list2cmdline(argv)
+    inner = '%s > "%s" 2>&1' % (argline, out)
+    cwd = a.cwd or os.getcwd()
+    script = ('@echo off\r\nset MWCE_VDESK_INNER=1\r\nset PYTHONUTF8=1\r\ncd /d "%s"\r\n%s\r\necho %%ERRORLEVEL%% > "%s"\r\n'
+              % (cwd, inner, rc))
+    sp = os.path.join(BASE, "run_child.cmd")
+    with open(sp, "w", encoding="mbcs", errors="replace", newline="") as f:
+        f.write(script)
+    ensure_task()
+    run_in_session(cs, 'cmd.exe /c "%s"' % sp)
+    t0 = time.time()
+    while time.time() - t0 < a.timeout:
+        if os.path.exists(rc) and os.path.getsize(rc) > 0:
+            break
+        time.sleep(0.25)
+    if not os.path.exists(out):
+        print("[vdesk] run 无输出（超时 %.0fs?）: %s" % (a.timeout, inner))
+        return 1
+    try:
+        with open(out, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read()
+        sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        sys.stdout.flush()
+    except Exception as e:
+        print("[vdesk] run 读输出失败: %s" % e)
+    code = -1
+    try:
+        with open(rc, "r", encoding="utf-8", errors="replace") as f:
+            code = int(f.read().strip())
+    except Exception:
+        pass
+    return code
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="vdesk.py", description="MWCE 虚拟桌面（Windows 子会话）")
     sub = ap.add_subparsers(dest="c", required=True)
@@ -523,6 +580,12 @@ def main(argv=None):
     s.add_argument("args", nargs=argparse.REMAINDER)
     s.add_argument("--timeout", type=float, default=120.0)
     s.set_defaults(fn=cmd_mwctl)
+
+    s = sub.add_parser("run", help="在子会话里跑任意命令并回传 stdout/stderr 与退出码")
+    s.add_argument("--timeout", type=float, default=180.0)
+    s.add_argument("--cwd", default=None)
+    s.add_argument("argv", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_run)
 
     a = ap.parse_args(argv)
     if hasattr(a, "fn") is False:

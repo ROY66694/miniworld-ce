@@ -934,7 +934,7 @@ GOAL_MAP = [
     {"goal": "新建/换成一份新脚本", "say": "新建脚本 / 换一份脚本 / 写新脚本", "how": "自己写好 .lua（母本 scripts/examples/template.lua，OnStart 里 print 一个 ASCII 标记）→ ask 帮我改一下代码 <lua> 看到 <标记>（全流程）", "from": ["any"], "to": "play（调试面板开着）"},
     {"goal": "窗口最小化/被挡住时跑", "say": "最小化 / 后台 / 遮挡", "how": "不用管：do/batch 自动 唤醒→干活→缩回并把焦点还给原窗口；单命令 state/shot/see 会唤醒采样但不缩回", "from": ["any"], "to": "不变"},
     {"goal": "窗口被拉成各种形状/挪了位置", "say": "窗口变形 / 缩放 / 怪形状", "how": "不用管：设计坐标(参考 1296×759) + 锚点自动换算 k=min(客户区宽/1280, 客户区高/720)；px 锚点不缩放（CEF 菜单）", "from": ["any"], "to": "不变"},
-    {"goal": "游戏卡死/没启动", "say": "重启 / launch", "how": "Stop-Process -Name minigameapp -Force → launch → 导航 进入游戏(650,545)→开始游戏(795,270)→世界卡片(470,300)→编辑模式(715,555)（仅 1296×759 实测）", "from": ["any"], "to": "world / editor"},
+    {"goal": "游戏卡死/没启动", "say": "重启 / launch", "how": "Stop-Process -Name minigameapp -Force → launch → 导航 进入游戏(650,545)→（大厅活动弹窗 X 1205,134）→开始游戏(795,270)→世界卡片(568,320)→编辑模式(715,555)（仅 1296×759 实测）", "from": ["any"], "to": "world / editor"},
 ]
 
 

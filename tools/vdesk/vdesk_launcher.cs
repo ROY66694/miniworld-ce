@@ -1,8 +1,12 @@
 // vdesk_launcher.cs — MWCE 虚拟桌面的「投递器」。
 // 由 SYSTEM 计划任务（mwce_vdesk_launch）以 SYSTEM 身份运行：
 //   读 <base>\launcher_job.txt（行1=sessionId，行2=命令行，行3=可选 cwd）
-//   WTSQueryUserToken(sessionId) → DuplicateTokenEx(TokenPrimary) → CreateProcessAsUser
-// 关键（实测）：lpEnvironment 必须 null、lpDesktop 必须 null、不要 WaitForSingleObject。
+//   WTSQueryUserToken(sessionId) → DuplicateTokenEx(TokenPrimary) → CreateEnvironmentBlock → CreateProcessAsUser
+// 关键（实测）：
+//   - lpEnvironment 不能是 null：null 时子进程继承 SYSTEM 的环境（APPDATA/USERPROFILE 指向
+//     C:\WINDOWS\system32\config\systemprofile），迷你世界就读不到用户的 miniworddata110 → 未登录、看不到世界。
+//     必须用 CreateEnvironmentBlock(hdup) 给用户环境块；用完 DestroyEnvironmentBlock。
+//   - lpDesktop 必须 null、不要 WaitForSingleObject。
 // <base> = 本 exe 所在 bin 目录的上一级（...\mwce_vdesk），日志写 <base>\launcher.log。
 using System;
 using System.IO;
@@ -17,6 +21,10 @@ class VdeskLauncher
     static extern bool DuplicateTokenEx(IntPtr hExistingToken, uint dwDesiredAccess, IntPtr lpTokenAttributes, int ImpersonationLevel, int TokenType, out IntPtr phNewToken);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern bool CreateProcessAsUser(IntPtr hToken, string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+    [DllImport("userenv.dll", SetLastError = true)]
+    static extern bool CreateEnvironmentBlock(out IntPtr lpEnvironment, IntPtr hToken, bool bInherit);
+    [DllImport("userenv.dll", SetLastError = true)]
+    static extern bool DestroyEnvironmentBlock(IntPtr lpEnvironment);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr hProcess, uint acc, out IntPtr hToken);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr hToken, bool disableAll, ref TOKEN_PRIVILEGES newState, uint len, IntPtr prev, IntPtr retlen);
@@ -68,12 +76,20 @@ class VdeskLauncher
                 outl += "DuplicateTokenEx ok=" + okd + " err=" + Marshal.GetLastWin32Error() + "\r\n";
                 if (okd)
                 {
+                    IntPtr env = IntPtr.Zero;
+                    bool oke = CreateEnvironmentBlock(out env, hdup, false);
+                    outl += "CreateEnvironmentBlock ok=" + oke + " err=" + Marshal.GetLastWin32Error() + "\r\n";
+                    if (!oke) env = IntPtr.Zero;
                     STARTUPINFO si = new STARTUPINFO();
                     si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
                     si.lpDesktop = null;
                     PROCESS_INFORMATION pi;
-                    bool okc = CreateProcessAsUser(hdup, null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, cwd, ref si, out pi);
-                    outl += "CreateProcessAsUser ok=" + okc + " err=" + Marshal.GetLastWin32Error() + " pid=" + pi.dwProcessId + " cwd=" + (cwd ?? "null") + "\r\n";
+                    // 关键：CreateEnvironmentBlock 给的是 Unicode 环境块，必须带 CREATE_UNICODE_ENVIRONMENT(0x400)，
+                    // 否则 CreateProcessAsUser 报 err=87(ERROR_INVALID_PARAMETER)。
+                    uint flags = env != IntPtr.Zero ? 0x00000400u : 0u;
+                    bool okc = CreateProcessAsUser(hdup, null, cmd, IntPtr.Zero, IntPtr.Zero, false, flags, env, cwd, ref si, out pi);
+                    outl += "CreateProcessAsUser ok=" + okc + " err=" + Marshal.GetLastWin32Error() + " pid=" + pi.dwProcessId + " cwd=" + (cwd ?? "null") + " env=" + (env != IntPtr.Zero ? "user" : "null") + "\r\n";
+                    if (env != IntPtr.Zero) DestroyEnvironmentBlock(env);
                 }
             }
             File.AppendAllText(logF, outl);

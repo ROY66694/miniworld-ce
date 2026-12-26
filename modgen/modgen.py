@@ -2709,7 +2709,54 @@ def _modgen_summary(args, out):
     return json.dumps(out, ensure_ascii=False)[:160]
 
 
+def _vdesk_forward_world(argv):
+    """vdesk 虚拟桌面转发：`modgen.py world ...` 在 session 1 跑会连不上游戏。
+
+    原因：minidive 原生桥接的共享内存/互斥体是 `Local\\`（按会话隔离），找主窗口线程用
+    EnumWindows（只枚举本会话窗口）→ keeper 在 session 1 永远 attach 不上子会话里的游戏。
+    所以 world 命令必须和游戏在同一个子会话里跑：若 vdesk 在运行且当前进程不在子会话 →
+    用 `vdesk.py run` 把整条 modgen 命令投进子会话执行，输出/退出码原样带回来。
+    返回退出码；不适用（不在 vdesk 场景 / 已在子会话内 / 关了转发）返回 None。
+    """
+    if os.environ.get("MWCE_VDESK_INNER") == "1" or os.environ.get("MWCE_NO_VDESK") == "1":
+        return None
+    if not argv or argv[0] != "world":
+        return None
+    base = os.path.join(os.environ.get("TEMP") or os.environ.get("TMP") or "", "mwce_vdesk")
+    stf = os.path.join(base, "state.json")
+    if not os.path.exists(stf):
+        return None
+    try:
+        with open(stf, "r", encoding="utf-8") as f:
+            sid = int(json.load(f).get("session_id") or 0)
+    except Exception:
+        return None
+    if not sid:
+        return None
+    try:
+        import ctypes
+        now = ctypes.c_ulong(0)
+        ctypes.windll.kernel32.ProcessIdToSessionId(ctypes.windll.kernel32.GetCurrentProcessId(), ctypes.byref(now))
+        if int(now.value) == sid:
+            return None
+    except Exception:
+        return None
+    vdesk = os.environ.get("MWCE_VDESK_PY") or os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "vdesk", "vdesk.py"))
+    if not os.path.exists(vdesk):
+        return None
+    me = os.path.abspath(__file__)
+    cmd = [sys.executable, "-X", "utf8", vdesk, "run", "--timeout", "300", "--",
+           sys.executable, "-X", "utf8", me] + list(argv)
+    r = subprocess.run(cmd)
+    return r.returncode
+
+
 async def main(argv):
+    if argv and argv[0] == "world" and "-h" not in argv and "--help" not in argv:
+        rc = _vdesk_forward_world(argv)
+        if rc is not None:
+            return rc
     ap = build_parser()
     args = ap.parse_args(argv)
     if not args.cmd:
