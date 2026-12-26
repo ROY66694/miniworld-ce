@@ -21,7 +21,7 @@ python <MWCTL> see          # ~1-2s：OCR 读屏 状态 + 屏幕文字(带坐标
 3. 一条命令全自动（导入→保存→返回→试玩→看日志→等日志）：
 
 ```powershell
-python <MWCTL> ask 帮我改一下代码 C:\Users\Roy\AppData\Local\Temp\doubao_cu\xxx.lua 看到 MYMOD-OK
+python <MWCTL> ask 帮我改一下代码 %TEMP%\doubao_cu\xxx.lua 看到 MYMOD-OK
 # 等价：python <MWCTL> do "跑脚本 C:\...\xxx.lua MYMOD-OK"
 ```
 4. 看输出最后有没有 `✅ 日志校验通过`；退出码 0 = 成功。

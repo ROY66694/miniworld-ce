@@ -115,7 +115,7 @@ world --发键 esc--> menu --发键 esc--> world
 
 ### 脚本文件在磁盘哪里
 
-`%APPDATA%\miniworddata110\data\w83486996945831\ugc\scene\logic\components\scripts\`
+`%APPDATA%\miniworddata110\data\w<owid>\ugc\scene\logic\components\scripts\`
 
 | 文件 | 说明 |
 |---|---|
@@ -129,9 +129,9 @@ world --发键 esc--> menu --发键 esc--> world
 
 ## 5. 游戏安装与用户数据
 
-- 游戏目录：`E:\游戏\迷你世界\miniworldLauncher\`（里面 `MicroMiniNew.exe` 是启动器；另见 `迷你世界启动器\CreateBlocksLauncher`；搜过全目录没有 .lua 官方文档）
-- 用户数据：`%APPDATA%\miniworddata110\`（`data\worlds\w83486996945831\` 地图存档；`data\w83486996945831\` 开发工程）
-- 当前测试世界：「夏侯姐姐的玩法」（简易布局）。
+- 游戏目录：`<游戏目录>\`（里面 `MicroMiniNew.exe` 是启动器；另见 `迷你世界启动器\CreateBlocksLauncher`；搜过全目录没有 .lua 官方文档）
+- 用户数据：`%APPDATA%\miniworddata110\`（`data\worlds\w<owid>\` 地图存档；`data\w<owid>\` 开发工程）
+- 当前测试世界：「<测试世界名>」（简易布局）。
 
 ### 卡死重启后的手动导航坐标（仅 1296×759 实测，设计坐标大概按 lt 换算）
 依次点：`进入游戏 (650,545)` → 大厅活动弹窗右上 X `1205,134`（有弹窗才点）→ `开始游戏 (795,270)` → `世界卡片 (568,320)` → `编辑模式 (715,555)`，启动后约 20s 出窗。

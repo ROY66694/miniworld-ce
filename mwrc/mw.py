@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """mw.py - CLI for the Mini World (迷你世界) mwrc + miniworld-mcp bridge.
 
-Runs with the mwrc venv python:
-  C:\\Users\\Roy\\Doubao\\chats\\2026-12-20\\new-chat\\迷你世界控制台\\third_party\\mwrc-main\\.venv\\Scripts\\python.exe
+Runs with the mwrc venv python (in your work copy / package):
+  <PKG>\third_party\mwrc-main\.venv\Scripts\python.exe
 
 Commands:
   ping

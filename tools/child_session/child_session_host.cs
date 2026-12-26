@@ -19,7 +19,7 @@ public class RdpAx : AxHost
 
 class G25Host
 {
-    const string LOG = @"C:\Users\Roy\AppData\Local\Temp\g25_host.log";
+    static readonly string LOG = Path.Combine(Path.GetTempPath(), "g25_host.log");
 
     static void L(string s)
     {

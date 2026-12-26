@@ -30,16 +30,23 @@ try:
 except Exception:
     def _al(*a, **k):
         return {}
+import mwce_config as _cfg
 
-ROOT = Path(r"D:\123\迷你\minidive3.0mcp-原生桥接完整版-20261221\minidive3.0mcp")
-PY = ROOT / ".venv" / "Scripts" / "python.exe"
+
+def _paths():
+    """minidive 根目录与 python：环境变量 MINIDIVE_ROOT / MINIDIVE_PY 或 <PKG>/config.local.json。"""
+    root = _cfg.minidive_root()
+    if not root:
+        raise SystemExit(_cfg.MINIDIVE_HINT)
+    return root, _cfg.minidive_py(root)
 
 
 def _params():
+    root, py = _paths()
     return StdioServerParameters(
-        command=str(PY),
-        args=["-B", "-X", "utf8", "-u", str(ROOT / "server.py")],
-        cwd=str(ROOT),
+        command=str(py),
+        args=["-B", "-X", "utf8", "-u", str(root / "server.py")],
+        cwd=str(root),
     )
 
 

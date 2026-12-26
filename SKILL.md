@@ -1,11 +1,11 @@
 ---
 name: miniworld-ce
-description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除）、用 minidive 读写世界方块；也保留 mwctl.py 的 OCR 读屏点击兜底。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、发布模组、或直接操控迷你世界时使用。
+description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除）、用 minidive 读写世界方块；也保留 mwctl.py 的 OCR 读屏点击兜底。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
 # 迷你造物引擎 MWCE（miniworld-ce）v1.0 — 迷你世界 AI 模组生成工具链
 
-一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 发布。
+一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
 **两条控制通道**（默认用第一条；第一条连不上才用第二条）：
 
@@ -27,6 +27,25 @@ description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1
 | 小工具 | `<PKG>\tools\lua.py` `fgs.py` `fgclick.py` `mwcall.py` `minidive_lua.py` `minidive_mcp_call.py` |
 | 日志看板 | `<PKG>\tools\actlog_viewer.ps1`（悬浮窗）· `<PKG>\tools\actlog_report.py`（HTML 时间线） |
 | 全量实测档案 | `<PKG>\references\NOTES.md`（~127KB：逆向 + 实测，遇到怪事先去里面搜） |
+
+## 0.5 首次配置（每台机器一次；仓库里不带任何个人路径 / 账号 / 世界 ID）
+
+个人相关的东西一律不进代码，统一由 `modgen/mwce_config.py` 解析：**环境变量 > `<PKG>\config.local.json`（已在 `.gitignore`，不会入库）> 无（报错并给指引）**。
+
+| 值 | 环境变量 | `config.local.json` 字段 | 说明 |
+|---|---|---|---|
+| 目标世界 owid | `MWCE_OWID` | `owid`（整数） | `run/closed-loop/heal/texture/prefab/modpack create` 的默认世界；**没配会直接报错并提示**；单次可用 `--owid N` 覆盖 |
+| 迷你世界启动器目录 | `MWCE_GAME_DIR` | `game_dir` | 里面要有 `MicroMiniNew.exe`（`mwctl launch` / 进 vdesk 起游戏用） |
+| minidive 根目录 | `MINIDIVE_ROOT` | `minidive_root` | 里面要有 `server.py`（只有 `modgen world …` 子命令用） |
+| minidive 的 python（可选） | `MINIDIVE_PY` | `minidive_py` | 缺省 `<minidive_root>\.venv\Scripts\python.exe` |
+| 注入目录 | — | — | `mwrc\start.ps1 -InjectDir <目录>`，默认 `%USERPROFILE%\mwrc_inject` |
+
+```powershell
+Copy-Item <PKG>\config.example.json <PKG>\config.local.json
+notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root（用不到的留空/删掉）
+```
+
+（`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -101,7 +120,7 @@ shot                                    截屏（返回 PNG 路径）
 ```
 
 **退出码**：run / heal / trigger / blueprint / prefab / shot / world / texture / modpack → 0=ok；2=`need_fix`（heal 需要外部修复）；1=失败。`state`/`list`/`check` 恒 0。
-**默认世界 owid = 83491291913127（modgen_test）**——换世界加 `--owid N`（或改 modgen.py 的 DEFAULT_OWID）。
+**世界 owid 不再写死**：读 `MWCE_OWID` 环境变量或 `<PKG>\config.local.json` 的 `owid`（见 §0.5）；**没配时 `run / closed-loop / heal / texture / prefab / modpack create` 会直接报错并给出提示**；单次可用 `--owid N` 覆盖。（`state/list/check/delete/attach/cleanup/shot/trigger/blueprint/world/ui` 不吃 owid）
 
 ### run 的内部状态机（一次 3.4~4.4 s）
 
@@ -162,7 +181,7 @@ $mg = '<PKG>\modgen\modgen.py'
 3. 道具：`prefab --action create --kind item --item-kind food --name my_item --icon 图片4 --desc "回复生命" --stack 32 [--props '{"usable":true}']`
    → 0.5s 出道具 prefab（ItemEdit：name/desc/stackMax/icon…；image 图标 = customicon=true + icon=s_xxx）
 4. `modpack create --name MyMod --prefab <uuid 或名字> --desc "..."` → `data/ugc/mods/<uuid>.mod`（方块/道具 prefab 都能进包）
-5. 发布走游戏内「发布」UI（见 NOTES ⑪）
+5. **发布交给用户**：AI 到这里就停——把成品位置整理清楚告诉用户（`.mod` 路径 / prefab uuid / UI 工程名 / 模组名），由用户自己在游戏里走「发布」UI + 审核（步骤见 NOTES ⑪）。**AI 不自动发布、不代点「发布」按钮**（云同步 ≠ 发布）
 
 ### C. 世界方块（minidive 通道，不依赖 11460）
 
@@ -188,18 +207,18 @@ python <PKG>\scripts\mwctl.py ask "帮我改一下代码 C:\work\x.lua 看到 MY
 ```powershell
 python <PKG>\tools\vdesk\vdesk.py start        # 开：起子会话宿主(-hidden) → 拿 session id → SYSTEM 任务投递常驻 agent（首次等 ~25s）
 python <PKG>\tools\vdesk\vdesk.py status|stop  # 看状态 / 关（退 agent → 杀宿主 → 注销子会话）
-python <PKG>\tools\vdesk\vdesk.py exec '"E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe"' --cwd 'E:\游戏\迷你世界\miniworldLauncher'
+python <PKG>\tools\vdesk\vdesk.py exec '"<游戏目录>\MicroMiniNew.exe"' --cwd '<游戏目录>'
 python <PKG>\tools\vdesk\vdesk.py shot out.png | click X Y | key 0D | fg 迷你世界 | list | state
 ```
 
 - **开着 vdesk 时 `mwctl.py` 所有命令自动改道进子会话**（`_vdesk_forward`：`%TEMP%\mwce_vdesk\state.json` 在 + 当前不在子会话 → 整条命令交给 vdesk.py 在子会话里跑）→ **照旧调 mwctl 即可**，点击/按键/截图都发生在子会话，用户光标/前台纹丝不动。关改道：`MWCE_NO_VDESK=1`
 - **开着 vdesk 时 `modgen.py world …`（minidive 通道）也自动改道进子会话**（`_vdesk_forward_world` → `vdesk.py run`）。原因：minidive 的共享内存/互斥体是 `Local\`（按会话隔离）+ `EnumWindows` 找窗口只枚举本会话 → MCP/keeper 必须和游戏在同一个会话里。**其它 modgen 子命令（state/run/trigger/ui/prefab/…走 11460 MCP 的）不用改道，照旧在 session 1 跑。**
 - **整条模组开发进 vdesk 的标准流程**（全部从 session 1 发命令）：
-  1. `vdesk.py start` → `vdesk.py exec '"E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe"' --cwd 'E:\游戏\迷你世界\miniworldLauncher'` → 等 ~50s 到主界面（已自动登录 1422646183 夏候姐姐）
+  1. `vdesk.py start` → `vdesk.py exec '"<游戏目录>\MicroMiniNew.exe"' --cwd '<游戏目录>'` → 等 ~50s 到主界面（已自动登录 <uin> <玩家昵称>）
   2. `powershell -File <PKG>\mwrc\start.ps1`（跨会话注入子会话里的 minigameapp：InjectorAPC exit 0 → bridge alive；11460 已在 session 1 听着就复用）
   3. 进测试世界编辑器（design 坐标，`mwctl click`，每步隔 2~4s）：`进入游戏 650 545` → 大厅弹窗（若有，如「百变换装间」）点 X `1205 134` → `开始游戏 795 270` → 世界卡片 `568 320`（modgen_test）→ `编辑模式 715 555` → `mwctl state` 应回 `world_captured`
   4. `modgen.py state` / `list` / `ui list`（11460）→ OK；`modgen.py world info`（自动转投子会话）→ OK
-- 子会话进程是**用户环境块**（vdesk_launcher 用 `CreateEnvironmentBlock(hdup)` + `CreateProcessAsUser(..., CREATE_UNICODE_ENVIRONMENT)`）→ APPDATA/USERPROFILE 指向 `C:\Users\Roy`，游戏才会登录、才能看到用户世界。（不传时继承 SYSTEM 环境 → 未登录、点进入游戏弹「注册新迷你号」）
+- 子会话进程是**用户环境块**（vdesk_launcher 用 `CreateEnvironmentBlock(hdup)` + `CreateProcessAsUser(..., CREATE_UNICODE_ENVIRONMENT)`）→ APPDATA/USERPROFILE 指向 `%USERPROFILE%`，游戏才会登录、才能看到用户世界。（不传时继承 SYSTEM 环境 → 未登录、点进入游戏弹「注册新迷你号」）
 - 需要**管理员**；子会话与用户同账户（文件/注册表共享、窗口互不可见）；同一时刻只允许一个子会话（豆包「虚拟桌面」占着时先 `vdesk.py kill-session`）
 - ⚠ 子会话刚出现时 `WTSQueryUserToken` 会 err=1008，要 ~25s 就绪（start 已内置每 4s 重投、75s 超时）；子会话里跑 mwctl 要用带 Pillow 的 python（PATH 上的 `python` 有，venv 没有）→ vdesk.py 自动挑
 - 细节：`references/NOTES.md` §20（20.5 自制子会话、20.6 正式入口、20.7 模组开发全链路进 vdesk）
@@ -240,7 +259,7 @@ python <PKG>\tools\vdesk\vdesk.py shot out.png | click X Y | key 0D | fg 迷你�
 ## 6. 红线（别做）
 
 - 别直接改 `%APPDATA%\miniworddata110\data\w<owid>\ugc\**` 的 `.script / .uprefab`（加密 ZIP；内存里的世界才是真源）→ 改脚本一律走 `modgen run`
-- **云同步 ≠ 发布**；正式发布必须走游戏内「发布」+ 审核
+- **发布交给用户**：AI 完成后只交付成品与位置说明（`.mod` 路径 / prefab uuid / UI 工程名 / 模组名），**不自动发布、不代点「发布」按钮**；正式发布必须由用户在游戏内走「发布」UI + 审核（云同步 ≠ 发布）
 - 别并发多个 modgen / mwctl（串行调用）
 - 别重启 / 杀 `minigameapp.exe`（会要重新注入）
 - 别臆造没验证过的 Lua API
@@ -269,9 +288,9 @@ python <PKG>\tools\vdesk\vdesk.py shot out.png | click X Y | key 0D | fg 迷你�
 
 ## 8. 环境事实速记
 
-- 游戏：`E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe` → 进程 `minigameapp.exe`
+- 游戏：`<游戏目录>\MicroMiniNew.exe` → 进程 `minigameapp.exe`
 - 世界目录：`%APPDATA%\miniworddata110\data\w<owid>\`（`ugc\` 下是 UGC 3.0 工程）
 - mwrc：11455（WS）· miniworld-mcp：11460（MCP，`http://127.0.0.1:11460/mcp`）
-- 测试世界：`modgen_test` owid `83491291913127`（玩家 uin 1422646183）
-- 注入文件：`<PKG>\inject\`（InjectorAPC.exe / MwrcLoader_mm.dll / inject.lua / mwrc_connect.json）；`start.ps1` 默认找 `C:\Users\Roy\mwrc_inject`（`-InjectDir` 可改）
+- 世界 owid / 玩家 uin / 昵称 都属于本机信息，**不在仓库里写**：配在 `config.local.json`（或 `MWCE_OWID`，见 §0.5）；文档里出现的 `modgen_test` 只是作者自测世界名，换机器时是你自己的世界
+- 注入文件：`<PKG>\inject\`（InjectorAPC.exe / MwrcLoader_mm.dll / inject.lua / mwrc_connect.json）；`start.ps1` 默认找 `%USERPROFILE%\mwrc_inject`（`-InjectDir` 可改）
 - 工具脚本跑法：`& <PY> <PKG>\tools\lua.py -e "return 1+1"`（exec_lua 内联）· `tools/fgs.py --screens`（界面列表）· `tools/fgclick.py 4/4/5/0`（按路径点）· `tools/mwcall.py <tool> '<json>'`（任意 MCP 工具）

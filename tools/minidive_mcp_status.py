@@ -3,8 +3,8 @@
 """走完整 MCP stdio 链路测 minidive3.0mcp：spawn server.py → initialize → list_tools → get_runtime_status(connect_game=True)。
 
 用法（用 minidive3.0mcp 自己的 .venv 的 python）：
-    & "D:\\123\\迷你\\minidive3.0mcp-原生桥接完整版-20261221\\minidive3.0mcp\\.venv\\Scripts\\python.exe" `
-        -B -X utf8 -u "C:\\Users\\Roy\\Doubao\\chats\\2026-12-20\\new-chat\\迷你世界控制台\\tools\\minidive_mcp_status.py"
+    python tools\\minidive_mcp_status.py
+    （minidive 目录用环境变量 MINIDIVE_ROOT 或 <PKG>/config.local.json 的 minidive_root 指定）
 
 大厅(未进图)下预期：get_runtime_status(connect_game=True) 返回 game_connected=false + game_error="RuntimeError: Enter a map first"
 → 说明 MCP server → miniworld_bridge_native → 游戏内 Lua 整条链路已通。
@@ -18,11 +18,17 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-ROOT = Path(r"D:\123\迷你\minidive3.0mcp-原生桥接完整版-20261221\minidive3.0mcp")
-PY = ROOT / ".venv" / "Scripts" / "python.exe"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "modgen"))
+import mwce_config as _cfg
+
+ROOT = _cfg.minidive_root()
+PY = _cfg.minidive_py(ROOT) if ROOT else None
 
 
 async def main():
+    if not ROOT or not (ROOT / "server.py").is_file():
+        print("FAILED: " + _cfg.MINIDIVE_HINT, flush=True)
+        return
     params = StdioServerParameters(
         command=str(PY),
         args=["-B", "-X", "utf8", "-u", str(ROOT / "server.py")],

@@ -1,6 +1,6 @@
 # mw_gui.ps1 — 迷你世界窗口的"后台"操作助手（不抢焦点、不动用户鼠标）
 # 用法：先 . 源引入，再调函数
-#   . 'C:\Users\Roy\Doubao\chats\2026-12-20\new-chat\迷你世界控制台\tools\mw_gui.ps1'
+#   . '<PKG>\tools\mw_gui.ps1'
 #   Get-MWInfo
 #   Invoke-MWShot -Path 'C:\...\shot.png'
 #   Send-MWClick -X 1020 -Y 103        # 客户端坐标(相对窗口客户区左上角)

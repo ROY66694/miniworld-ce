@@ -6,7 +6,7 @@
 2. **CEF 编辑器吃不到 SendInput 键盘**，也没法粘贴 → 不能往编辑器里打字/粘贴代码。一切代码进入游戏只能走「文件 → 打开」对话框（`dlgopen`）。
 3. **CEF 下拉菜单不在 CEF 子窗口里**（菜单栏/下拉是游戏自身 UI 绘制，只有代码区那个 `Chrome_WidgetWin_0`/`Chrome_RenderWidgetHostHWND` 子窗口，约 x=295,y=25 1120×737）。别对着子窗口 PostMessage 点菜单。
 4. **`.script` 正式文件是加密 ZIP**，不能直接写；`...script_temp\` 下的明文 `.script` 改了编辑器不认（编辑器读加密件）。只能「明文 .lua → 导入 → 保存」。
-5. **官方文档为零**：游戏目录 `E:\游戏\迷你世界\` 全目录搜不到 .lua；`%APPDATA%\miniworddata110\` 里也只有缓存/数据。API 资料只能靠自带模板（见 `lua-api.md`）。
+5. **官方文档为零**：游戏目录 `<游戏目录>\` 全目录搜不到 .lua；`%APPDATA%\miniworddata110\` 里也只有缓存/数据。API 资料只能靠自带模板（见 `lua-api.md`）。
 
 ## B. 16 条实操坑（v1~v4 实测攒的）
 

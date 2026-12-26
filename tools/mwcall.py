@@ -5,7 +5,7 @@
   python tools/mwcall.py <tool> '<json args>'
 例:
   python tools/mwcall.py prefab_session '{"action":"save","uuid":"r0_xxx"}'
-  python tools/mwcall.py get_prefab_tree '{"owid":83491291913127,"uuid":"r0_xxx"}'
+  python tools/mwcall.py get_prefab_tree '{"owid":<owid>,"uuid":"r0_xxx"}'
 """
 import asyncio
 import json

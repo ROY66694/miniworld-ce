@@ -3,5 +3,5 @@
     "port":  11455,
     "token":  "CHANGE_ME_MWRC_TOKEN",
     "protocol":  1,
-    "script":  "C:/Users/Roy/mwrc_inject/inject.lua"
+    "script":  "%USERPROFILE%/mwrc_inject/inject.lua"
 }

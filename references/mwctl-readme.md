@@ -57,7 +57,7 @@ AI（我）或你本人都可以用**一句话短语**完成一整套操作，�
 
 - Windows + Python 3.13（本机已装）+ Pillow（本机已装；缺了就跑 `python -m pip install pillow`）
 - 迷你世界 PC 版，窗口标题「迷你世界」、窗口类 `WinPlayer`（1.61.0 实测）
-- 运行方式：`python mwctl.py <命令>`；或写完整路径 `python "C:\Users\Roy\Doubao\chats\2026-12-20\new-chat\迷你世界控制台\mwctl.py" <命令>`
+- 运行方式：`python mwctl.py <命令>`；或写完整路径 `python "<工作副本>\mwctl.py" <命令>`
 - PowerShell 里中文输出：先 `$env:PYTHONUTF8='1'`
 
 ## 坐标系（窗口自适应）
@@ -119,7 +119,7 @@ k = min(客户区宽/1280, 客户区高/720)          # 等比缩放系数
 | 命令 | 作用 |
 |---|---|
 | `info` | 窗口位置/大小、客户区、缩放系数 k、是否最小化、前台窗口、光标、captured、**界面状态** |
-| `launch` | 未运行时启动迷你世界（`E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe`） |
+| `launch` | 未运行时启动迷你世界（`<游戏目录>\MicroMiniNew.exe`） |
 | `focus` | 把游戏窗口切到前台 |
 | `shot [文件] [--screen] [--full] [--crop X1 Y1 X2 Y2]` | 截游戏窗口 → PNG（默认 PrintWindow；`--screen` 屏幕抓；`--full` 整屏；`--crop` 裁剪）。最小化自动唤醒截完缩回 |
 | `click X Y [--anchor lt] [--norm] [--right] [--double] [--atomic]` | 点击（设计坐标，自动换算） |
@@ -277,7 +277,7 @@ state ──▶ 试玩/暂停/调试面板? ─是─▶ 退出试玩 ─┐
 
 ### 2. 脚本文件在磁盘哪里
 
-`%APPDATA%\miniworddata110\data\w83486996945831\ugc\scene\logic\components\scripts\`
+`%APPDATA%\miniworddata110\data\w<owid>\ugc\scene\logic\components\scripts\`
 
 | 文件 | 说明 |
 |---|---|
@@ -337,13 +337,13 @@ PowerShell 里一条短语就够：`python mwctl.py do "跑脚本 C:\path\my.lua
 
 ## 给下一个 AI 的交接提示
 
-- **如果是 AI 读这份东西**：优先读 Skill：`C:\Users\Roy\AppData\Local\Doubao\User Data\Default\.doubao\agent_mode\workspace\.user_skills\mini-world-console\SKILL.md`（配套 references 5 份，文档最全）。
+- **如果是 AI 读这份东西**：优先读 Skill：`<skills 目录>\mini-world-console\SKILL.md`（配套 references 5 份，文档最全）。
 - **工作流**：先 `python mwctl.py see`（或 `state`）看懂现在在哪、屏幕上有什么 → 有明确短语的动作直接 `do "..."`；模糊需求丢 `ask "..."`；要动屏幕上的文字用 `find <文字> --click`；固定按钮用 `hit <地标>`。
 - 改代码套路：自己把新 lua 写到 `%TEMP%\doubao_cu\xxx.lua` → `python mwctl.py ask 帮我改一下代码 <lua> 看到 <日志标记>`（或 `do "跑脚本 <lua> <标记>"`）→ 看输出「✅ 日志校验通过」。
 - 先 `state` 看界面；`do "..."` 前窗口关不关在前台都行（会自动切）。
-- 游戏目录：`E:\游戏\迷你世界\miniworldLauncher\`（启动器 `MicroMiniNew.exe`，实际进程 `minigameapp.exe`）
+- 游戏目录：`<游戏目录>\`（启动器 `MicroMiniNew.exe`，实际进程 `minigameapp.exe`）
 - 用户数据：`%APPDATA%\miniworddata110\data\`
-  - 地图存档：`data\worlds\w83486996945831\`；开发工程本体在 `data\w83486996945831\`（`ugc\scene\logic\components\scripts\` = 脚本）
+  - 地图存档：`data\worlds\w<owid>\`；开发工程本体在 `data\w<owid>\`（`ugc\scene\logic\components\scripts\` = 脚本）
   - 结论：只有脚本能走「明文 .lua → 编辑器导入 → 保存」；模型/贴图/触发器还走 UI。
 - 改代码：全部在 `mwctl.py`；地标在 `P` 字典(+`STATE_ELEMENTS`/`ELEMENT_DESC`)，状态识别在 `classify()`，短语在 `PHRASES`，自然语言在 `plan_request()`，屏幕理解在 `_ocr_boxes()`/`find_text_all()`/`describe_screen()`；`ocr.ps1` 的 `-Boxes` 输出 LINE/WORD 坐标。
 - 调试技巧：改了 `classify()` 后可用离线回归（`offline_classify.py`，40 例）验证不误判；临时截图用 `shot`；卡住先看 `info` 的 hung/前台。

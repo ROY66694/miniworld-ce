@@ -24,8 +24,7 @@ try:
 except Exception:
     def _al(*a, **k):
         return {}
-
-DEFAULT_ROOT = Path(r"D:\123\迷你\minidive3.0mcp-原生桥接完整版-20261221\minidive3.0mcp")
+import mwce_config as _cfg
 
 
 def log(msg):
@@ -34,7 +33,8 @@ def log(msg):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=os.environ.get("MINIDIVE_ROOT", str(DEFAULT_ROOT)))
+    ap.add_argument("--root", default=None,
+                    help="minidive3.0mcp 根目录（默认：环境变量 MINIDIVE_ROOT / config.local.json 的 minidive_root）")
     ap.add_argument("--code", action="append", default=[], help="要执行的 Lua 代码（可重复）")
     ap.add_argument("--file", default=None, help="从文件读一段 Lua 当代码")
     ap.add_argument("--wait", type=float, default=30.0, help="等 agent 就绪最多多少秒")
@@ -49,7 +49,10 @@ def main():
         ap.print_help()
         return 2
 
-    root = Path(args.root)
+    root = Path(args.root) if args.root else _cfg.minidive_root()
+    if not root or not (root / "server.py").is_file():
+        log("ERROR: " + _cfg.MINIDIVE_HINT)
+        return 1
     sys.path.insert(0, str(root))
     import miniworld_bridge_native as mbn
 

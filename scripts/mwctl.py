@@ -32,7 +32,7 @@ v5 新增（不抢鼠标）：
  13) 鼠标礼让：点击/拖动/滚轮前先看用户有没有在动鼠标——在动就等光标停稳(默认 0.35s)再干；
      操作完立刻把光标放回用户原来的位置；一条命令结束时再恢复用户原来的前台窗口（focus/launch 除外）。
      环境变量：MWCTL_YIELD=0 关闭礼让；MWCTL_YIELD_IDLE 停稳判定秒数；MWCTL_YIELD_MAX 最多让多久。
- 14) 本工具同时打包成标准 Skill（.user_skills/mini-world-console/），任何 AI 读 SKILL.md 即可上手。
+ 14) 本工具同时打包成标准 Skill（SKILL.md + references + scripts），任何 AI 读 SKILL.md 即可上手。
 
 v5.1 新增（界面层级理解，不用读屏就知道哪里有什么）：
  15) `ui [状态]`：界面层级地图——每个界面有哪些区域/元素（设计坐标+锚点+hit 地标名+作用）+ 此界面能达成的目标。
@@ -88,10 +88,32 @@ gdi32 = ctypes.windll.gdi32
 
 GAME_TITLE = "迷你世界"
 GAME_CLASS = "WinPlayer"
-GAME_EXE = r"E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe"
-GAME_DIR = r"E:\游戏\迷你世界\miniworldLauncher"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OCR_PS1 = os.path.join(BASE_DIR, "ocr.ps1")   # Windows OCR 辅助脚本（与本文件同目录）
+
+
+def _load_local_config():
+    """读 <PKG>/config.local.json（不存在/坏了都返回 {}）。"""
+    import json
+    for rel in (("..", "config.local.json"), ("config.local.json",), ("..", "..", "config.local.json")):
+        p = os.path.normpath(os.path.join(BASE_DIR, *rel))
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8-sig") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
+    return {}
+
+
+def game_launch_paths():
+    """游戏启动器 (exe, dir)：环境变量 MWCE_GAME_DIR > config.local.json 的 game_dir；没配返回 (None, None)。"""
+    d = (os.environ.get("MWCE_GAME_DIR") or "").strip() or str(_load_local_config().get("game_dir") or "").strip()
+    if not d:
+        return None, None
+    return os.path.join(d, "MicroMiniNew.exe"), d
 
 # 设计参考：窗口 1296x759（客户区 1280x720，边框左8上31）
 REF_W, REF_H = 1296, 759
@@ -1480,8 +1502,13 @@ def cmd_launch(args):
     if game_window():
         print("游戏窗口已在：", "跳过启动")
         return
-    subprocess.Popen([GAME_EXE], cwd=GAME_DIR)
-    print("已启动:", GAME_EXE)
+    exe, d = game_launch_paths()
+    if not exe or not os.path.isfile(exe):
+        print('找不到游戏启动器：设环境变量 MWCE_GAME_DIR，或在 <PKG>/config.local.json 写 "game_dir"'
+              '（该目录里要有 MicroMiniNew.exe，形如 ...\\miniworldLauncher）')
+        return
+    subprocess.Popen([exe], cwd=d)
+    print("已启动:", exe)
 
 
 def cmd_focus(args):

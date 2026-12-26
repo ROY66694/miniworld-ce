@@ -2,12 +2,13 @@
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File .\mwrc\start.ps1
-#   powershell -ExecutionPolicy Bypass -File .\mwrc\start.ps1 -InjectDir 'C:\Users\Roy\mwrc_inject'
+#   powershell -ExecutionPolicy Bypass -File .\mwrc\start.ps1 -InjectDir "$env:USERPROFILE\mwrc_inject"
 #
 # 说明：注入使用 "手动映射 MwrcLoader + QueueUserAPC"（绕 ACE 的 LoadLibrary 拦截），
 #       依赖 InjectDir 里有 InjectorAPC.exe / MwrcLoader_mm.dll / mwrc_connect.json / inject.lua。
+#       默认 InjectDir = %USERPROFILE%\mwrc_inject（包里的 inject\ 目录就是这 4 个文件的副本，拷过去即可）。
 param(
-    [string]$InjectDir = 'C:\Users\Roy\mwrc_inject',
+    [string]$InjectDir = (Join-Path $env:USERPROFILE 'mwrc_inject'),
     [switch]$NoInject,
     [switch]$Force
 )

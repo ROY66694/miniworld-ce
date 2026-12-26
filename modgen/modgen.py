@@ -57,7 +57,8 @@ except Exception:
     pass
 
 URL = os.environ.get("MW_MCP_URL", "http://127.0.0.1:11460/mcp")
-DEFAULT_OWID = 83491291913127  # world "modgen_test"
+from mwce_config import default_owid as _cfg_default_owid, OWID_HINT  # noqa: E402
+DEFAULT_OWID = _cfg_default_owid()   # 0 = 未配置（MWCE_OWID / <PKG>/config.local.json，见 config.example.json）
 SCRIPT_TAG = "modgen"
 
 
@@ -2762,6 +2763,14 @@ async def main(argv):
     if not args.cmd:
         ap.print_help()
         return 0
+
+    # owid 必填校验（这些子命令都要带 --owid；没配置就给出明确指引，别把 0 传给游戏）
+    need_owid = (args.cmd in ("run", "closed-loop", "heal", "texture")
+                 or (args.cmd == "prefab" and getattr(args, "action", None) in ("list", "tree", "create", "materials"))
+                 or (args.cmd == "modpack" and getattr(args, "mp_cmd", None) == "create"))
+    if need_owid and not getattr(args, "owid", 0):
+        log(OWID_HINT)
+        return 1
 
     t0 = time.time()
     try:

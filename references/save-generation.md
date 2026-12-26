@@ -11,8 +11,8 @@
 ## 0. 我们知道的事实（已确认）
 
 - 用户数据根：`%APPDATA%\miniworddata110\`
-  - `data\worlds\w83486996945831\` —— 地图存档本体（结构未细看）
-  - `data\w83486996945831\ugc\scene\logic\components\scripts\` —— 开发工程里的脚本组件：
+  - `data\worlds\w<owid>\` —— 地图存档本体（结构未细看）
+  - `data\w<owid>\ugc\scene\logic\components\scripts\` —— 开发工程里的脚本组件：
     - `*.script` = ZIP（含同名 .script + desc.json），**带加密标志**（之前判断「不能直接写」，但没细查是 ZipCrypto 还是假标志）
     - `*_temp\*.script` = 明文 Lua 草稿（编辑器不读它）
     - `desc.json` = `{"id":"...","displayName":"世界组件2","type":11,"scriptSrc":3,...}`
@@ -115,7 +115,7 @@ python probe_world.py scripts       # 脚本组件目录 + .script 的加密标�
 
 **周末实验顺序（全部先备份 `data\` 与 `data\worlds\`）**
 ```powershell
-python probe_world.py ugc --name 夏侯姐姐的玩法
+python probe_world.py ugc --name <测试世界名>
 python probe_world.py snapshot
 # → 在游戏里：改一下世界名；新建一个世界；进一次世界再退出（触发同步）；切一下云端/本地列表
 python probe_world.py diff
@@ -131,8 +131,8 @@ python probe_world.py diff
 
 **① 世界 ID = 高 32 位计数器 + 低 32 位账号 UIN**
 - `wdesc.fb` 的 `[00]` 字段是 8 字节世界 ID；目录名 `w<十进制>` 必须**等于**这个值。
-  - `0x4BE7_54CBDBA7` → 83456932174759（海贼王原档）
-  - 低 32 位 `0x54CBDBA7` = 1422646183 = 当前账号 UIN；高 32 位是自增计数器（0x4BE7→0x4BE8→0x4BE9→0x4BEB…）
+  - 例：`0x4BE7_<UIN 的十六进制低32位>` → `w<owid>`（一份 1.53 时代的原档，高 32 位 `0x4BE7`）
+  - 低 32 位 = 当前账号 UIN 的十六进制（把十进制 uin 转 16 进制就能对上）；高 32 位是自增计数器（0x4BE7→0x4BE8→0x4BE9→0x4BEB…）
 - **只改目录名不改 `wdesc.fb[00]` → 游戏直接忽略该目录**（副本"压根不出现"的根因）；两个目录 ID 撞车 → 只显示一个。
 - → 新世界 ID 算法：`((已用最大高32 + 1) << 32) | 账号UIN`。`python probe_world.py wdesc` 会自动扫出来并给出「下一个可用世界ID + 要写进 fb 的 8 字节小端」。
 
@@ -143,7 +143,7 @@ python probe_world.py diff
 
 **③ 作者 UIN 一条链同时决定：编辑权 / 资源授权 / 地形种子**（死结所在）
 - 作者 = 原作者（387538036）→ 模型在、地形全，但**只读**；
-- 作者 = 自己（1422646183）→ **可编辑**，但工坊资源授权失效 → 模型不显示（`custommodel\` 229 个 `.cm`、`mods\` 281 个文件其实都在存档里，是"授权不认"不是缺文件）；出生点附近 8/52 个区块按新种子重算（其余 44 个字节一致）。
+- 作者 = 自己（<uin>）→ **可编辑**，但工坊资源授权失效 → 模型不显示（`custommodel\` 229 个 `.cm`、`mods\` 281 个文件其实都在存档里，是"授权不认"不是缺文件）；出生点附近 8/52 个区块按新种子重算（其余 44 个字节一致）。
 - → 对我们「直接生成开发 3.0 本地工程」的含义：
   - 新工程作者本来就是自己 → 走"可编辑"分支，正合目的，**不会**有这个死结（死结只坑"搬别人的工坊图"）。
   - 但**别把工坊地图的模型/资源塞进新存档指望显示** —— 资源授权认来源，文件在也白搭；资源要用自己账号在编辑器内导入/生成的。

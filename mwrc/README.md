@@ -15,10 +15,10 @@ MiniGameApp.exe 里的 MWRCClient.lua     ← 由 MwrcLoader 注入，挂在游�
 注入被腾讯 ACE (`ACE-Base64.dll`) 拦截：`LoadLibraryW` / `LdrLoadDll` / `CreateRemoteThread`
 都返回哨兵 `0xDEADC0DE`。可行路线（已通）：
 
-1. `C:\Users\Roy\mwrc_inject\InjectorAPC.exe <pid> C:\Users\Roy\mwrc_inject\MwrcLoader_mm.dll --alert`
+1. `%USERPROFILE%\mwrc_inject\InjectorAPC.exe <pid> %USERPROFILE%\mwrc_inject\MwrcLoader_mm.dll --alert`
    - 手动映射 PE（重定位/导入表/DllMain 参数），再对目标进程全部线程 `QueueUserAPC(stub)` + `NtAlertThread`
-   - `MwrcLoader_mm.dll` 是打过补丁的 loader：源码 `C:\Users\Roy\mwrc_build\src\src\loader\dllmain.cpp`，
-     编译期 `MWRC_FALLBACK_DIR=C:/Users/Roy/mwrc_inject/`（手动映射拿不到自身路径，靠它找
+   - `MwrcLoader_mm.dll` 是打过补丁的 loader：源码 `%USERPROFILE%\mwrc_build\src\src\loader\dllmain.cpp`，
+     编译期 `MWRC_FALLBACK_DIR` 写死成 `%USERPROFILE%\mwrc_inject\`（手动映射拿不到自身路径，靠它找
      `mwrc_connect.json` / `inject.lua` / `mwrc_loader.log`）
 2. loader 只 hook `lua_pcall`（改 IAT）；等游戏执行脚本环境时，用 `luaL_loadbuffer` 把 `inject.lua`
    当 payload 跑掉，随后恢复 IAT（一次性）。
@@ -45,7 +45,7 @@ $mw = '.\mwrc\mw.ps1'          # 所有命令的入口（内部用 mwrc 的 venv
 & $mw shot --out C:\temp\shot.png
 & $mw lua 'return 1+1'          # exec_lua mode=ugc
 & $mw luafile C:\temp\a.lua
-& $mw call create_prefab source=empty name=xxx owid=83491291913127
+& $mw call create_prefab source=empty name=xxx owid=<owid>
 & $mw call exec_lua mode=global confirm=true code=...   # 还需服务端 env MINIWORLD_MCP_ALLOW_GLOBAL_EXEC=1
 ```
 
@@ -65,10 +65,10 @@ $mw = '.\mwrc\mw.ps1'          # 所有命令的入口（内部用 mwrc 的 venv
 
 ## 四、本次产出（测试资产）
 
-- 新地图 `modgen_test`，`owid = 83491291913127`（创作工具 3.0，随机地形模板）
+- 新地图 `modgen_test`，`owid = <owid>`（创作工具 3.0，随机地形模板）
 - 预制体 `modgen_demo`，`uuid = r7_7723223649222384551_9328`，已保存，磁盘 751 B
-  - 路径 `C:\Users\Roy\AppData\Roaming\miniworddata110\data\w83491291913127\ugc\scene\prefabs\actor\r7_7723223649222384551_9328.uprefab`
-- 世界数据目录 `C:\Users\Roy\AppData\Roaming\miniworddata110\data\w83491291913127\`
+  - 路径 `%APPDATA%\miniworddata110\data\w<owid>\ugc\scene\prefabs\actor\r7_7723223649222384551_9328.uprefab`
+- 世界数据目录 `%APPDATA%\miniworddata110\data\w<owid>\`
 
 ## 五、坑 & 注意
 
@@ -78,5 +78,5 @@ $mw = '.\mwrc\mw.ps1'          # 所有命令的入口（内部用 mwrc 的 venv
 - `act op=click` 走 `InputProcessor:simulateClick`，**不移动真实鼠标**，和用户自己用鼠标不冲突。
 - 引导层（`*_guide`）会吃掉/转移点击：先找 `*_guide` / `btn_guide_click` / `m2_guide_bg_btn` 点掉，再操作底下的按钮。
 - `mwrc.exe --no-hotreload` 在无 TTY 下 console 命令不可用（日志照样写 `third_party\mwrc-main\logs\`）。
-- 敏感文件：`C:\Users\Roy\mwrc_inject\mwrc_connect.json`、`third_party\mwrc-main\config.json` 含明文 token，
+- 敏感文件：`%USERPROFILE%\mwrc_inject\mwrc_connect.json`、`third_party\mwrc-main\config.json` 含明文 token，
   **不要提交到 git / 发到群里**。

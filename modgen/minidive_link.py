@@ -17,7 +17,8 @@
         r    = await md.restore(op_id, token)        # restore_block_batch
 
 环境变量:
-    MINIDIVE_ROOT   覆盖 minidive3.0mcp 项目根（默认本机 D:\\123\\...）
+    MINIDIVE_ROOT   覆盖 minidive3.0mcp 项目根（也可写 <PKG>/config.local.json 的 minidive_root）
+    MINIDIVE_PY     覆盖 minidive 的 python（默认 <root>/.venv/Scripts/python.exe）
 """
 from __future__ import annotations
 
@@ -32,9 +33,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-MINIDIVE_ROOT = Path(os.environ.get(
-    "MINIDIVE_ROOT", r"D:\123\迷你\minidive3.0mcp-原生桥接完整版-20261221\minidive3.0mcp"))
-MINIDIVE_PY = Path(os.environ.get("MINIDIVE_PY", str(MINIDIVE_ROOT / ".venv" / "Scripts" / "python.exe")))
+import mwce_config as _cfg
 
 CLEAR_ENV = ("PYTHONPATH", "PYTHONHOME", "MINIWORLD_ENABLE_RAW_LUA",
              "MINIWORLD_ENABLE_LEGACY_WRITES", "MINIWORLD_ICON_ROOT")
@@ -47,13 +46,27 @@ class MiniDiveError(RuntimeError):
     pass
 
 
+def _paths():
+    """(minidive_root, minidive_py)：读环境变量 / config.local.json，没配就报错带指引。"""
+    root = _cfg.minidive_root()
+    if not root:
+        raise MiniDiveError(_cfg.MINIDIVE_HINT)
+    if not (root / "server.py").is_file():
+        raise MiniDiveError("minidive_root 目录里没有 server.py：%s" % root)
+    py = _cfg.minidive_py(root)
+    if not py or not py.is_file():
+        raise MiniDiveError("minidive 的 python 不存在：%s（设 MINIDIVE_PY 或确认 .venv 已建）" % py)
+    return root, py
+
+
 def _server_params():
+    root, py = _paths()
     env = {k: v for k, v in os.environ.items() if k not in CLEAR_ENV}
     return StdioServerParameters(
-        command=str(MINIDIVE_PY),
-        args=["-B", "-X", "utf8", "-u", str(MINIDIVE_ROOT / "server.py")],
+        command=str(py),
+        args=["-B", "-X", "utf8", "-u", str(root / "server.py")],
         env=env,
-        cwd=str(MINIDIVE_ROOT),
+        cwd=str(root),
     )
 
 

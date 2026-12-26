@@ -18,7 +18,7 @@ python <MWCTL> <命令> ...
 | `info` | 窗口位置/大小、客户区、缩放系数 k、iconic、hung、前台窗口、光标、captured、界面状态 |
 | `state` | 打印当前界面状态 + captured/窗口/k/iconic（最便宜的状态查询，~0.2s） |
 | `wait <状态> [超时秒]` | 轮询等到某状态出现（支持中文别名：`wait 试玩 40`、`wait editor 10`、`wait 调试 10`） |
-| `launch` | 游戏没跑时启动迷你世界（`E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe`） |
+| `launch` | 游戏没跑时启动迷你世界（`<游戏目录>\MicroMiniNew.exe`） |
 | `focus` | 把游戏窗口切到前台（不还原前台窗口） |
 | `shot [文件] [--screen] [--full] [--crop X1 Y1 X2 Y2]` | 截游戏窗口存 PNG（默认 PrintWindow，被遮挡也能截；`--screen` 屏幕抓；`--full` 整屏；最小化自动唤醒截完缩回） |
 | `click X Y [--anchor lt] [--norm] [--right] [--double] [--atomic]` | 按设计坐标点击（`--anchor` 用 `lt/lc/lb/ct/cc/cb/rt/rc/rb/px`；`--atomic` = 移动+按下+抬起 同一批 SendInput，捕获态用） |

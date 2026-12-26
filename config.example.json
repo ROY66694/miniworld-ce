@@ -1,0 +1,6 @@
+{
+  "_说明": "把本文件复制为 config.local.json 填你自己的值（config.local.json 已被 .gitignore 忽略，不会提交）。也可以用环境变量 MWCE_OWID / MWCE_GAME_DIR / MINIDIVE_ROOT / MINIDIVE_PY 覆盖。",
+  "owid": 0,
+  "game_dir": "D:\\你的迷你世界启动器目录\\miniworldLauncher",
+  "minidive_root": "D:\\你的\\minidive3.0mcp"
+}

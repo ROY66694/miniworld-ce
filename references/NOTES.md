@@ -1,6 +1,6 @@
 # modgen 笔记（2026-12-25，v2）
 
-环境：迷你世界 1.61.0 / 开发3.0 / 世界 `modgen_test` (owid 83491291913127)
+环境：迷你世界 1.61.0 / 开发3.0 / 世界 `modgen_test` (owid <owid>)
 链路：mwrc(11455) + miniworld-mcp(11460) → `mwrc/mw.py` CLI / `modgen/modgen.py`
 运行：`<mwrc-main>\.venv\Scripts\python.exe modgen\modgen.py <子命令> ...`
 
@@ -84,7 +84,7 @@ modgen.py cleanup  --prefix modgen_
 9. 其它
    - `create_trigger_component` 要求 `open_editor=true`（触发器资源需要 VisualCode 工程，未验证）
    - `exec_lua mode=global` 需要 config 里 `allow_global_exec:true`（已开，备份 config.json.bak_20261225）
-   - 世界目录 `%APPDATA%\miniworddata110\data\w83491291913127\`（.uprefab/.script 是加密 zip，别直接改）
+   - 世界目录 `%APPDATA%\miniworddata110\data\w<owid>\`（.uprefab/.script 是加密 zip，别直接改）
 
 ## 文件
 
@@ -116,14 +116,14 @@ workspace `c179821377010003`（触发器组 1）；已挂世界（tm.components=
 
 - `fgui snapshot` 默认 **max_depth=6** → 0/11 屏只有 310 个节点就"看不到"更深的东西。
   传 `max_depth:14, max_nodes:9000` → 3205 节点完整（0/11/33 对话框内部才看得到）。
-- 工具：`C:\Users\Roy\mwrc_inject\tg_snap_deep.py <path前缀>`（深快照+过滤）、
+- 工具：`%USERPROFILE%\mwrc_inject\tg_snap_deep.py <path前缀>`（深快照+过滤）、
   `tg_act.py <op> <path|name:NAME> [text] [k=v]`（深快照后按 ref 动作）。
 - fgui 的按键是**独立 action**：`fgui {action:"key", key:"Return", via:"engine|lua|win_post_message"}`，
   不是 act 的 op（act 传 key 会报 unknown parameter）。
 
 ### 数据层（真源）
 
-- `VCBlockMgr`(bm)：`bm:ReadFile(path)` 解密读任意 .db（相对路径 `data/w83491291913127/...`）。
+- `VCBlockMgr`(bm)：`bm:ReadFile(path)` 解密读任意 .db（相对路径 `data/w<owid>/...`）。
   - `.../visualcode/actor/<tid>/workspace/c179821377010003/workspace.db` —— 明文 JSON：`topBlockDB`（画布上所有积木）、`arrange` 等
   - `.../visualcode/actor/<tid>/trigger.db` —— `{triggerBlockDB, triggerReferMap, actorid, owid, uin, createTime, modifyTime}`
   - `.../visualcode/actor/<tid>/actor.db` / `function.db` / `custommsg.db`
@@ -272,9 +272,9 @@ modgen.py shot                                    # fgui shot（inline=false）�
   分类：中式（楼/塔/亭/围墙/拱桥/长廊/门楼/院落…）、水墨（山体/亭/廊/桥/楼/阁/墙…）、
   欧式（别墅/教堂/殿堂/高塔/大门/围墙）、现代/童话（咖啡厅/灯塔/甜品店/科技大楼/信号塔/太空基地门…）、
   花坛喷泉路灯等功能件、以及「滑动机械」「螺旋机械」。
-- 全量名单快照：`C:\Users\Roy\mwrc_inject\pb2\blueprints_all.json`（含 uuid/index/key/name/dim）。
+- 全量名单快照：`%USERPROFILE%\mwrc_inject\pb2\blueprints_all.json`（含 uuid/index/key/name/dim）。
 - 其它类型 `custom` / `varlib` / `res` 目前都是 0 条（没有自定义蓝图库）。
-- ⚠ 这个世界的区域文件只有 `data/w83491291913127/m0/x-1z-1.r … x0z1.r` 5 个（小地图）；
+- ⚠ 这个世界的区域文件只有 `data/w<owid>/m0/x-1z-1.r … x0z1.r` 5 个（小地图）；
   (300,70,300) 的放置调用照样返回 placed=true，但**可能越界没落盘** → 建议用界内坐标（0 附近）。
 - dim 占位符 `{1,1,1}` + `dim_placeholder:true` = 还没加载真实尺寸；加载一次后变真实 dim 并保留（同会话内）。
 
@@ -352,7 +352,7 @@ modgen.py shot                                    # fgui shot（inline=false）�
 5. 点「新建」→ **弹 Windows 原生「打开」文件框**（#32770，属于 minigameapp，主窗标题变「打开」）。
    ⚠ 原生模态框会把游戏主线程卡住 → MCP `fgui` 调用 10s 超时（TIMEOUT），随后 `CLIENT_DISCONNECTED: No game client connected`；
    对话框关闭后 ~4s 桥接自动恢复（不用重启）。
-   → 用 **`C:\Users\Roy\mwrc_inject\pb79_dialog.ps1 -Mode fill -Text <png路径>`** 驱动：EnumWindows 找 pid 的 #32770 →
+   → 用 **`%USERPROFILE%\mwrc_inject\pb79_dialog.ps1 -Mode fill -Text <png路径>`** 驱动：EnumWindows 找 pid 的 #32770 →
    EnumChildWindows 找 `Edit`(文件名框) 与 `Button 打开(&O)` → `WM_SETTEXT` + `BM_CLICK`（不抢鼠标键盘）。
    `-Mode dump` 可打印对话框控件树（pb79_dump.txt）。
 6. **格式校验**：只接受 **128×128 或 256×256** 的贴图。否则弹 `4/5 ResourceCommonBoxAutoGen`：
@@ -379,7 +379,7 @@ modgen.py shot                                    # fgui shot（inline=false）�
 - `GetUGCResourceDataMgrInst()` 返回的 ResourceDataMgr 是 Lua table（字段 uninst/datas/type 等），没细挖。
 
 **MCP 创建的 block prefab 结构（供程序化改材质参考）**：
-- `create_prefab {"source":"block","block_kind":"basic","name":"...","owid":83491291913127,"save":true,"validate":true}` →
+- `create_prefab {"source":"block","block_kind":"basic","name":"...","owid":<owid>,"save":true,"validate":true}` →
   uuid 形如 `r0_7723309230740724647_9340`，classType 5，1 节点 3 组件：
   - `BlockEdit`（57 props：name/hardness/lightsrc…）
   - `Model`：`model = newModel_11000122`；`materialGroup` = Array(itemtype 28) of CustomData{alpha, matTemplate, pureColor, material:"mat_79000203", color}
@@ -395,7 +395,7 @@ modgen.py shot                                    # fgui shot（inline=false）�
 1. 大厅 `1/0 NewArchiveLobbyMainAutoGen` → 「发布作品」`1/0/14 m2_uploadBtn`（guarded，confirm=true）
 2. → `1/0 CreationCenterMainAutoGen` 创作中心（左栏 tablist `1/0/6`：创作服务/数据中心/地图发布/模组发布/资源包发布）
    作品列表 `5/2 CreationCenterWorksV2AutoGen`：tab `5/2/1 m2_tabList`（本地地图/游戏作品/地图作品）、`5/2/5 m2_mapList`。
-   本地地图卡片 `1/0/5/2/5/0` = modgen_test（owid 83491291913127）。卡片内：`.../0/12/0` GButton button1 **'发布'**（guarded）、
+   本地地图卡片 `1/0/5/2/5/0` = modgen_test（owid <owid>）。卡片内：`.../0/12/0` GButton button1 **'发布'**（guarded）、
    `.../0/11 btn_edit` 调试、`.../0/10 ctrl_group`。
 3. 点卡片发布 → **`1/1 ReleaseMapFirstTimeAutoGen`「选择发布类型」**：
    `1/1/7 btn_game` 发布为游戏（联机大厅）；**`1/1/13 btn_archive` 发布为地图（沙盒工坊）**；`1/1/15 btn_close`。
@@ -438,7 +438,7 @@ modgen.py shot                                    # fgui shot（inline=false）�
 
 ## ⑤ minidive3.0mcp 原生桥接接入（2026-12-26 下午，实测）
 
-**minidive3.0mcp**：`D:\123\迷你\minidive3.0mcp-原生桥接完整版-20261221\minidive3.0mcp`
+**minidive3.0mcp**：`<minidive 目录>`
 （venv 已重建 = Py3.13；44 个 MCP 工具；stdio；原生注入、不走 LoadLibrary，和 mwrc 是两条独立通道）
 接入方式：**不动旧的 mwrc 链路**，新增一条并行通道 `modgen/minidive_link.py` + `modgen.py world ...` 子命令组。
 
@@ -456,9 +456,9 @@ python modgen\modgen.py world restore --op OP            # 还原
 **world 通道不依赖 mwrc(11455)/miniworld-mcp(11460)**，只要 minidive keeper 已 attach 到游戏进程就能用。
 （本机 11455/11460 目前没在监听 → 旧的 state/run/trigger 等命令要先把 mwrc 起起来才能用）
 
-### 实测（modgen_test，owid 83491291913127，player (212,72,800)，world_token af1c2810…c4a2）
+### 实测（modgen_test，owid <owid>，player (212,72,800)，world_token af1c2810…c4a2）
 
-- `world info`：player=[212,72,800]，world_info=`OWID=83491291913127 map=0 mode=god:true creative:false...`
+- `world info`：player=[212,72,800]，world_info=`OWID=<owid> map=0 mode=god:true creative:false...`
 - `world box 210 71 798 214 75 802`（5×5×5=125 格）：air 107 / 224 小草 11 / 100 泥土 6 / 150069 ×1
 - 写入闭环（`tools\minidive_write_test.py` 与 `modgen.py world set` 都验过）：
   读 (212,73,800)=0 → `apply_block_batch` 写 104 岩石 → 读回 104 → `restore_block_batch` → 读回 0；
@@ -528,7 +528,7 @@ python modgen\modgen.py world restore --op OP            # 还原
   原因：stdout 被重定向但 stdin 还是控制台 → `Console.run()` 里 `sys.stdin.isatty()` 为 true → 去建 PromptSession。
 - 修复：**stdin 也重定向到空文件**（`-RedirectStandardInput $env:TEMP\mwrc_stdin_empty.txt`）→ isatty=false →
   走 `stdin is not a terminal; console commands are disabled` 分支，服务端常驻。已改 `mwrc/start.ps1`（保持 UTF-8 BOM）。
-- 起服务端后 `mw.ps1 ping` 报 No game client connected → `C:\Users\Roy\mwrc_inject\InjectorAPC.exe 5336 MwrcLoader_mm.dll --alert`
+- 起服务端后 `mw.ps1 ping` 报 No game client connected → `%USERPROFILE%\mwrc_inject\InjectorAPC.exe 5336 MwrcLoader_mm.dll --alert`
   → 日志 `payload ok` → ping 返回 `{"pong":"ok"}`。**和 minidive 共存正常**（minidive 是 lua_getfield detour，mwrc 是 lua_pcall IAT hook + 一次性 payload）。
 - 当前：mwrc server pid 10148（11455/11460 在线）；`state` → editor=true，组件只有「世界组件1」(trigger)。
   11460 在线时 `world` 通道照旧可用（两条路同时通）。
@@ -548,7 +548,7 @@ python modgen\modgen.py world restore --op OP            # 还原
 
 ## ⑧ 贴图导入封装 teximport.py —— 端到端实测通过（2026-12-26 14:40，run7）
 
-`modgen.py texture import --png <128/256 PNG> --owid 83491291913127` → **ok=true / applied=true / saved=true，12.5s**
+`modgen.py texture import --png <128/256 PNG> --owid <owid>` → **ok=true / applied=true / saved=true，12.5s**
 新 prefab `r0_7723497625186196391_9403`，回读 `materials=['8_s_599066279808376833']`。
 
 ### 全流程（一条命令自动跑完）
@@ -587,7 +587,7 @@ python modgen\modgen.py world restore --op OP            # 还原
 
 结论：**建带材质的自定义方块 prefab 可以完全不走 UI**（秒级，11460/mcp）。
 
-1. `create_prefab {"source":"block","block_kind":"model","name":"mcp_texblock","owid":83491291913127,"save":true}`
+1. `create_prefab {"source":"block","block_kind":"model","name":"mcp_texblock","owid":<owid>,"save":true}`
    → uuid `r0_7723498608733707175_9408`，template_id=templateModelBlock，3 组件 = BlockEdit / Model / ItemEdit，
    saved=true bytes=4963，validation ok；返回的 save_status 里 ready=false/cfgId=0（要再 save 一次）。
 2. `array_op {"action":"list","prefab_uuid":…,"node_path":"0","component_name":"Model","property_name":"materialGroup"}`
@@ -661,8 +661,7 @@ python modgen\modgen.py world restore --op OP            # 还原
 ### 发布模组 → 选资源
 - 点 `2/1/0/12` → `CreationCenterInterface:OpenUploadResGoodsSelectorView(RTYPE.PLUGINPACKAGE,{framestrata,framelevel})`
   → 屏幕 2/2 UploadResGoodsSelector（tab「模组」）
-- 列表 `2/2/21 m2_pluginPackViewList` 现有 4 个模组包：
-  `21/0` 豆包测试模组（更新 2026-12-20）｜`21/1` Roy小优化（已发布，2026-07-06）｜`21/2` 手电筒（2026-03-21）｜`21/3` 丧尸
+- 列表 `2/2/21 m2_pluginPackViewList` 列出账号下已有模组包（实测账号里 4 个：未发布的测试包 + 已发布的旧包若干）
 - 点 `21/i` 选中 → 点 `2/2/2 m2_btnSure`「确认」 → `OpenCreateResGoodsView` → 打开 `UploadResGoodsPluginPack`（屏幕 2/2 复用）
 
 ### 模组发布表单（UploadResGoodsPluginPackAutoGen，屏幕 2/2，相对路径）
@@ -940,7 +939,7 @@ modgen.py prefab --action create --kind item --item-kind <mess|tool|bow|projecti
 | 运行面（脚本开 / 关 UI） | exec_lua(ugc)：`Player.OpenUIView(uin, uiid)` / `Player.HideUIView(uin, uiid)` | ✅ 实测 |
 | 展示面（真的画到屏幕上） | 试玩 `modgen shot` 截图 + `fgui snapshot`（via=snapshot_with_ui） | ✅ 截图证实 |
 
-- 落盘：`%APPDATA%\miniworddata110\data\w83491291913127\customui\userdefault\<uiid>\project.proj`（+ `showPic.png`）。
+- 落盘：`%APPDATA%\miniworddata110\data\w<owid>\customui\userdefault\<uiid>\project.proj`（+ `showPic.png`）。
 - **`project.proj` 是加密私有二进制，魔数 `\xe7MWE`**（空工程 648B → 加节点后 2123B）→ **别直接写盘**，只能走 MCP。
 - uiid 形如 `7723546609288207271-9363`（`<uid>-<自增号>`）；节点 id 形如 `<uiid>_<n>`（`…-9363_9`）；root 的 id == uiid、name=null、1280x720。
 - UI 工程默认 `bind_to_scene=true`（BindUIProjectToScene → UIObjectMgr:AddNewUIProject）→ 它就是这个世界的 UI 工程。
@@ -985,14 +984,14 @@ local Script = {}
 Script.openFnArgs = { OnStart = true }        -- 只有 OnStart/OnTick 会触发
 function Script:OnStart()
   local Player = Player                        -- ugc 环境里的全局 Player 表
-  local uin = Player:GetHostUin()              -- = 1422646183（房主/自己 uin）
+  local uin = Player:GetHostUin()              -- = <uin>（房主/自己 uin）
   local ok, r = Player:OpenUIView(uin, "7723543065940188071-9356")   -- ok=true r=true
   print("UIPROBE OPEN ok=" .. tostring(ok) .. " r=" .. tostring(r))
 end
 return Script
 ```
 
-- ✅ `Player:GetHostUin()` 存在（=1422646183）；❌ `Player:GetMainPlayerUin` **不存在（nil）**，别用。
+- ✅ `Player:GetHostUin()` 存在（=<uin>）；❌ `Player:GetMainPlayerUin` **不存在（nil）**，别用。
 - ⚠ `Player:HideUIView(uin, uiid)` **不校验 uiid**——传错 uiid 也返回 true；必须传对 uiid 才真的隐藏（实测：传对 `7723543443897310119-9359` 后截图里 evaluation 面板消失）。
 - 所以验证不能看返回值，**必须看截图 / fgui snapshot**。
 - 官方 wiki：`dev-wiki.mini1.cn/ugc-wiki/apis/player.html` → `OpenUIView(objid, uiname, effectid, time)`、`HideUIView(objid, uiname)`，示例 `Player:OpenUIView(playerId, "7482986899365911542-22886")`；`customui.html` 列了 58 个 CustomUI 方法（**没有 CreateScreen**）。
@@ -1047,7 +1046,7 @@ modgen.py ui delete --uiid U --confirm                       删工程（delete_
 ## ⑰ UI 七缺口补全（自定义 UI 全链路：改节点 / 运行期 / 模组包 / 持久化）
 
 > 2026-12-26 第二轮「先不急着收尾，把那 7 个能力都补上」的实机结论。
-> 测试工程：`mcp_probe_g5`（uiid `7723553000199543719-9366`，模板 hud_status_panel）；世界 `83491291913127`。
+> 测试工程：`mcp_probe_g5`（uiid `7723553000199543719-9366`，模板 hud_status_panel）；世界 `<owid>`。
 
 ### 0. 七缺口结论总表
 
@@ -1115,7 +1114,7 @@ CustomUI:SetPosition(uin, UIID, NODE, 30, 14)
 CustomUI:SetSize(uin, UIID, NODE, 240, 32)
 ```
 - 全套：`SetText/SetFontSize/SetColor/SetTexture/SetPosition/SetSize/SetAlpha/RotateElement/HideElement/ShowElement/SetRelationPosition/SetRelationSize/SetLoaderModel*/SetProgressBar*/Smooth*/PlayElementAnim/CreateElement/CloneElement/ChangeParent`（`luascript/ugc/logic/api/customui.lua`，注意都是**小写开头**的字段名）。
-- 注意：`Player:GetHostUin()`（=1422646183）与 `OpenUIView` 的 objid 一致，不是 `GetLocalPlayerUin` 之类；`CustomUI:GetSize` 不存在。
+- 注意：`Player:GetHostUin()`（=<uin>）与 `OpenUIView` 的 objid 一致，不是 `GetLocalPlayerUin` 之类；`CustomUI:GetSize` 不存在。
 - 视觉核验：`fgui snapshot` 里节点名是生成的（`<uiid>_10` 之类），**不是**编辑器里起的 `btn_tap`；`name_path` 里有原 id 路径可对：`FGUI_STRATA_BACKGROUND/DeveloperUIRoot//<uiid>/<uiid>_1/<uiid>_10`。
 
 ### 4. 缺口4：自定义 UI 贴图导入（✅ 已打通并封装 `ui img-import` / `ui img-list`）
@@ -1131,7 +1130,7 @@ CustomUI:SetSize(uin, UIID, NODE, 240, 32)
   3. `imp:PickPicTaskSetNameOk(name)` → 回调 `status=0(Succ)`；`UGCMapResourceMgr:EncryptFile` 落盘 `<pic>\<id>.uasset` + `curMap:AddNewResource(logicId, TEXTURE, task)`
 - `PickUpPicStatus` 常量（实测 dump）：Succ=0, NeedName=1, Complete=2, PickNothing=3, FileMd5Exist=4, FileLoadFail=5, FileSizeError=6, FileWidthHeightError=7 …
 - ⚠ **id 不稳定窗口**：入库后 `curMap:GetInfosByAssetType(TEXTURE)` 里新条目的 `id` 一开始**等于 logicId**（`s_<uin>_<counter>`），约 0.5~1s 后才变成正式 `s_<uin>_<serverId>`（= 落盘文件名）。节点 resId 必须用稳定后的：`resId = "8_" .. info.id`（`DEVUI_ICONRES_TYPE_CUSTOMPIC=8`，与 prefab 材质 `8_` 同规则）。封装里轮询等 `id != logicId`（最多 10s，~1s 时催一次 `mgr:SaveCurMap()`）；写早了编辑器画布不刷新。
-- 实测（世界 83491291913127 / 工程 `7723553000199543719-9366` / 节点 `_1`）：连续导入三张 `g18_ui_pic`(`s_1422646183_599132844939583491`)、`g18_ui_pic2`(`s_1422646183_599133985883258880`)、`g18_ui_pic3`(`s_1422646183_599134481317928969`) 全部成功；`ui set --props '{"resId":"8_<id>"}'`（`UIEditorResolver.ScalarSetters.resId="SetIcon"`）→ `ui save` → `shot` 截屏确认编辑器画布 HUD 底图换成了导入的图（紫黄 → 橙黑）。
+- 实测（世界 <owid> / 工程 `7723553000199543719-9366` / 节点 `_1`）：连续导入三张 `g18_ui_pic`(`s_<uin>_599132844939583491`)、`g18_ui_pic2`(`s_<uin>_599133985883258880`)、`g18_ui_pic3`(`s_<uin>_599134481317928969`) 全部成功；`ui set --props '{"resId":"8_<id>"}'`（`UIEditorResolver.ScalarSetters.resId="SetIcon"`）→ `ui save` → `shot` 截屏确认编辑器画布 HUD 底图换成了导入的图（紫黄 → 橙黑）。
 - 地图图片库条目字段：`resType=13 / firstClassId=0 / folderIdx=0 / isLocal=true / Status=91`；新导入的 `serverId=<数字>`、`filePath=data/ugc/resource/assets/pic/<id>.uasset`、`desc=大小：… 尺寸：128x128`（老的手工图 `serverId=AssetId://<n>&v=10`）。
 - 已封装：
   ```
@@ -1192,7 +1191,7 @@ modgen.py ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|o
 
 ### 20.1 实锤
 
-- `qwinsta`：`7a78855482a04fa781dc#0  Roy  7  Active`；session 7 内 csrss/winlogon/dwm/explorer/sihost/rdpclip/rdpinput + `pip_main.exe --type=helper` 共 27 个进程（20:34 起）。
+- `qwinsta`：`<会话ID>#0  <用户名>  7  Active`；session 7 内 csrss/winlogon/dwm/explorer/sihost/rdpclip/rdpinput + `pip_main.exe --type=helper` 共 27 个进程（20:34 起）。
 - 事件日志 TerminalServices-LocalSessionManager：id 41/42 会话仲裁 + id 21 登录成功 + id 22 Shell 启动通知；id 59 来源 `pip_main.exe --channel=10255 --type=main --auto_destroy_shadow_session`。
 - `WTSIsChildSessionsEnabled()`=True；从 session 1 调 `WTSGetChildSessionId()` 得 7 → session 7 是 session 1 的子会话。
 - pip_main.exe 字符串：`CreateShadowSession / DestroyShadowSession / SetShadowSessionVisible / SetShadowSessionRect / SetShadowSessionDisplaySettings / ConnectToShadowSession / TryRemoteInjectionShadowSession / WTSGetChildSessionId / WTSEnumerateProcessesW`。
@@ -1207,7 +1206,7 @@ modgen.py ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|o
 
 ### 20.3 把迷你世界整个搬进子会话（实测 OK）
 
-1. sysjob 起 `E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe`（cwd 同目录）→ ~15s 后 `minigameapp.exe` 也在 session 7 起来，窗口类 `WinPlayer` 标题「迷你世界」。
+1. sysjob 起 `<游戏目录>\MicroMiniNew.exe`（cwd 同目录）→ ~15s 后 `minigameapp.exe` 也在 session 7 起来，窗口类 `WinPlayer` 标题「迷你世界」。
 2. 首次启动自动下资源（462MB/1GB @24MB/s）→ 合并 core_res → 到 1.62.0.0 主界面（FPS 78.3）。
 3. session 7 里前台切换：单独 `SetForegroundWindow` 返回 False；`AttachThreadInput(当前线程, 前台线程)` + ShowWindow(9) + SetForegroundWindow + BringWindowToTop + SetFocus → 前台变成「迷你世界」。**同时间 session 1（用户）光标 (466,1064) 和前台窗口（豆包）纹丝不动。**
 4. session 7 里 `SetCursorPos(1490,298)` + `mouse_event(LEFTDOWN/UP)` 点掉「系统公告」弹窗的 X → 再截图：弹窗真的关了，回到「进入游戏」。**session 1 光标仍 (466,1064)、前台仍是豆包 —— 一点都不抢。**
@@ -1216,7 +1215,7 @@ modgen.py ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|o
 
 - 把游戏放进子会话后，模拟点击/键盘/光标全部消费在 session 7 自己的输入队列里，用户那边完全无感 → 「不抢焦点」可以靠这个同款机制彻底解决。
 - 待做：**自己创建子会话**（RDP ActiveX `ConnectToChildSession`，豆包是 pip_main 的 CreateShadowSession 自带画面窗口，我们得自己写 WinForms + mstscax AxMsRdpClient9 宿主）、子会话生命周期管理（豆包退出子会话销毁）、在 session 7 里常驻一个 agent（截图/点击/按键，文件或 socket 通信），再把 mwctl 的 fgclick 等改道。
-- 同用户 → 文件系统/注册表/游戏数据目录共享：session 7 读的就是 E:\游戏\迷你世界 同一份资源（实测更新资源成功）。
+- 同用户 → 文件系统/注册表/游戏数据目录共享：session 7 读的就是 <游戏目录> 同一份资源（实测更新资源成功）。
 - 临时工具都在 `%TEMP%\g24_*`（syslaunch/sysjob/shot/input/pair/run_s7）；SYSTEM 任务 `g24_syslaunch` 还在；session 7 是豆包建的，豆包关了它就没了。
 ### 20.5 自己创建子会话：成功（同日 21:39 起）
 
@@ -1235,7 +1234,7 @@ WinForms `AxHost` 承载 `MsRdpClient`，CLSID `A0C63C30-F08D-4AB4-907C-34905D77
 **坑**
 
 - 缺上面那套 AdvancedSettings/分辨率配置时，`Connect` 直接抛 **E_INVALIDARG (0x80070057)**（参数校验不过，不是连不上）；补齐配置后 Connect 立刻成功。
-- **单实例**：若已有活动子会话（当时豆包的 7），`Connected` 卡在 `2`（connecting）永远不成立。先 `WTSLogoffSession(7)` 腾槽（管理员即可，返回 True）→ 再 Connect → `Connected=1` → `WTSGetChildSessionId()=8`，`qwinsta` 出现 `7a78855482a04fa781dc#0 Roy 8 Active`。
+- **单实例**：若已有活动子会话（当时豆包的 7），`Connected` 卡在 `2`（connecting）永远不成立。先 `WTSLogoffSession(7)` 腾槽（管理员即可，返回 True）→ 再 Connect → `Connected=1` → `WTSGetChildSessionId()=8`，`qwinsta` 出现 `<会话ID>#0 <用户名> 8 Active`。
 - **-hidden（Opacity=0 + ShowInTaskbar=false）也能连**：Connected=1，childSessionId=9，用户桌面无感。
 - 杀宿主进程 → 子会话变 Disc（进程还在，占槽）；重开 host 再 Connect 会**复用同一个 id**（9）恢复 Active。
   真要清干净：`WTSLogoffSession(id)`（管理员）→ 变 Down → 消失。
@@ -1269,7 +1268,7 @@ python tools/vdesk/vdesk.py mwctl --timeout 120 <mwctl 参数…>   # 在子会�
 
 - `start`：host → `Connected=1` → session 10 → agent pid 17924（agent.json session=10）。
 - `shot` = 1920×1080 与用户桌面同壁纸同图标、无任何窗口；`list` 只有 Progman / 输入体验。
-- `exec '"E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe"' --cwd <同目录>` → 30s 后 `list` 见 `WinPlayer`「迷你世界」pid=15256 → `shot` 看到 1.62.0.0 主界面（进入游戏）。
+- `exec '"<游戏目录>\MicroMiniNew.exe"' --cwd <同目录>` → 30s 后 `list` 见 `WinPlayer`「迷你世界」pid=15256 → `shot` 看到 1.62.0.0 主界面（进入游戏）。
 - `click 1000 500`：session 10 光标 960,540→1000,500、fg 迷你世界；**session 1 光标 905,527、前台窗口纹丝不动**（前后各测一次）。
 - `vdesk.py mwctl state/info`：子会话里 mwctl 看到 hwnd=262950 rect=(312,160) 1296×759、前台=迷你世界、光标在窗口相对 (688,340)。
 - `stop`：quit agent → taskkill host → `WTSLogoffSession(10)=True` → 2s 后 qwinsta 只剩 console 1 + listener，无残留 miniworld/host/agent 进程。
@@ -1287,7 +1286,7 @@ python tools/vdesk/vdesk.py mwctl --timeout 120 <mwctl 参数…>   # 在子会�
 - 实测（session 1 里直接 `python scripts\mwctl.py …`）：`info` 直接打印子会话里的游戏窗口；`click 661 577` 点开「注册新迷你号」弹窗；`click 936 231` 把它叉掉；session 1 光标全程 905,527 未动。**→ AI 照旧用 mwctl（含 modgen 里调 mwctl 的路径），开着 vdesk 就自动落在子会话。**
 - 限制：需要管理员；系统同一时刻只允许一个子会话（豆包「虚拟桌面」占着会提示 `kill-session`）；`stop` 后 WTSGetChildSessionId 会短暂还返回旧 id（等 ~1–2s 才消失）。
 
-**收尾**：实验用的 session 10 已注销；`%TEMP%\g24_*` / `g25_*` 旧探针还在（不在仓库）；工作副本 `迷你世界控制台\` 已同步（mwctl.py + tools\vdesk + tools\child_session）；GitHub `ROY66694/miniworld-ce` 已提交推送。
+**收尾**：实验用的 session 10 已注销；`%TEMP%\g24_*` / `g25_*` 旧探针还在（不在仓库）；工作副本 `<工作副本>\` 已同步（mwctl.py + tools\vdesk + tools\child_session）；GitHub `ROY66694/miniworld-ce` 已提交推送。
 
 ---
 
@@ -1300,7 +1299,7 @@ python tools/vdesk/vdesk.py mwctl --timeout 120 <mwctl 参数…>   # 在子会�
 1. **`vdesk_launcher.cs`：子进程环境块必须用用户环境**。原来 `CreateProcessAsUser(..., lpEnvironment = null)` → 子会话进程继承 SYSTEM 的环境（`APPDATA=C:\WINDOWS\system32\config\systemprofile\AppData\Roaming`、`TEMP=C:\WINDOWS\TEMP`、`USERNAME=DESKTOP-O7U3MPI$`）→ 迷你世界读不到 `%APPDATA%\miniworddata110` → 主界面右上角「账号登录」、点「进入游戏」弹「注册新迷你号」。
    修法：`CreateEnvironmentBlock(out env, hdup, false)` → `CreateProcessAsUser(hdup, ..., flags=0x400 CREATE_UNICODE_ENVIRONMENT, env, ...)` → `DestroyEnvironmentBlock(env)`。
    坑：不带 `CREATE_UNICODE_ENVIRONMENT(0x400)` 会 `err=87 ERROR_INVALID_PARAMETER`。
-   修后：子会话 `cmd /c set` → `USERPROFILE=C:\Users\Roy`、`APPDATA=C:\Users\Roy\AppData\Roaming`、`USERNAME=Roy`；游戏主界面显示「1422646183(夏候姐姐)」，右上角变「账号管理」。
+   修后：子会话 `cmd /c set` → `USERPROFILE=%USERPROFILE%`、`APPDATA=%APPDATA%`、`USERNAME=<用户名>`；游戏主界面显示「<uin>(<玩家昵称>)」，右上角变「账号管理」。
 2. **`tools/vdesk/vdesk.py` 新增 `run` 子命令**：`vdesk.py run [--timeout N] [--cwd D] -- <exe> [args...]`，机制同 mwctl（写 mbcs 的 `%TEMP%\mwce_vdesk\run_child.cmd` → 计划任务 `run_in_session` 投递 → 轮询 `run_rc.txt` → 回传 `run_out.txt` 原文 + 退出码）；脚本里 `set MWCE_VDESK_INNER=1`、`set PYTHONUTF8=1`。
 3. **`modgen/modgen.py` 的 `world` 子命令自动转投子会话**（`_vdesk_forward_world`，放在 `main()` 最前）：
    **原因**：minidive 原生桥接的共享内存/互斥体是 `Local\mwb-<guid>-<pid>`（Local = 按会话命名空间隔离），`_main_window_tid()` 用 `EnumWindows`（只枚举本会话窗口）→ MCP/keeper 在 session 1 attach 子会话里的游戏永远超时（实测 `state=waiting`，20s 后 `AttachTimeout`）。
@@ -1312,12 +1311,12 @@ python tools/vdesk/vdesk.py mwctl --timeout 120 <mwctl 参数…>   # 在子会�
 | 步骤 | 命令（都在 session 1 发） | 结果 |
 |---|---|---|
 | ① 开虚拟桌面 | `vdesk.py stop`（旧 s12）→ `vdesk.py start --verbose` | 重编 vdesk_launcher.exe；host session=13 → agent pid 21212（首次 err=87 → 加 0x400 后 ok env=user） |
-| ② 验证 env | `vdesk.py exec "cmd /c set > %TEMP%\g27_env_s13.txt"` | APPDATA=C:\Users\Roy\AppData\Roaming、USERNAME=Roy ✓ |
-| ③ 起游戏 | `vdesk.py exec '"E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe"' --cwd <同目录>` → 等 ~50s | `list` 见 WinPlayer「迷你世界」pid 20548；主界面已登录 1422646183(夏候姐姐) |
+| ② 验证 env | `vdesk.py exec "cmd /c set > %TEMP%\g27_env_s13.txt"` | APPDATA=%APPDATA%、USERNAME=<用户名> ✓ |
+| ③ 起游戏 | `vdesk.py exec '"<游戏目录>\MicroMiniNew.exe"' --cwd <同目录>` → 等 ~50s | `list` 见 WinPlayer「迷你世界」pid 20548；主界面已登录 <uin>(<玩家昵称>) |
 | ④ 注入 mwrc | `powershell -File <PKG>\mwrc\start.ps1`（11460 复用 session 1 已有 pid） | InjectorAPC exit 0 → attached to pid 20548 → payload ok → **bridge alive（跨会话注入 OK）** |
 | ⑤ 进编辑器 | `mwctl click 650 545` → 弹窗 X `click 1205 134` → `click 795 270` → `click 568 320` → `click 715 555` → 等 15s | `mwctl state` → **world_captured**（window 1296×759，k=1.0；窗口左上 (312,160)，screen = design + (312,160)） |
 | ⑥ modgen 11460 | `modgen.py state` / `list` / `ui list` | editor=true，count=2（ui_rt2 脚本 + 世界组件1 触发器）✓；ui list 10 个工程 ✓ |
-| ⑦ modgen world | `modgen.py world info`（session 1 发，自动转投） | 10s 返回 player [211,71,801]、world_token c26944…、OWID=83491291913127 mode=god ✓；actions.jsonl 记 `world info` ok:true |
+| ⑦ modgen world | `modgen.py world info`（session 1 发，自动转投） | 10s 返回 player [211,71,801]、world_token c26944…、OWID=<owid> mode=god ✓；actions.jsonl 记 `world info` ok:true |
 
 ### 导航坐标（本次实测，design，1296×759）
 
