@@ -1244,3 +1244,47 @@ WinForms `AxHost` 承载 `MsRdpClient`，CLSID `A0C63C30-F08D-4AB4-907C-34905D77
 - 本次把豆包原来的子会话 7 注销了；收尾已 logoff 9，系统现在没有活动子会话（console 1 + listener 而已）。豆包下次开「虚拟桌面」需自己重建。
 
 **还差的（接下来要做）**：把 host + syslaunch 这俩拼成 MWCE 的正式入口（一条命令开/关虚拟桌面、自动拿 session id、自动在子会话里起 agent），再改道 mwctl/modgen 的点击类操作。
+
+### 20.6 正式入口 tools/vdesk/：一条命令开/关虚拟桌面 + 子会话 agent + mwctl 自动改道（2026-12-26 22:00–22:25 实测通过）
+
+**文件（`tools/vdesk/`）**
+
+- `vdesk.py` — CLI（管理员 python 跑；ctypes 操作 wtsapi32；`start/status/stop/kill-session/shot/click/move/drag/wheel/key/keydown/keyup/fg/list/state/exec/mwctl`）。
+- `vdesk_launcher.cs` — SYSTEM 投递器（g24_syslaunch 正式版：读 `<base>\launcher_job.txt` 行1=sid 行2=cmd 行3=可选cwd，日志 `<base>\launcher.log`；`<base>` = 自身 bin 的上级 = `%TEMP%\mwce_vdesk`，无需传参 → 计划任务 /TR 只需 exe 路径）。
+- `vdesk_agent.cs` — 子会话内常驻 agent（参数 `<base>`；轮询 `<base>\cmd.txt` → 执行 → 写 `<base>\res.txt`：「ok|payload」/「err|msg」；启动写 `agent.json` {pid,session,ts}）。命令：`shot|png路径`、`click|x|y|l/r`、`move`、`drag|x1|y1|x2|y2|ms`、`wheel|n`、`key|VKHEX`、`keydown/keyup`、`fg|标题子串`、`list`、`state`、`quit`。
+- 宿主复用 `tools/child_session/child_session_host.cs`。三个 exe 首次运行自动 `csc` 编译到 `%TEMP%\mwce_vdesk\bin\`（src mtime 新于 exe 才重编）。
+- 运行态全在 `%TEMP%\mwce_vdesk\`：`state.json`{host_pid,session_id}、`agent.json`、`launcher_job.txt`、`launcher.log`、`cmd.txt`、`res.txt`、`run_mwctl.cmd`、`mwctl_out.txt`、`mwctl_rc.txt`。
+- SYSTEM 计划任务 `mwce_vdesk_launch`：`schtasks /Create /F /TN mwce_vdesk_launch /SC ONCE /ST 23:59 /RU SYSTEM /RL HIGHEST /TR "\"<bin>\vdesk_launcher.exe\""`（vdesk.py 自动建）。
+
+**命令**
+```
+python tools/vdesk/vdesk.py start [--visible]     # 起 host(-hidden) → 轮询 WTSGetChildSessionId 拿 id → 写 state.json → SYSTEM 投递 agent
+python tools/vdesk/vdesk.py status | stop | kill-session [sid]
+python tools/vdesk/vdesk.py shot [out.png] | click X Y [--button r] [--double] | move X Y | drag ... | wheel N | key VK [--hold s] | keydown/keyup VK | fg [标题子串] | list | state
+python tools/vdesk/vdesk.py exec "<命令行>" [--cwd DIR]     # 在子会话里起任意进程
+python tools/vdesk/vdesk.py mwctl --timeout 120 <mwctl 参数…>   # 在子会话里跑 mwctl.py，带回 stdout 与退出码（--timeout 写在参数前）
+```
+
+**实测（session 10）**
+
+- `start`：host → `Connected=1` → session 10 → agent pid 17924（agent.json session=10）。
+- `shot` = 1920×1080 与用户桌面同壁纸同图标、无任何窗口；`list` 只有 Progman / 输入体验。
+- `exec '"E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe"' --cwd <同目录>` → 30s 后 `list` 见 `WinPlayer`「迷你世界」pid=15256 → `shot` 看到 1.62.0.0 主界面（进入游戏）。
+- `click 1000 500`：session 10 光标 960,540→1000,500、fg 迷你世界；**session 1 光标 905,527、前台窗口纹丝不动**（前后各测一次）。
+- `vdesk.py mwctl state/info`：子会话里 mwctl 看到 hwnd=262950 rect=(312,160) 1296×759、前台=迷你世界、光标在窗口相对 (688,340)。
+- `stop`：quit agent → taskkill host → `WTSLogoffSession(10)=True` → 2s 后 qwinsta 只剩 console 1 + listener，无残留 miniworld/host/agent 进程。
+
+**两个新坑**
+
+1. **子会话刚出现时 `WTSQueryUserToken` 返回 False err=1008（ERROR_NO_TOKEN）**：22:00:49 第一次投递失败，22:01:15 重跑才 `ok=True`（~25s 后 token 才就绪；旧实验是手动重跑才成功，纯属运气）。→ `vdesk.py start` 每 4s 重投、最多 75s。
+2. **mwctl 依赖 PIL**：venv python（`third_party\mwrc-main\.venv`）没装 Pillow（只有 pywin32，`from PIL import ...` 直接 ModuleNotFoundError）；**PATH 上的 `python`（豆包 sandbox python）有 PIL**。`vdesk.py` 的 `_child_python()` 按「MWCE_PY → venv → sys.executable」逐个试 `import PIL`，选第一个能用的 → 在子会话里跑 mwctl 用 sandbox python（实测 OK；ctypes 也可用）。
+
+**mwctl 自动改道（已实现）**
+
+- `scripts/mwctl.py` 的 `main()` 最前加 `_vdesk_forward(argv)`：若 `%TEMP%\mwce_vdesk\state.json` 存在 **且** 当前进程 sessionId（`ProcessIdToSessionId`）≠ `state.session_id` → `subprocess.run([sys.executable, "-X", "utf8", <tools/vdesk/vdesk.py>, "mwctl", *argv])` → `sys.exit(rc)`。
+- 子会话内再跑 mwctl：sessionId == target（且 run.cmd 里 `set MWCE_VDESK_INNER=1`）→ 不转发，正常本机执行。
+- 开关：`MWCE_NO_VDESK=1` 禁改道；`MWCE_VDESK_PY` 指定 vdesk.py 路径（默认找 `mwctl 同目录/tools/vdesk/vdesk.py` 或 `../tools/vdesk/vdesk.py`）。
+- 实测（session 1 里直接 `python scripts\mwctl.py …`）：`info` 直接打印子会话里的游戏窗口；`click 661 577` 点开「注册新迷你号」弹窗；`click 936 231` 把它叉掉；session 1 光标全程 905,527 未动。**→ AI 照旧用 mwctl（含 modgen 里调 mwctl 的路径），开着 vdesk 就自动落在子会话。**
+- 限制：需要管理员；系统同一时刻只允许一个子会话（豆包「虚拟桌面」占着会提示 `kill-session`）；`stop` 后 WTSGetChildSessionId 会短暂还返回旧 id（等 ~1–2s 才消失）。
+
+**收尾**：实验用的 session 10 已注销；`%TEMP%\g24_*` / `g25_*` 旧探针还在（不在仓库）；工作副本 `迷你世界控制台\` 已同步（mwctl.py + tools\vdesk + tools\child_session）；GitHub `ROY66694/miniworld-ce` 已提交推送。

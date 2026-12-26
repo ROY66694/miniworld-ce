@@ -182,6 +182,20 @@ python <PKG>\scripts\mwctl.py ask "帮我改一下代码 C:\work\x.lua 看到 MY
 
 （依赖 Python + Pillow；界面层级表见 references/ui-tree.md，命令见 references/commands.md）
 
+### E2. 虚拟桌面 vdesk（child session：点击/按键不抢用户焦点）
+
+```powershell
+python <PKG>\tools\vdesk\vdesk.py start        # 开：起子会话宿主(-hidden) → 拿 session id → SYSTEM 任务投递常驻 agent（首次等 ~25s）
+python <PKG>\tools\vdesk\vdesk.py status|stop  # 看状态 / 关（退 agent → 杀宿主 → 注销子会话）
+python <PKG>\tools\vdesk\vdesk.py exec '"E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe"' --cwd 'E:\游戏\迷你世界\miniworldLauncher'
+python <PKG>\tools\vdesk\vdesk.py shot out.png | click X Y | key 0D | fg 迷你世界 | list | state
+```
+
+- **开着 vdesk 时 `mwctl.py` 所有命令自动改道进子会话**（`_vdesk_forward`：`%TEMP%\mwce_vdesk\state.json` 在 + 当前不在子会话 → 整条命令交给 vdesk.py 在子会话里跑）→ **照旧调 mwctl 即可**，点击/按键/截图都发生在子会话，用户光标/前台纹丝不动。关改道：`MWCE_NO_VDESK=1`
+- 需要**管理员**；子会话与用户同账户（文件/注册表共享、窗口互不可见）；同一时刻只允许一个子会话（豆包「虚拟桌面」占着时先 `vdesk.py kill-session`）
+- ⚠ 子会话刚出现时 `WTSQueryUserToken` 会 err=1008，要 ~25s 就绪（start 已内置每 4s 重投、75s 超时）；子会话里跑 mwctl 要用带 Pillow 的 python（PATH 上的 `python` 有，venv 没有）→ vdesk.py 自动挑
+- 细节：`references/NOTES.md` §20（20.5 自制子会话、20.6 正式入口）
+
 ### F. 自定义 UI（界面工程，`modgen ui`）
 
 1. 建：`ui create --name my_hud --template hud_status_panel` → 记下 uiid（**空白工程不能直接 add，一定先套模板**）

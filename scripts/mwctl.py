@@ -2537,7 +2537,50 @@ def build_parser():
     return p
 
 
+def _vdesk_forward(argv):
+    """MWCE 虚拟桌面（child session）正在运行时：若当前进程不在那个子会话里，
+    就把这次 mwctl 调用原样转给 tools/vdesk/vdesk.py 在子会话里执行。
+    这样 mwctl 的点击/按键/截图全在隔离桌面里发生，不抢用户焦点/光标。
+    返回 None = 不转发（本机执行）；整数 = 已转发，值为退出码。
+    关掉改道：设环境变量 MWCE_NO_VDESK=1。"""
+    if os.environ.get("MWCE_VDESK_INNER") == "1" or os.environ.get("MWCE_NO_VDESK") == "1":
+        return None
+    try:
+        import json
+        sid = wintypes.DWORD(0)
+        if not kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(sid)):
+            return None
+        base = os.path.join(os.environ.get("TEMP") or tempfile.gettempdir(), "mwce_vdesk")
+        stf = os.path.join(base, "state.json")
+        if not os.path.exists(stf):
+            return None
+        with open(stf, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        target = int(st.get("session_id") or 0)
+        if not target or int(sid.value) == target:
+            return None
+        vdesk = os.environ.get("MWCE_VDESK_PY")
+        if not vdesk:
+            here = os.path.dirname(os.path.abspath(__file__))
+            for c in (os.path.join(here, "tools", "vdesk", "vdesk.py"),          # 工作副本布局：mwctl.py 在根
+                      os.path.join(here, "..", "tools", "vdesk", "vdesk.py")):   # 仓库布局：mwctl.py 在 scripts/
+                if os.path.exists(c):
+                    vdesk = os.path.normpath(c)
+                    break
+        if not vdesk or not os.path.exists(vdesk):
+            return None
+        r = subprocess.run([sys.executable, "-X", "utf8", vdesk, "mwctl"] + list(argv or []))
+        return r.returncode
+    except Exception:
+        return None
+
+
 def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    _fwd = _vdesk_forward(argv)
+    if _fwd is not None:
+        sys.exit(_fwd)
     args = build_parser().parse_args(argv)
     global _USER_CURSOR
     _USER_CURSOR = cursor_pos()      # v5：记下用户光标位置，命令收尾时还回去
