@@ -21,9 +21,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "modgen"))
 try:
     from actlog import log as _al
+    from actlog_zh import zh_make as _zh, err_zh as _errzh
 except Exception:
     def _al(*a, **k):
         return {}
+    def _zh(*a, **k):
+        return None
+    def _errzh(t):
+        return ("", "")
 import mwce_config as _cfg
 
 
@@ -70,7 +75,11 @@ def main():
     if not ready_pid:
         log("TIMEOUT waiting for agent")
         _al("minidive_lua", sys.argv[1:], summary="等 minidive agent 就绪超时（%ss）" % args.wait,
-            ok=False, cmd="exec_lua")
+            ok=False, cmd="exec_lua",
+            zh=_zh("等 minidive 桥接就绪超时（%ss 内没找到游戏进程）" % args.wait, "调试",
+                   ["等待上限：%ss" % args.wait, "通道：minidive 原生桥接（不走 MCP）"],
+                   why="没找到能挂接的游戏进程（桥接没就绪）",
+                   hint="确认游戏开着并进了世界；模组开发请放虚拟桌面(vdesk)里跑，然后在同会话重试"))
         return 1
 
     b = mbn.MiniWorldBridge()
@@ -96,9 +105,20 @@ def main():
         except Exception as e:  # noqa: BLE001
             log("detach warning: %s" % e)
     src = ("file=" + Path(args.file).name) if args.file else ("%d 段 --code" % len(codes))
+    _bs = ["来源：%s" % ("脚本文件 %s" % Path(args.file).name if args.file else ("%d 段内联代码" % len(codes))),
+           "执行段数：%d" % len(codes)]
+    for g in got[:4]:
+        _bs.append("结果：%s" % g)
+    _why = _hint = ""
+    if rc != 0:
+        _errline = next((g for g in got if "ERR" in g), "")
+        _why, _hint = _errzh(_errline)
+        _bs.append("原始报错：%s" % (_errline[:110] or "未知"))
     _al("minidive_lua", sys.argv[1:], summary="exec_lua %s → %s" % (src, " | ".join(got)[:220]),
         ok=(rc == 0), ms=int((time.time() - t_all) * 1000), cmd="exec_lua",
-        detail={"rc": rc, "results": got[:20]})
+        detail={"rc": rc, "results": got[:20]},
+        zh=_zh("用 minidive 原生桥接跑 Lua（%s）→ %s" % ("脚本文件" if args.file else "内联代码", "成功" if rc == 0 else "失败"),
+               "脚本", _bs, why=_why, hint=_hint, logs=[g for g in got if "ERR" in g][:3]))
     return rc
 
 

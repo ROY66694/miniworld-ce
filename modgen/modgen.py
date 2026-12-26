@@ -2777,6 +2777,11 @@ async def main(argv):
         from actlog import log as _actlog
     except Exception:
         _actlog = None
+    try:
+        from actlog_zh import zh_for_modgen as _zh_modgen, zh_for_exception as _zh_exc
+    except Exception:
+        _zh_modgen = None
+        _zh_exc = None
 
     try:
         if args.cmd == "world":
@@ -2828,16 +2833,28 @@ async def main(argv):
                         return 0
     except Exception as e:
         if _actlog:
-            _actlog("modgen", argv, summary="异常: %s: %s" % (type(e).__name__, str(e)[:200]),
+            zhv = None
+            if _zh_exc:
+                try:
+                    zhv = _zh_exc(args, e)
+                except Exception:
+                    zhv = None
+            _actlog("modgen", argv, summary=((zhv or {}).get("title") or ("异常: %s: %s" % (type(e).__name__, str(e)[:200]))),
                     ok=False, ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args),
-                    detail={"error": repr(e)})
+                    detail={"error": repr(e)}, zh=zhv)
         raise
 
     if _actlog:
         try:
             okv = out.get("ok") if isinstance(out, dict) and "ok" in out else (True if isinstance(out, dict) else None)
+            zhv = None
+            if _zh_modgen:
+                try:
+                    zhv = _zh_modgen(args, out)
+                except Exception:
+                    zhv = None
             _actlog("modgen", argv, summary=_modgen_summary(args, out), ok=okv,
-                    ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args), detail=out)
+                    ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args), detail=out, zh=zhv)
         except Exception:
             pass
 

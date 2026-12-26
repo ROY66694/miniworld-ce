@@ -19,9 +19,14 @@ from mcp.client.streamable_http import streamablehttp_client
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "modgen"))
 try:
     from actlog import log as _al
+    from actlog_zh import zh_make as _zh, err_zh as _errzh
 except Exception:
     def _al(*a, **k):
         return {}
+    def _zh(*a, **k):
+        return None
+    def _errzh(t):
+        return ("", "")
 
 URL = "http://127.0.0.1:11460/mcp"
 
@@ -70,7 +75,10 @@ async def main(argv):
                         out.append("  %-10s %-32s %-34s %s" % (x.get("path"), x.get("name"), x.get("classlua"), x.get("rect")))
                 sys.stdout.write("\n".join(out) + "\n")
                 _al("fgs", argv, summary="界面列表: %s 个屏" % d.get("count"),
-                    ok=("__fail__" not in d), ms=int((time.time() - t0) * 1000), cmd="screens")
+                    ok=("__fail__" not in d), ms=int((time.time() - t0) * 1000), cmd="screens",
+                    zh=_zh("看界面列表：%s 个屏" % d.get("count"), "调试",
+                           ["界面：%s" % "、".join(str(x.get("name")) for x in (d.get("screens") or [])[:6] if x.get("visible"))] if d.get("screens") else [],
+                           why=(_errzh(d.get("__fail__"))[0] if "__fail__" in d else "")))
                 return
             if argv and argv[0] == "--find":
                 by = argv[1]
@@ -87,7 +95,11 @@ async def main(argv):
                         short(m.get("name_path"), 90)))
                 sys.stdout.write("\n".join(out) + "\n")
                 _al("fgs", argv, summary="find %s=%s → %d 命中" % (by, val, len(ms)),
-                    ok=("__fail__" not in d), ms=int((time.time() - t0) * 1000), cmd="find")
+                    ok=("__fail__" not in d), ms=int((time.time() - t0) * 1000), cmd="find",
+                    zh=_zh("在界面里找 %s=%s：%s 个命中" % (by, val, len(ms)), "调试",
+                           ["命中：%s" % "、".join(str(m.get("path")) for m in ms[:5])] if ms else ["一个都没找到"],
+                           why=(_errzh(d.get("__fail__"))[0] if "__fail__" in d else ""),
+                           hint=("" if ms else "换个关键字，或先 --screens / 快照看结构")))
                 return
             path = argv[0] if argv else None
             depth = 6
@@ -103,12 +115,18 @@ async def main(argv):
             render(d, out)
             sys.stdout.write("\n".join(out) + "\n")
             _al("fgs", argv, summary="快照 %s → count=%s trunc=%s" % (path or "-", d.get("count"), d.get("truncated")),
-                ok=("__fail__" not in d), ms=int((time.time() - t0) * 1000), cmd="snapshot")
+                ok=("__fail__" not in d), ms=int((time.time() - t0) * 1000), cmd="snapshot",
+                zh=_zh("看界面结构快照：%s 个节点%s" % (d.get("count"), "（太多被截断）" if d.get("truncated") else ""), "调试",
+                       ["起点：%s" % (path or "整棵界面树"), "节点数：%s" % d.get("count")],
+                       why=(_errzh(d.get("__fail__"))[0] if "__fail__" in d else "")))
 
 
 try:
     asyncio.run(main(sys.argv[1:]))
 except Exception as e:
+    _why, _hint = _errzh("%s: %s" % (type(e).__name__, e))
     _al("fgs", sys.argv[1:], summary="fgui 查询异常: %s: %s" % (type(e).__name__, str(e)[:160]),
-        ok=False, cmd=(sys.argv[1] if len(sys.argv) > 1 else ""))
+        ok=False, cmd=(sys.argv[1] if len(sys.argv) > 1 else ""),
+        zh=_zh("查界面结构失败：%s" % _why, "调试",
+               ["原始报错：%s %s" % (type(e).__name__, str(e)[:90])], why=_why, hint=_hint))
     raise

@@ -1329,3 +1329,50 @@ python tools/vdesk/vdesk.py mwctl --timeout 120 <mwctl 参数…>   # 在子会�
 - minidive 的 keeper 在子会话里是「游戏启动后才 attach」（`_adopt(initial=True)`）——本次成功；若以后遇到 ACE `protected`，按 minidive 的提示：先在子会话里跑一次 `modgen world info`（把 MCP/keeper 起在子会话里）再起游戏。
 - `vdesk.py run` 默认 `--timeout 180`；modgen world 转发用 300s。
 - 子会话 `stop` 会注销 session（游戏一起没）；下次开发重新走 ①→⑤。
+
+---
+
+## ⑲ actlog 人话化：中文摘要 zh + 三档详细度 + 只看失败（2026-12-26 深夜，实测）
+
+**起因**：用户反馈旧 `summary` 全是英文/缩写（`exec_lua ... → ...`、`fgui click 4/4/5/0`），看不懂；要求多塞中文、更详细，并且能在设置里调详细度。
+
+**默认取舍（`interaction_ask` 120s 未回，按推荐默认做）**：三档（精简 / 标准 / 详细，默认标准）· 详细档 = 全部要点 + 日志摘录(≤3) + 参数 + 原始 · 悬浮窗与 HTML 时间线都改 · 加「只看失败」。
+
+### 记录层：`zh` 字段（旧记录不受影响，无 zh 时回退旧 summary）
+
+- 新文件 **`modgen/actlog_zh.py`**（~47KB）：
+  - `zh_make(title, cat, bullets, why, hint, logs)` → 标准 zh dict；
+  - `err_zh(text)`：英文报错 → 「中文原因 + 建议」（`ERR_RULES` 映射表：No game client connected / native bridge attach timed out / connection refused / timeout / INVALID_PARAMS / JSONDecodeError / component not found / not in editor / runModel click failed …；未命中就裁短原文当原因，中文报错原样返回）；
+  - `step_zh(s)` / `_step_item_zh(dict)`：翻 modgen steps 英文；
+  - `zh_for_modgen(args, out)`：按 `cmd` + 子命令（`ui_cmd/world_cmd/mp_cmd/bp_cmd/tex_cmd/action`）分派，覆盖 state / list / check / run / closed-loop / heal / trigger / ui(全部子命令) / prefab / texture / modpack / blueprint / world + 通用失败分支（`_kv_bullets` 兜底）；
+  - `zh_for_exception(args, exc)`：`_leaf_msgs` 递归拆 ExceptionGroup/TaskGroup 取最内层真报错 → `err_zh`。
+- `modgen/actlog.py`：`log(..., zh=None)` 新增 zh 参数 → `_clean_zh()` 裁剪（title≤100、cat≤12、bullets≤10 条×≤160 且丢弃以「：」结尾的空要点、why/hint≤200、logs≤3 条×≤140）→ 写进 entry["zh"]；**终端摘要行优先打 `zh.title`**（回退 summary）。
+- `modgen/modgen.py` `main()`：正常路径传 `zh=zh_for_modgen(args, out)`，异常路径 summary 也用 `zh.title` 并传 zh（均 try 包裹，翻译层坏了不影响主流程）。
+- `tools/{mwcall,fgs,fgclick,lua,minidive_mcp_call,minidive_lua}.py`：各加 `_zh` / `_errzh` 别名与 `zh=` 埋点；`minidive_mcp_call.py` 的 `cmd_call` 改为 return 结果 dict（name/isError/first/images/ms），main 据此判 ok 与 zh。
+
+### 悬浮窗 `tools/actlog_viewer.ps1`
+
+- Config 增 `Level='std'`、`OnlyFail=$false`；`viewer_settings.json` 新增键 `level` / `onlyFail`（旧文件缺键 → 用默认）。
+- 逐条渲染：第 1 行不变但正文用 `zh.title`→`summary`；**精简**只一行；**标准**再出 `原因：`(红) / `建议：`(绿) / `· 要点`（最多 3 条 + 「…还有 N 条（设置里切「详细」可看）」）；**详细**全显要点 + `日志：`(≤3) + `参数：`(argv join 截 180) + `原始：`(detail 截 220)。
+- 只看失败：过滤非 fail 记录并在标题栏显示 `N 条失败 / 共 M 条`；标题栏追加 `详细度:精简/标准/详细`。
+- 设置窗（ClientSize 388x312）：新增 `lbl4「日志详细度」` + `ComboBox $cmbLevel`（精简（一行标题）/ 标准（标题+要点+原因）/ 详细（要点+日志+参数））+ `$chkFail「只看失败（隐藏成功的记录）」`；`$script:SCtl` 加 `Level/Fail`；Apply 里 `@('min','std','detail')[$c.Level.SelectedIndex]`、`$c.Fail.Checked`；恢复默认 → SelectedIndex=1、Fail=false；Save-Cfg 写 level/onlyFail。
+
+### HTML 时间线 `tools/actlog_report.py`
+
+- header 加三档分段按钮 `.seg button[data-lv=min|std|detail]` + `#onlyfail` 复选框；`body[data-level]` CSS：min 隐藏 `.lvl-std/.lvl-detail`，std 隐藏 `.lvl-detail` 与 `li.b-more`（第 4 条及以后要点），detail 全显。
+- 卡片：`.row1`(时间/徽章/`.cat` 类别/tool/cmd/ms) + `.title`（zh.title 或旧 summary）+ `.why/.hint`（任何档都显）+ `ul.bullets.lvl-std` + `.logs.lvl-detail` + `<details class="lvl-detail">` 参数/原始详情。
+- JS：`localStorage` key `mwce_actlog_ui` 记住 lv/fail；搜索键 `data-k` 含 zh title/bullets/why。CLI 参数不变。
+
+### 验证（2026-12-26 23:5x）
+
+- `py_compile` 仓库 9 个 py 全过；`%TEMP%\mwce_zh_test.py` 39 个命令样例调 `zh_for_modgen` / `zh_for_exception` 全过。
+- 实机冒烟（真 `actions.jsonl`，共 150 行）：`modgen.py state` → zh.title「看当前状态：在编辑器里，世界组件 2 个」+3 要点；`tools\lua.py -e "return 1+1"` → zh.title「往游戏里丢一段 Lua（内联代码）→ 执行成功」+2 要点 + logs。
+- HTML 重生成：150 卡片，`bullets lvl-std` / `lvl-detail` / toolbar / onlyfail 均在，无残留占位符，旧记录中文标题照常显示。
+- 悬浮窗实机截图三态：**标准**（`详细度:标准`，标题 + 要点 + 旧记录英文行）、**详细**（`详细度:详细`，要点 + `参数：` + `原始：` + `日志：`）、**只看失败**（`1 条失败 / 共 150 条`，只留 FAIL 那条）；设置窗截图确认新控件「日志详细度」下拉 + 「只看失败」复选框 + 文字没被裁掉。最后已恢复默认设置（std / onlyFail=false）并重启 viewer（pid 6312，session 1 右下角）。
+
+### 坑
+
+- **无边框 ToolWindow 用 `Process.MainWindowHandle` 查不到（返回 0）**：`actlog_viewer.ps1` 的窗 `ShowInTaskbar=$false`+`WS_EX_NOACTIVATE` → 必须 `EnumWindows` + `IsWindowVisible` + `GetWindowText` 找 hwnd（`%TEMP%\capture_viewer.ps1` 已改 EnumWindows 版）。
+- 本机 `Start-Process powershell.exe` 实际起的是 `pwsh.exe`（PowerShellRedirect），看 `CommandLine` 别按进程名猜；ps1 仍保持 UTF-8 BOM 兼容 5.1。
+- 下拉框宽度 190px：选项文案别超 ~14 个汉字，第一版「标准：标题 + 要点 + 失败原因/建议」被截断 → 改成「标准（标题+要点+原因）」。
+- 启动 viewer 时旧 `pwsh-redirect` 包装进程不影响；重启前按 CommandLine 含 `actlog_viewer.ps1` 全 kill 再起。

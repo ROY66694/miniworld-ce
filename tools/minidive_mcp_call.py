@@ -27,9 +27,14 @@ from mcp.client.stdio import stdio_client
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "modgen"))
 try:
     from actlog import log as _al
+    from actlog_zh import zh_make as _zh, err_zh as _errzh
 except Exception:
     def _al(*a, **k):
         return {}
+    def _zh(*a, **k):
+        return None
+    def _errzh(t):
+        return ("", "")
 import mwce_config as _cfg
 
 
@@ -129,6 +134,9 @@ async def cmd_call(session, args):
             p = save_dir / ("%s_%d%s" % (name, k, ext))
             p.write_bytes(base64.b64decode(b64))
             print("[saved %s]" % p)
+    return {"name": name, "isError": bool(res.isError), "n_texts": len(texts),
+            "first": (texts[0][:160] if texts else ""), "images": len(imgs),
+            "ms": int((time.time() - t0) * 1000)}
 
 
 def main():
@@ -137,28 +145,48 @@ def main():
     cmd = sys.argv[1]
     args = sys.argv[2:]
     t0 = time.time()
+    info = None
     try:
         if cmd == "list":
             asyncio.run(_with_session(lambda s: cmd_list(s, args)))
         elif cmd == "schema":
             asyncio.run(_with_session(lambda s: cmd_schema(s, args)))
         elif cmd == "call":
-            asyncio.run(_with_session(lambda s: cmd_call(s, args)))
+            info = asyncio.run(_with_session(lambda s: cmd_call(s, args)))
         else:
             print(__doc__); return 2
     except Exception as e:
+        _why, _hint = _errzh("%s: %s" % (type(e).__name__, e))
         _al("minidive_mcp", sys.argv[1:], summary="minidive %s 异常: %s: %s" % (cmd, type(e).__name__, str(e)[:160]),
-            ok=False, ms=int((time.time() - t0) * 1000), cmd=cmd)
+            ok=False, ms=int((time.time() - t0) * 1000), cmd=cmd,
+            zh=_zh("minidive（游戏内数据通道）%s 失败：%s" % ({"list": "列工具", "schema": "看工具说明", "call": "调工具"}.get(cmd, cmd), _why), "调试",
+                   ["原始报错：%s %s" % (type(e).__name__, str(e)[:90])], why=_why, hint=_hint))
         raise
+    ok = True
+    why = hint = ""
     if cmd == "call":
         tgt = args[0] if args else "?"
-        summary = "调用 minidive 工具 %s(%s)" % (tgt, (args[1] if len(args) > 1 else "{}")[:100])
+        argtxt = (args[1] if len(args) > 1 else "{}")[:100]
+        summary = "调用 minidive 工具 %s(%s)" % (tgt, argtxt)
+        if isinstance(info, dict) and info.get("isError"):
+            ok = False
+            why, hint = _errzh(info.get("first") or "")
+        title = "调 minidive 游戏内工具 %s（%s）→ %s" % (tgt, argtxt, "成功" if ok else "失败")
+        bs = ["工具：%s" % tgt, "参数：%s" % argtxt]
+        if isinstance(info, dict):
+            if info.get("first"):
+                bs.append("返回：%s" % " ".join(str(info["first"]).split())[:110])
+            if info.get("images"):
+                bs.append("附带图片：%d 张" % info.get("images"))
+        zhv = _zh(title, "调试", bs, why=why, hint=hint)
     elif cmd == "schema":
         summary = "看 minidive 工具 schema: %s" % (args[0] if args else "")
+        zhv = _zh("看 minidive 工具 %s 的参数说明" % (args[0] if args else "?"), "调试", ["通道：minidive（游戏内 Lua/数据）"])
     else:
         summary = "列 minidive 工具%s" % ((" 含 " + args[0]) if args else "")
-    _al("minidive_mcp", sys.argv[1:], summary=summary, ok=True,
-        ms=int((time.time() - t0) * 1000), cmd=cmd)
+        zhv = _zh("列 minidive 有哪些工具%s" % (("（筛选「%s」）" % args[0]) if args else ""), "调试", ["通道：minidive（游戏内 Lua/数据）"])
+    _al("minidive_mcp", sys.argv[1:], summary=summary, ok=ok,
+        ms=int((time.time() - t0) * 1000), cmd=cmd, zh=zhv)
     return 0
 
 

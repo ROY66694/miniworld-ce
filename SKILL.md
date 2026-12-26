@@ -251,9 +251,11 @@ python <PKG>\tools\vdesk\vdesk.py shot out.png | click X Y | key 0D | fg 迷你�
 
 ## 5. AI 干了什么（actlog 操作日志）
 
-- 每个 modgen / tools 命令结束自动往 `modgen/logs/actions.jsonl` 追加一条（tool / cmd / summary / ok / ms）
-- 悬浮窗：`<PKG>\tools\actlog_viewer.cmd`（置顶不抢焦点；托盘图标左键切显示/隐藏；右键菜单：设置…/隐藏/回到右下角/退出；设置窗可调 轮询间隔 / 条数 / 不透明度 / 置顶）
-- HTML 时间线：`<PY> <PKG>\tools\actlog_report.py [--open] [--refresh 5] [--last 200]` → `modgen/logs/timeline.html`
+- 每个 modgen / tools 命令结束自动往 `modgen/logs/actions.jsonl` 追加一条（tool / cmd / summary / ok / ms）+ **人话中文字段 `zh`**
+  - `zh = {title, cat, bullets[], why, hint, logs[]}`：中文一句话标题 / 类别 / 要点（≤10 条）/ 失败原因 / 建议 / 脚本或游戏日志摘录（≤3 条），由 `modgen/actlog_zh.py` 按 cmd 生成；英文报错经 `err_zh()` 翻成「中文原因 + 建议」。终端摘要优先打 `zh.title`
+- 悬浮窗：`<PKG>\tools\actlog_viewer.cmd`（置顶不抢焦点；托盘图标左键切显示/隐藏；右键菜单：设置…/隐藏/回到右下角/退出；设置窗可调 轮询间隔 / 条数 / 不透明度 / 置顶 / **日志详细度** / **只看失败**）
+  - 三档详细度：**精简** = 一行中文标题；**标准**（默认）= 标题 + 要点(≤3 条) + 原因/建议；**详细** = 全部要点 + 脚本/游戏日志摘录 + 参数 + 原始详情
+- HTML 时间线：`<PY> <PKG>\tools\actlog_report.py [--open] [--refresh 5] [--last 200]` → `modgen/logs/timeline.html`（右上同样可切 精简/标准/详细 + 只看失败，选择记在浏览器 localStorage）
 - 环境变量：`ACTLOG_OFF=1` 不记录；`ACTLOG_CONSOLE=1` 强制终端摘要
 
 ## 6. 红线（别做）

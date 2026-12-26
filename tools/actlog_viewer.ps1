@@ -8,7 +8,10 @@
 # 悬浮窗：无边框 / 置顶 / 不抢焦点（WS_EX_NOACTIVATE）/ 拖动标题栏移动 / 双击标题栏切换大小 /
 #         右键菜单（设置 · 隐藏到托盘 · 回到右下角 · 缩小放大 · 清空显示 · 退出）/ 700ms 轮询
 # 托盘图标：左键单击 = 显示/隐藏悬浮窗；右键菜单 = 显示/隐藏悬浮窗 · 设置… · 回到右下角 · 退出
-# 设置：轮询间隔 / 最多显示条数 / 不透明度 / 始终置顶 → 存到 modgen\logs\viewer_settings.json
+# 设置：轮询间隔 / 最多显示条数 / 不透明度 / 始终置顶 / 日志详细度（精简·标准·详细）/ 只看失败
+#       → 存到 modgen\logs\viewer_settings.json
+# 显示：记录里有 zh 字段（中文标题/要点/原因/建议/日志摘录，见 modgen\actlog_zh.py）优先显示中文；
+#       旧记录没有 zh 就回退显示 summary。三档详细度在设置窗口里选（立即生效）。
 # 依赖：modgen\logs\actions.jsonl（modgen 与 tools 脚本运行时自动写入）
 param(
     [string]$LogFile = '',
@@ -45,6 +48,8 @@ $script:Cfg = @{
     MaxLines   = [Math]::Min(60, [Math]::Max(3, [int]$MaxLines))
     Opacity    = 0.92
     TopMost    = $true
+    Level      = 'std'
+    OnlyFail   = $false
 }
 if (Test-Path -LiteralPath $script:SettingsPath) {
     try {
@@ -53,6 +58,11 @@ if (Test-Path -LiteralPath $script:SettingsPath) {
         if ($null -ne $j.maxLines) { $script:Cfg.MaxLines = [Math]::Min(60, [Math]::Max(3, [int]$j.maxLines)) }
         if ($null -ne $j.opacity) { $script:Cfg.Opacity = [Math]::Min(1.0, [Math]::Max(0.3, [double]$j.opacity)) }
         if ($null -ne $j.topMost) { $script:Cfg.TopMost = [bool]$j.topMost }
+        if ($null -ne $j.level) {
+            $lv0 = [string]$j.level
+            if ($lv0 -eq 'min' -or $lv0 -eq 'std' -or $lv0 -eq 'detail') { $script:Cfg.Level = $lv0 }
+        }
+        if ($null -ne $j.onlyFail) { $script:Cfg.OnlyFail = [bool]$j.onlyFail }
     } catch {}
 }
 
@@ -124,22 +134,42 @@ function Read-ActLog {
 $script:lastSig = ''
 $script:baseline = 0
 
+function Add-RtbLine {
+    param([string]$text, $color)
+    try {
+        $rtb.SelectionStart = $rtb.TextLength
+        $rtb.SelectionLength = 0
+        $rtb.SelectionColor = $color
+        $rtb.AppendText($text + "`n")
+    } catch {}
+}
+
 function Update-ActLog {
     $lines = @(Read-ActLog)
     $total = $lines.Count
-    $sig = "$total|$($script:baseline)|$($form.Width)|$($form.Height)"
+    $lv = [string]$script:Cfg.Level
+    $onlyFail = [bool]$script:Cfg.OnlyFail
+    $sig = "$total|$($script:baseline)|$($form.Width)|$($form.Height)|$lv|$onlyFail"
     if ($sig -eq $script:lastSig) { return }
     $script:lastSig = $sig
 
     $slice = @($lines | Select-Object -Skip $script:baseline | Select-Object -Last ([int]$script:Cfg.MaxLines))
     $rtb.SuspendLayout()
     $rtb.Clear()
+    $drawn = 0
+    $lastTime = ''
     if ($slice.Count -eq 0) {
-        $rtb.SelectionColor = $C_DIM
-        $rtb.AppendText("(暂无记录)`n`nmodgen / tools 脚本运行时会自动写入:`n$($script:LogPath)")
+        Add-RtbLine '(暂无记录)' $C_DIM
+        Add-RtbLine '' $C_DIM
+        Add-RtbLine 'modgen / tools 脚本运行时会自动写入:' $C_DIM
+        Add-RtbLine "$($script:LogPath)" $C_DIM
     }
     foreach ($ln in $slice) {
         try { $e = $ln | ConvertFrom-Json } catch { continue }
+        $isFail = ($e.ok -eq $false)
+        if ($onlyFail -and -not $isFail) { continue }
+        $drawn++
+
         $t = [string]$e.time
         if ($t.Length -ge 19) { $t = $t.Substring(11) }
         $mark = '····'; $markColor = $C_DIM
@@ -149,28 +179,77 @@ function Update-ActLog {
         if ($null -ne $e.ms) {
             if ([double]$e.ms -lt 1000) { $ms = "$($e.ms)ms" } else { $ms = ('{0:N1}s' -f ([double]$e.ms / 1000.0)) }
         }
+
+        # zh：中文人话（标题 / 要点 / 原因 / 建议 / 日志摘录）；旧记录没有就用 summary / detail
+        $zh = $e.zh
+        $titleText = ''
+        if ($null -ne $zh -and $zh.title) { $titleText = [string]$zh.title }
+        elseif ($null -ne $e.summary) { $titleText = [string]$e.summary }
+
+        # —— 第 1 行：时间 [OK] tool cmd  中文标题 (耗时) ——
         $rtb.SelectionStart = $rtb.TextLength
         $rtb.SelectionLength = 0
         $rtb.SelectionColor = $C_DIM; $rtb.AppendText("$t ")
         $rtb.SelectionColor = $markColor; $rtb.AppendText("[$mark] ")
         $rtb.SelectionColor = $C_TOOL; $rtb.AppendText([string]$e.tool)
         if ($e.cmd) { $rtb.SelectionColor = $C_CMD; $rtb.AppendText(" $($e.cmd)") }
-        $rtb.SelectionColor = $C_TEXT; $rtb.AppendText("  $($e.summary)")
+        $rtb.SelectionColor = $C_TEXT; $rtb.AppendText("  $titleText")
         if ($ms) { $rtb.SelectionColor = $C_DIM; $rtb.AppendText("  ($ms)") }
         $rtb.AppendText("`n")
+        $lastTime = $t
+
+        if ($lv -eq 'min') { continue }
+
+        if ($null -ne $zh) {
+            if ($zh.why) { Add-RtbLine ('      原因：' + [string]$zh.why) $C_FAIL }
+            if ($zh.hint) { Add-RtbLine ('      建议：' + [string]$zh.hint) $C_OK }
+            $bl = @()
+            if ($null -ne $zh.bullets) { $bl = @($zh.bullets) }
+            if ($bl.Count -gt 0) {
+                $take = $bl.Count
+                if ($lv -ne 'detail' -and $take -gt 3) { $take = 3 }
+                for ($i = 0; $i -lt $take; $i++) { Add-RtbLine ('      · ' + [string]$bl[$i]) $C_TEXT }
+                if ($lv -ne 'detail' -and $bl.Count -gt 3) {
+                    Add-RtbLine ("      … 还有 $($bl.Count - 3) 条（设置里切「详细」可看）") $C_DIM
+                }
+            }
+            if ($lv -eq 'detail' -and $null -ne $zh.logs) {
+                $lg = @($zh.logs)
+                $lt = [Math]::Min(3, $lg.Count)
+                for ($i = 0; $i -lt $lt; $i++) { Add-RtbLine ('      日志：' + [string]$lg[$i]) $C_DIM }
+            }
+        }
+
+        if ($lv -eq 'detail') {
+            if ($null -ne $e.argv) {
+                $av = @($e.argv)
+                if ($av.Count -gt 0) {
+                    $avText = (@($av | ForEach-Object { [string]$_ }) -join ' ')
+                    if ($avText.Length -gt 180) { $avText = $avText.Substring(0, 179) + '…' }
+                    Add-RtbLine ('      参数：' + $avText) $C_DIM
+                }
+            }
+            if ($null -ne $e.detail) {
+                $dText = [string]$e.detail
+                if ($dText.Length -gt 220) { $dText = $dText.Substring(0, 219) + '…' }
+                Add-RtbLine ('      原始：' + $dText) $C_DIM
+            }
+        }
+    }
+    if ($drawn -eq 0 -and $slice.Count -gt 0) {
+        Add-RtbLine '(当前开着「只看失败」—— 这几条里没有失败记录)' $C_DIM
     }
     $rtb.SelectionStart = $rtb.TextLength
     $rtb.SelectionLength = 0
     $rtb.ScrollToCaret()
     $rtb.ResumeLayout()
 
-    $lastTime = ''
-    if ($slice.Count -gt 0) {
-        try { $lastTime = [string]($slice[-1] | ConvertFrom-Json).time } catch {}
-        if ($lastTime.Length -ge 19) { $lastTime = $lastTime.Substring(11) }
-    }
     $shown = $total - $script:baseline
-    $title.Text = "AI 操作记录  ·  $shown 条  ·  $lastTime  ·  [拖动移动 / 右键菜单]"
+    if ($onlyFail -and $drawn -ne $shown) { $shownText = "$drawn 条失败 / 共 $shown 条" }
+    else { $shownText = "$shown 条" }
+    $lvName = '标准'
+    if ($lv -eq 'min') { $lvName = '精简' } elseif ($lv -eq 'detail') { $lvName = '详细' }
+    $title.Text = "AI 操作记录  ·  $shownText  ·  $lastTime  ·  详细度:$lvName  ·  [拖动移动 / 右键菜单]"
 }
 
 function Toggle-Size {
@@ -199,6 +278,8 @@ function Save-Cfg {
             maxLines   = [int]$script:Cfg.MaxLines
             opacity    = [double]$script:Cfg.Opacity
             topMost    = [bool]$script:Cfg.TopMost
+            level      = [string]$script:Cfg.Level
+            onlyFail   = [bool]$script:Cfg.OnlyFail
         }
         $o | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
     } catch {}
@@ -240,7 +321,7 @@ function Open-Settings {
     $sf.MaximizeBox = $false
     $sf.MinimizeBox = $false
     $sf.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-    $sf.ClientSize = New-Object System.Drawing.Size(388, 246)
+    $sf.ClientSize = New-Object System.Drawing.Size(388, 312)
     $sf.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
     $sf.TopMost = $true
     $sf.BackColor = [System.Drawing.Color]::FromArgb(246, 247, 250)
@@ -282,43 +363,68 @@ function Open-Settings {
     $numOpacity.Location = New-Object System.Drawing.Point(185, 92)
     $numOpacity.Size = New-Object System.Drawing.Size(110, 26)
 
+    $lbl4 = New-Object System.Windows.Forms.Label
+    $lbl4.Text = '日志详细度'
+    $lbl4.Location = New-Object System.Drawing.Point(18, 130)
+    $lbl4.Size = New-Object System.Drawing.Size(150, 24)
+
+    $cmbLevel = New-Object System.Windows.Forms.ComboBox
+    $cmbLevel.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    [void]$cmbLevel.Items.Add('精简（一行标题）')
+    [void]$cmbLevel.Items.Add('标准（标题+要点+原因）')
+    [void]$cmbLevel.Items.Add('详细（要点+日志+参数）')
+    switch ([string]$script:Cfg.Level) {
+        'min' { $cmbLevel.SelectedIndex = 0 }
+        'detail' { $cmbLevel.SelectedIndex = 2 }
+        default { $cmbLevel.SelectedIndex = 1 }
+    }
+    $cmbLevel.Location = New-Object System.Drawing.Point(185, 128)
+    $cmbLevel.Size = New-Object System.Drawing.Size(190, 26)
+
     $chkTop = New-Object System.Windows.Forms.CheckBox
     $chkTop.Text = '悬浮窗始终置顶'
     $chkTop.AutoSize = $true
     $chkTop.Checked = [bool]$script:Cfg.TopMost
-    $chkTop.Location = New-Object System.Drawing.Point(18, 130)
+    $chkTop.Location = New-Object System.Drawing.Point(18, 166)
+
+    $chkFail = New-Object System.Windows.Forms.CheckBox
+    $chkFail.Text = '只看失败（隐藏成功的记录）'
+    $chkFail.AutoSize = $true
+    $chkFail.Checked = [bool]$script:Cfg.OnlyFail
+    $chkFail.Location = New-Object System.Drawing.Point(185, 166)
 
     $btnApply = New-Object System.Windows.Forms.Button
     $btnApply.Text = '应用'
-    $btnApply.Location = New-Object System.Drawing.Point(18, 168)
+    $btnApply.Location = New-Object System.Drawing.Point(18, 204)
     $btnApply.Size = New-Object System.Drawing.Size(64, 30)
 
     $btnDefault = New-Object System.Windows.Forms.Button
     $btnDefault.Text = '恢复默认'
-    $btnDefault.Location = New-Object System.Drawing.Point(88, 168)
+    $btnDefault.Location = New-Object System.Drawing.Point(88, 204)
     $btnDefault.Size = New-Object System.Drawing.Size(80, 30)
 
     $btnClear = New-Object System.Windows.Forms.Button
     $btnClear.Text = '清空显示'
-    $btnClear.Location = New-Object System.Drawing.Point(174, 168)
+    $btnClear.Location = New-Object System.Drawing.Point(174, 204)
     $btnClear.Size = New-Object System.Drawing.Size(80, 30)
 
     $btnPos = New-Object System.Windows.Forms.Button
     $btnPos.Text = '回到右下角'
-    $btnPos.Location = New-Object System.Drawing.Point(260, 168)
+    $btnPos.Location = New-Object System.Drawing.Point(260, 204)
     $btnPos.Size = New-Object System.Drawing.Size(96, 30)
 
     $btnShowHide = New-Object System.Windows.Forms.Button
     $btnShowHide.Text = $(if ($script:OverlayVisible) { '隐藏悬浮窗' } else { '显示悬浮窗' })
-    $btnShowHide.Location = New-Object System.Drawing.Point(18, 206)
+    $btnShowHide.Location = New-Object System.Drawing.Point(18, 252)
     $btnShowHide.Size = New-Object System.Drawing.Size(96, 30)
 
     $btnClose = New-Object System.Windows.Forms.Button
     $btnClose.Text = '关闭'
-    $btnClose.Location = New-Object System.Drawing.Point(294, 206)
+    $btnClose.Location = New-Object System.Drawing.Point(294, 252)
     $btnClose.Size = New-Object System.Drawing.Size(76, 30)
 
-    $sf.Controls.AddRange(@($lbl1, $numInterval, $lbl2, $numLines, $lbl3, $numOpacity, $chkTop,
+    $sf.Controls.AddRange(@($lbl1, $numInterval, $lbl2, $numLines, $lbl3, $numOpacity,
+                           $lbl4, $cmbLevel, $chkTop, $chkFail,
                            $btnApply, $btnDefault, $btnClear, $btnPos, $btnShowHide, $btnClose))
 
     # 注意：PowerShell 的 WinForms 事件处理器拿不到函数局部变量（实测全是 $null）
@@ -328,6 +434,8 @@ function Open-Settings {
         Lines    = $numLines
         Opacity  = $numOpacity
         Top      = $chkTop
+        Level    = $cmbLevel
+        Fail     = $chkFail
         ShowHide = $btnShowHide
     }
 
@@ -337,6 +445,10 @@ function Open-Settings {
         $script:Cfg.MaxLines = [int]$c.Lines.Value
         $script:Cfg.Opacity = [double]$c.Opacity.Value / 100.0
         $script:Cfg.TopMost = [bool]$c.Top.Checked
+        $lvPick = @('min', 'std', 'detail')
+        $idx = [int]$c.Level.SelectedIndex
+        if ($idx -ge 0 -and $idx -le 2) { $script:Cfg.Level = $lvPick[$idx] }
+        $script:Cfg.OnlyFail = [bool]$c.Fail.Checked
         Apply-Cfg
         Save-Cfg
     })
@@ -346,6 +458,8 @@ function Open-Settings {
         $c.Lines.Value = 16
         $c.Opacity.Value = 92
         $c.Top.Checked = $true
+        $c.Level.SelectedIndex = 1
+        $c.Fail.Checked = $false
     })
     $btnClear.Add_Click({
         $script:baseline = @(Read-ActLog).Count

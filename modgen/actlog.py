@@ -31,8 +31,46 @@ def _clip(s, n):
     return s if len(s) <= n else s[: max(1, n - 1)] + "…"
 
 
-def log(tool, argv=None, summary="", ok=None, ms=None, cmd="", detail=None):
-    """追加一条操作记录；返回该记录 dict。任何异常都被吞掉，绝不影响主流程。"""
+def _clean_zh(z):
+    """把 zh 结构（中文标题/要点/原因/建议/日志摘录）裁好；非法则返回 None。"""
+    if not isinstance(z, dict):
+        return None
+    out = {}
+    t = _clip(z.get("title") or "", 100).strip()
+    if t:
+        out["title"] = t
+    c = _clip(z.get("cat") or "", 12).strip()
+    if c:
+        out["cat"] = c
+    bs = []
+    for b in (z.get("bullets") or []):
+        b = _clip(b, 160).strip()
+        if b:
+            bs.append(b)
+    if bs:
+        out["bullets"] = bs[:10]
+    for k, n in (("why", 200), ("hint", 200)):
+        v = _clip(z.get(k) or "", n).strip()
+        if v:
+            out[k] = v
+    lg = []
+    for x in (z.get("logs") or []):
+        x = _clip(x, 140).strip()
+        if x:
+            lg.append(x)
+    if lg:
+        out["logs"] = lg[:3]
+    return out or None
+
+
+def log(tool, argv=None, summary="", ok=None, ms=None, cmd="", detail=None, zh=None):
+    """追加一条操作记录；返回该记录 dict。任何异常都被吞掉，绝不影响主流程。
+
+    zh：中文人话结构（actlog_zh.zh_make 生成），形如
+        {"title": 一句中文标题, "cat": 类别, "bullets": [要点…],
+         "why": 失败原因, "hint": 建议, "logs": [日志摘录 ≤3 条]}
+        旧记录没有这个字段 → 查看器回退显示 summary。
+    """
     if os.environ.get("ACTLOG_OFF") == "1":
         return {}
     entry = {
@@ -45,6 +83,12 @@ def log(tool, argv=None, summary="", ok=None, ms=None, cmd="", detail=None):
         "ok": ok,
         "ms": int(ms) if ms is not None else None,
     }
+    try:
+        zc = _clean_zh(zh)
+        if zc:
+            entry["zh"] = zc
+    except Exception:
+        pass
     if detail is not None:
         try:
             ds = json.dumps(detail, ensure_ascii=False, default=str)
@@ -81,7 +125,8 @@ def _console(entry):
         head = entry.get("tool", "")
         if entry.get("cmd"):
             head = "%s %s" % (head, entry.get("cmd"))
-        body = entry.get("summary") or " ".join(entry.get("argv") or [])[:120]
+        zt = (entry.get("zh") or {}).get("title") if isinstance(entry.get("zh"), dict) else ""
+        body = zt or entry.get("summary") or " ".join(entry.get("argv") or [])[:120]
         ms = entry.get("ms")
         tail = ""
         if ms is not None:

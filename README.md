@@ -11,7 +11,7 @@
 
 - **modgen 主力通道**：mwrc 把 Lua 注入游戏的 `lua_State`，miniworld-mcp 把 UGC 3.0 编辑器暴露成 41 个 MCP 工具；`modgen/modgen.py` 把这些包成一条条 CLI 子命令。**不点鼠标、不抢焦点、不读屏**。（含自定义 UI 工程：`modgen ui` 建工程/套模板/增删改挪节点/锚点百分比/复制节点/工程开关/打进模组包，脚本 `Player:OpenUIView` 打开、`bind_to_scene` 工程在试玩自动显示、运行期 `CustomUI:SetText/SetSize/...` 动态改）
 - **mwctl 兜底通道**：`scripts/mwctl.py`（OCR 读屏 + 模拟鼠标 + 界面层级地图）。只有 mwrc 连不上时才用。
-- **全程留痕**：每个命令自动记操作日志 `modgen/logs/actions.jsonl` → 悬浮窗 / HTML 时间线。
+- **全程留痕**：每个命令自动记操作日志 `modgen/logs/actions.jsonl`（附人话中文摘要 `zh`：标题 / 要点 / 原因 / 建议 / 日志摘录）→ 悬浮窗 / HTML 时间线（支持 精简·标准·详细 三档详细度 + 只看失败）。
 
 ## 包内容
 
@@ -125,8 +125,8 @@ $mg = '<PKG>\modgen\modgen.py'
 & $py $mg ui img-list
 
 # 看 AI 干了什么
-& $py $tools\actlog_report.py --open      # → modgen/logs/timeline.html
-& <PKG>\tools\actlog_viewer.cmd           # 悬浮窗（托盘图标）
+& $py $tools\actlog_report.py --open      # → modgen/logs/timeline.html（右上切 精简/标准/详细 + 只看失败）
+& <PKG>\tools\actlog_viewer.cmd           # 悬浮窗（托盘图标；右键→设置 里调「日志详细度」「只看失败」）
 ```
 
 更细的：读 `SKILL.md`（AI 入口）和 `references/NOTES.md`（全部逆向 + 实测记录）。

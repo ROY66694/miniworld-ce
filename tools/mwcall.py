@@ -19,9 +19,14 @@ from mcp.client.streamable_http import streamablehttp_client
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "modgen"))
 try:
     from actlog import log as _al
+    from actlog_zh import zh_make as _zh, err_zh as _errzh
 except Exception:
     def _al(*a, **k):
         return {}
+    def _zh(*a, **k):
+        return None
+    def _errzh(t):
+        return ("", "")
 
 URL = "http://127.0.0.1:11460/mcp"
 
@@ -56,9 +61,14 @@ if __name__ == "__main__":
             outf = argv[argv.index("--out") + 1]
         out = asyncio.run(main(tool, args, outf))
     except Exception as e:
+        _why, _hint = _errzh("%s: %s" % (type(e).__name__, e))
         _al("mwcall", argv, summary="调 MCP %s 异常: %s: %s" % (tool, type(e).__name__, str(e)[:160]),
             ok=False, ms=int((time.time() - t0) * 1000), cmd=tool,
-            detail={"args": args})
+            detail={"args": args},
+            zh=_zh("调 MCP 工具 %s 失败：%s" % (tool, _why), "调试",
+                   ["工具：%s" % tool, "参数：%s" % json.dumps(args, ensure_ascii=False)[:100],
+                    "原始报错：%s %s" % (type(e).__name__, str(e)[:90])],
+                   why=_why, hint=_hint))
         raise
     snip = ""
     for t in (out.get("texts") or []):
@@ -66,6 +76,11 @@ if __name__ == "__main__":
             snip = " ".join(str(t).split())[:110]
             break
     argbrief = json.dumps(args, ensure_ascii=False)[:90]
-    _al("mwcall", argv, summary="调 MCP %s(%s) → %s%s" % (tool, argbrief, "失败" if out.get("isError") else "ok",
+    _is_err = bool(out.get("isError"))
+    _al("mwcall", argv, summary="调 MCP %s(%s) → %s%s" % (tool, argbrief, "失败" if _is_err else "ok",
                                                        (" · " + snip) if snip else ""),
-        ok=not out.get("isError"), ms=int((time.time() - t0) * 1000), cmd=tool, detail=out)
+        ok=not _is_err, ms=int((time.time() - t0) * 1000), cmd=tool, detail=out,
+        zh=_zh("调 MCP 工具 %s → %s" % (tool, "失败" if _is_err else "成功"), "调试",
+               ["工具：%s" % tool, "参数：%s" % argbrief] + ([("返回片段：%s" % snip)] if snip else []),
+               why=(_errzh(snip)[0] if (_is_err and snip) else ""),
+               hint=(_errzh(snip)[1] if (_is_err and snip) else "")))
