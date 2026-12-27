@@ -18,7 +18,7 @@ $script:AppDir = Split-Path -Parent $PSScriptRoot
 if (-not $script:AppDir) { $script:AppDir = (Get-Location).Path }
 
 $script:AiList = @(
-    [pscustomobject]@{ Name = '豆包';            Hint = '这台电脑上的豆包已装好 mini-world-console / miniworld-ce 技能，可直接调用；下面的文档也以安装目录里的为准。' }
+    [pscustomobject]@{ Name = '豆包';            Hint = '豆包：请先检查这台电脑的豆包用户技能目录里有没有装 miniworld-ce / mini-world-console 技能（看 %LOCALAPPDATA%\Doubao\User Data\Default\.doubao\agent_mode\workspace\.user_skills\miniworld-ce\SKILL.md，以及同样内容的 mini-world-console 目录；如实际目录不同以豆包的 user skills 目录为准）。没有装（或目录不全）的话，请把下面安装目录里的 SKILL.md、references\、scripts\ 复制过去，miniworld-ce 和 mini-world-console 两个目录各放一份（内容相同）；已经装好就不用动。装好后可直接调用；下面的文档也以安装目录里的为准。' }
     [pscustomobject]@{ Name = 'Claude Code';     Hint = 'Claude Code：请直接用 Read 工具打开上面的 SKILL.md。' }
     [pscustomobject]@{ Name = 'Codex（ChatGPT）'; Hint = 'Codex：先打开上面的 AGENTS.md，它会把你引到 SKILL.md。' }
     [pscustomobject]@{ Name = 'Cursor';          Hint = 'Cursor：请先打开上面的 SKILL.md 通读一遍。' }
