@@ -630,21 +630,48 @@ def clean_log_msg(msg):
     return _NIL_TAIL_RE.sub("", msg or "")
 
 
+_MSG_TS_RE = re.compile(r"[\[(](\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?[\])]")
+
+
+def msg_ts_seconds(raw):
+    """从脚本日志消息里的 [(HH:MM:SS.mmm)] 抠出「当日秒数」(float)；抠不到返回 None。
+    P1-4：游戏 read_debug_log 返回的脚本条目没有 timestamp（table.sort 当 0 排 → 组间乱序），
+    时间戳只藏在消息文本里，客户端只能靠它把日志排回真实时间顺序。"""
+    m = _MSG_TS_RE.search(raw or "")
+    if not m:
+        return None
+    try:
+        h, mi, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        ms = int((m.group(4) or "0").ljust(3, "0"))
+        return h * 3600 + mi * 60 + s + ms / 1000.0
+    except Exception:
+        return None
+
+
 def flatten_log(lg):
+    """把 read_debug_log 的分组结果摊平成条目列表，并按时间升序排好（P1-3/4）。
+
+    排序键：消息里带 [(HH:MM:SS.mmm)] 的按时间戳升序；没有时间戳的（触发器组等）排在后面保持原顺序。
+    """
     flat = []
     for g in (lg.get("entries") or []):
         for e in (g.get("entries") or []):
+            raw = e.get("message") or ""
             flat.append({
                 "level": e.get("level"),
                 "level_name": e.get("level_name") or "",
-                "message": clean_log_msg(e.get("message") or ""),
-                "raw_message": e.get("message") or "",
+                "message": clean_log_msg(raw),
+                "raw_message": raw,
                 "param": e.get("param"),
                 "defid": e.get("defid"),
                 "cmp_name": g.get("cmp_name"),
                 "cmpid": g.get("cmpid"),
                 "script_type": g.get("script_type"),
+                "ts": msg_ts_seconds(raw),
+                "group_timestamp": g.get("timestamp"),
             })
+    # stable sort：有时间戳的在前按 ts 升序；没时间戳的保持原顺序垫后
+    flat.sort(key=lambda x: (0, x["ts"]) if x.get("ts") is not None else (1, 0.0))
     return flat
 
 
@@ -881,13 +908,50 @@ def send_chat_text(text, gap=0.35):
     return ok, ("type=%s | %s" % ("ok" if ok2 else "FAIL", (o2 or o3 or o1 or "")[:120]))
 
 
+async def _read_player_pos_md(timeout=8.0):
+    """试玩前记下玩家坐标（minidive）。返回 (pos_list, error_text)。"""
+    try:
+        from minidive_link import open_minidive
+
+        async def _go():
+            async with open_minidive() as md:
+                return list(await md.player_pos())
+
+        pos = await asyncio.wait_for(_go(), timeout=timeout)
+        return [int(v) for v in pos[:3]], None
+    except Exception as e:
+        return None, "%s: %s" % (type(e).__name__, str(e)[:200])
+
+
+async def _set_ugc_player_pos(b, pos):
+    """试玩中用 UGC Lua 把玩家放回指定坐标：local u=Player:GetHostUin(); Actor:SetPosition(u,x,y,z)。
+    （2026-12-27 实测：Player:GetHostUin()、Actor:SetPosition(u,x,y,z) 在 exec_lua mode=ugc 可用）"""
+    x, y, z = [int(round(float(v))) for v in pos[:3]]
+    code = (
+        'local P = Player\n'
+        'if not P then return "ERR: Player nil" end\n'
+        'local u = P:GetHostUin()\n'
+        'if u == nil then return "ERR: no host uin" end\n'
+        'local ok, r = Actor:SetPosition(u, %d, %d, %d)\n'
+        'return "SETPOS ok=" .. tostring(ok) .. " r=" .. tostring(r) .. " uin=" .. tostring(u)\n'
+    ) % (x, y, z)
+    try:
+        res = await b.ugc(code, name="modgen_keep_pos")
+    except ToolError as e:
+        return False, e.message[:300]
+    rv = res.get("returns") if isinstance(res, dict) else None
+    detail = str(rv[0]) if isinstance(rv, list) and rv else (str(rv) if rv else "")
+    ok = ("ERR" not in detail) and ("ok=false" not in detail.lower())
+    return ok, detail or json.dumps(res, ensure_ascii=False)[:200]
+
+
 # --------------------------------------------------------------------------- #
 # do_run: create-or-update → attach → playtest → read logs → diagnose → back
 # --------------------------------------------------------------------------- #
 async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects=None,
                  timeout=20.0, keep_playing=False, force_new=False,
                  release_cursor=True, open_ui=None, send_chat=None, recent_logs=15,
-                 allow_static=False, ignore_other_errors=False):
+                 allow_static=False, ignore_other_errors=False, keep_pos=False):
     display_name = display_name or name
     expects = list(expects or [])
     send_chat = list(send_chat or [])
@@ -986,6 +1050,11 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
         # 4) 窗口归位（P2-13：窗口被莫名缩小 → 设计坐标全歪）+ 清日志缓存 → 进试玩
         okw, ow = _mwctl("fixwin", quiet=True)
         rep["steps"].append("mwctl fixwin -> %s" % (ow or "skip"))
+        # P2-①：--keep-pos：点试玩前记下玩家坐标（试玩会把玩家重置到出生点/相机）
+        _saved_pos, _pos_err = (None, None)
+        if keep_pos:
+            _saved_pos, _pos_err = await _read_player_pos_md()
+            rep["steps"].append("keep-pos save -> %s %s" % (_saved_pos or "FAIL", _pos_err or ""))
         try:
             await b.call("read_debug_log", {"limit": 1, "clear": True})
         except ToolError as e:
@@ -1018,6 +1087,13 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
 
         # 4.5) 进试玩后：先让窗口归位（缩放归零）→ 释放光标（P1-8/9：openShowMouse 对脚本开的 UI 不生效，
         #      必须按 ` 切到「光标态」才点得到按钮；不释放的话 mwctl 坐标点下去会被当成视角移动）
+        if keep_pos:
+            if _saved_pos is not None:
+                okp, detail = await _set_ugc_player_pos(b, _saved_pos)
+                rep["keep_pos"] = {"pos": _saved_pos, "restored": okp, "detail": detail[:240]}
+                rep["steps"].append("keep-pos SetPosition(%s) -> ok=%s %s" % (_saved_pos, okp, detail[:120]))
+            else:
+                rep["keep_pos"] = {"pos": None, "restored": False, "error": _pos_err}
         if release_cursor:
             okc, oc = _mwctl("cursor", "release", quiet=True)
             rep["steps"].append("mwctl cursor release -> %s" % (oc or ("ok" if okc else "skip")))
@@ -1088,10 +1164,100 @@ def _finish(rep, t0):
 # --------------------------------------------------------------------------- #
 # commands
 # --------------------------------------------------------------------------- #
+async def _world_brief(timeout=8.0):
+    """best-effort 拿 minidive 的玩家坐标/世界信息（失败不抛，返回 {'error': ...}）。"""
+    try:
+        from minidive_link import open_minidive
+
+        async def _go():
+            async with open_minidive() as md:
+                pos = await md.player_pos()
+                st = await md.status()
+                wi = None
+                try:
+                    wi = await md.world_info()
+                except Exception:
+                    wi = None
+                return {"player": list(pos), "world_token": st.get("world_token"), "world_info": wi}
+
+        return await asyncio.wait_for(_go(), timeout=timeout)
+    except Exception as e:
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
+
 async def cmd_state(b, args):
     st = await get_state(b)
     comps = await list_components(b)
-    return {"state": st, "editor": st == "true", "count": len(comps), "components": comps}
+    out = {"state": st, "editor": st == "true", "count": len(comps), "components": comps,
+           "owid": int(getattr(args, "owid", 0) or 0) or None}
+    # P2-⑤：带上当前玩家坐标（minidive）。只在「游戏和本命令在同一会话」或 --with-world 时尝试，
+    # 免得游戏在 vdesk 子会话时每次 state 都白等一次超时。
+    same_session = False
+    try:
+        same_session = _proc_session_id() in (_game_process_sessions() or [])
+    except Exception:
+        same_session = False
+    if getattr(args, "with_world", False) or same_session:
+        wi = await _world_brief()
+        out["player"] = wi.get("player")
+        if wi.get("error"):
+            out["player_error"] = wi["error"]
+        if wi.get("world_token"):
+            out["world_token"] = wi["world_token"]
+        if wi.get("world_info") is not None:
+            out["world_info"] = wi["world_info"]
+    else:
+        out["player"] = None
+        out["player_note"] = ("游戏不在本命令所在会话（vdesk 里请用 `modgen world info` 拿玩家坐标）；"
+                              "加 --with-world 可强制尝试 minidive")
+    return out
+
+
+async def cmd_logs(b, args):
+    """P1-3/4：读游戏内真实脚本调试日志（ScriptLog 缓存，read_debug_log）。
+    游戏侧返回的条目组间乱序（脚本条目没有 timestamp，table.sort 当 0 排）、limit 也不是 tail 语义。
+    这里一次拉满 500 组 → flatten_log 按消息里的 [(HH:MM:SS.mmm)] 排序 → 过滤 → 取最后 N 条。"""
+    try:
+        lg = await b.call("read_debug_log", {"limit": 500})
+    except ToolError as e:
+        return {"ok": False, "error": e.message[:400],
+                "hint": "游戏内调试日志没开：先在调试面板打开「全量监控」并触发一次脚本，再读日志。"}
+    total_groups = len(lg.get("entries") or [])
+    flat = flatten_log(lg)
+    total = len(flat)
+    comp = getattr(args, "component", None)
+    if comp:
+        c = str(comp).lower()
+        flat = [e for e in flat
+                if c in str(e.get("cmp_name") or "").lower() or c in str(e.get("cmpid") or "").lower()]
+    grep = getattr(args, "grep", None)
+    if grep:
+        flat = [e for e in flat if grep in (e.get("message") or "") or grep in entry_text(e)]
+    lv = getattr(args, "level", None)
+    if lv:
+        need = {"print": 1, "warn": 2, "error": 3}.get(str(lv).lower(), 1)
+        flat = [e for e in flat if (e.get("level") or 0) >= need]
+    matched = len(flat)
+    tail = int(getattr(args, "tail", 50) or 0)
+    shown = flat[-tail:] if tail > 0 else flat
+    cleared = False
+    if getattr(args, "clear", False):
+        try:
+            await b.call("read_debug_log", {"limit": 1, "clear": True})
+            cleared = True
+        except ToolError:
+            cleared = False
+    out = {
+        "ok": True, "debug_enabled": True,
+        "total_groups": total_groups, "total_messages": total, "matched": matched, "returned": len(shown),
+        "tail": tail if tail > 0 else None, "cleared": cleared,
+        "entries": [{
+            "time": e.get("ts"), "level": e.get("level_name"), "cmp_name": e.get("cmp_name"),
+            "cmpid": e.get("cmpid"), "script_type": e.get("script_type"),
+            "message": e.get("message"), "param": e.get("param"),
+        } for e in shown],
+    }
+    return out
 
 
 async def cmd_list(b, args):
@@ -1122,7 +1288,8 @@ async def cmd_run(b, args):
                        send_chat=getattr(args, "send_chat", None),
                        recent_logs=getattr(args, "recent_logs", 15),
                        allow_static=getattr(args, "allow_static", False),
-                       ignore_other_errors=getattr(args, "ignore_other_errors", False))
+                       ignore_other_errors=getattr(args, "ignore_other_errors", False),
+                       keep_pos=getattr(args, "keep_pos", False))
     return rep
 
 
@@ -2708,22 +2875,75 @@ async def cmd_world(md, args):
     if wc == "box":
         c = args.coords
         pts = _box_coords(c[:3], c[3:])
-        if len(pts) > args.max:
-            return {"ok": False, "error": "区域太大: %d 格 > --max %d" % (len(pts), args.max)}
-        r = await md.read(pts)
+        dims = [abs(c[3] - c[0]) + 1, min(255, max(c[1], c[4])) - max(0, min(c[1], c[4])) + 1, abs(c[5] - c[2]) + 1]
+        total_pts = len(pts)
+        # P2-④：以前 > --max（默认 4096）直接报错。现在自动分块读（每块 ≤ --max，至少 512）；
+        # 超过 --chunk-limit（默认 65536）才拒绝，并给出缩小范围/拆分的提示。
+        chunk = max(512, int(getattr(args, "max", 4096) or 4096))
+        limit = int(getattr(args, "chunk_limit", 65536) or 65536)
+        if total_pts > limit:
+            return {"ok": False, "error": "区域太大: %d 格 > 自动分块上限 %d（尺寸 %dx%dx%d）" % (
+                        total_pts, limit, dims[0], dims[1], dims[2]),
+                    "size": dims,
+                    "hint": "缩小范围（如只扫有变化的那一层/那一小块），或把大区域拆成几块分别 world box；"
+                            "确实要一次扫完可加 --chunk-limit %d" % total_pts}
         hist = {}
-        for b in r["blocks"]:
-            k = (b["id"], b["data"])
-            hist[k] = hist.get(k, 0) + 1
-        total = len(r["blocks"])
+        total = 0
+        token = None
+        nchunks = 0
+        for i in range(0, total_pts, chunk):
+            r = await md.read(pts[i:i + chunk])
+            token = r.get("world_token") or token
+            nchunks += 1
+            for b in r["blocks"]:
+                k = (b["id"], b["data"])
+                hist[k] = hist.get(k, 0) + 1
+                total += 1
         air = hist.get((0, 0), 0)
         sent = sum(n for (i, _d), n in hist.items() if i == 4095)
         top = sorted(hist.items(), key=lambda kv: -kv[1])[:args.top]
-        return {"ok": True,
-                "size": [abs(c[3] - c[0]) + 1, min(255, max(c[1], c[4])) - max(0, min(c[1], c[4])) + 1, abs(c[5] - c[2]) + 1],
-                "total": total, "air": air, "unloaded_4095": sent, "non_air": total - air - sent,
+        return {"ok": True, "size": dims, "total": total, "chunks": nchunks,
+                "air": air, "unloaded_4095": sent, "non_air": total - air - sent,
                 "histogram": [{"id": k[0], "data": k[1], "count": n} for k, n in top],
-                "world_token": r["world_token"]}
+                "world_token": token}
+
+    if wc == "aim":
+        # P1-6：按玩家眼位 → 目标坐标算 yaw/pitch，再转成 relmove 像素增量（MC 约定：yaw=0 朝 +Z，+90 朝 -X；
+        # pitch 正=抬头）。游戏里读不到当前视角 → 当前 yaw/pitch 由 --cur-yaw/--cur-pitch 传入（默认 0/0）。
+        import math
+        try:
+            ppos, perr = await _read_player_pos_md()
+        except Exception as e:
+            ppos, perr = None, str(e)
+        if ppos is None:
+            return {"ok": False, "error": "拿不到玩家坐标（minidive）: %s" % perr,
+                    "hint": "确认 MINIDIVE_ROOT/minidive_root 配好且本命令与游戏同会话（vdesk 下用 world 命令转发）"}
+        tx, ty, tz = args.coords
+        ex, ey, ez = float(ppos[0]), float(ppos[1]) + float(args.eye), float(ppos[2])
+        dx, dy, dz = tx - ex, ty - ey, tz - ez
+        horiz = math.sqrt(dx * dx + dz * dz)
+        target_yaw = math.degrees(math.atan2(-dx, dz))      # yaw=0 → +Z；+90 → -X
+        target_pitch = math.degrees(math.atan2(dy, horiz))  # 正=抬头
+        dyaw = (target_yaw - args.cur_yaw + 180.0) % 360.0 - 180.0
+        dpitch = target_pitch - args.cur_pitch
+        k = float(args.deg_per_px) or 0.15
+        mvx = int(round(dyaw / k))
+        mvy = int(round(-dpitch / k))     # 抬头 = 鼠标往上（dy 负）
+        out = {"ok": True, "player": ppos, "eye": [ex, ey, ez], "target": [tx, ty, tz],
+               "dist": round(math.sqrt(dx * dx + dy * dy + dz * dz), 2),
+               "target_yaw": round(target_yaw, 2), "target_pitch": round(target_pitch, 2),
+               "delta_yaw": round(dyaw, 2), "delta_pitch": round(dpitch, 2),
+               "relmove": [mvx, mvy], "deg_per_px": k, "applied": False}
+        if args.dry_run:
+            out["dry_run"] = True
+            return out
+        okm, om = _mwctl("relmove", str(mvx), str(mvy), "--steps", str(args.steps), quiet=True)
+        out["applied"] = bool(okm)
+        out["mwctl"] = (om or "")[:200]
+        out["note"] = ("若朝向没对准：游戏灵敏度换算不是 %.2f°/px，或当前视角不是 (%s,%s)；"
+                       "可用 --dry-run 看目标角、调 --cur-yaw/--cur-pitch/--deg-per-px 后重试"
+                       % (k, args.cur_yaw, args.cur_pitch))
+        return out
 
     if wc == "set":
         x, y, z = args.coords
@@ -2812,6 +3032,8 @@ def add_run_args(p):
     p.add_argument("--owid", type=int, default=DEFAULT_OWID)
     p.add_argument("--timeout", type=float, default=20.0)
     p.add_argument("--keep-playing", action="store_true")
+    p.add_argument("--keep-pos", action="store_true",
+                   help="P2-①：点试玩前用 minidive 记下玩家坐标，进试玩后用 UGC Lua Actor:SetPosition 放回去（不再被重置到出生点）")
     p.add_argument("--new", action="store_true", help="强制新建组件，不复用同名的")
     # ---- 2026-12-27 新增（P1-8/9/10/11/12）----
     p.add_argument("--no-release-cursor", action="store_true",
@@ -2850,8 +3072,20 @@ def build_parser():
     ap = argparse.ArgumentParser(prog="modgen")
     sub = ap.add_subparsers(dest="cmd")
 
-    add_out(sub.add_parser("state"))
+    stp = sub.add_parser("state", help="状态/组件列表（P2-⑤：附带 OWID 与玩家坐标）")
+    stp.add_argument("--owid", type=int, default=DEFAULT_OWID)
+    stp.add_argument("--with-world", action="store_true",
+                     help="强制尝试用 minidive 查玩家坐标（默认只在游戏与本命令同会话时才查）")
+    add_out(stp)
     add_out(sub.add_parser("list"))
+
+    lgp = sub.add_parser("logs", help="读真实脚本调试日志（read_debug_log）：按时间排序 + tail 取最后 N 条")
+    lgp.add_argument("--grep", default=None, help="只留消息里含该子串的条目")
+    lgp.add_argument("--component", default=None, help="只留某组件（displayName 或 cmpid，子串匹配）")
+    lgp.add_argument("--level", default=None, choices=["print", "warn", "error"], help="最低级别（error 只留 error）")
+    lgp.add_argument("--tail", type=int, default=50, help="时间排序后取最后 N 条（默认 50；0=全部）")
+    lgp.add_argument("--clear", action="store_true", help="读完后清空游戏内调试日志缓存（ScriptLog:ClearRunData）")
+    add_out(lgp)
 
     ck = sub.add_parser("check")
     ck.add_argument("--script", required=True)
@@ -2977,11 +3211,24 @@ def build_parser():
     wg.add_argument("coords", nargs="+", type=int, metavar="X|Y|Z")
     add_out(wg)
 
-    wb = ws.add_parser("box", help="扫长方体区域并统计方块直方图（验证放置/蓝图是否落盘）")
+    wb = ws.add_parser("box", help="扫长方体区域并统计方块直方图（验证放置/蓝图是否落盘；P2-④：超过 --max 自动分块）")
     wb.add_argument("coords", nargs=6, type=int, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"))
-    wb.add_argument("--max", type=int, default=4096)
+    wb.add_argument("--max", type=int, default=4096, help="每块读取格数（默认 4096；区域的格数超过它时自动分块读，不再直接报错）")
+    wb.add_argument("--chunk-limit", dest="chunk_limit", type=int, default=65536,
+                    help="自动分块的总格数上限（默认 65536；超过才拒绝并提示缩小范围）")
     wb.add_argument("--top", type=int, default=20)
     add_out(wb)
+
+    wa = ws.add_parser("aim", help="P1-6：算并（默认）转动视角对准世界坐标 (x,y,z)：从 minidive 玩家坐标算 yaw/pitch → mwctl relmove")
+    wa.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
+    wa.add_argument("--eye", type=float, default=1.62, help="眼位高出脚底多少格（默认 1.62）")
+    wa.add_argument("--cur-yaw", dest="cur_yaw", type=float, default=0.0, help="当前水平朝向角（度；默认 0，按 MC 约定 yaw=0 朝 +Z、+90 朝 -X）")
+    wa.add_argument("--cur-pitch", dest="cur_pitch", type=float, default=0.0, help="当前俯仰角（度；正=抬头，负=低头）")
+    wa.add_argument("--deg-per-px", dest="deg_per_px", type=float, default=0.15,
+                    help="每像素鼠标位移转多少度（默认 0.15；不准就多试几次或传 --dry-run 看目标角）")
+    wa.add_argument("--steps", type=int, default=8, help="relmove 分几步走（默认 8）")
+    wa.add_argument("--dry-run", action="store_true", help="只算目标 yaw/pitch 和要转的像素，不动鼠标")
+    add_out(wa)
 
     wse = ws.add_parser("set", help="设一格方块: x y z id [--data D]（自动备份 journal，可 world restore 还原）")
     wse.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
@@ -3240,6 +3487,10 @@ def _modgen_summary(args, out):
         return "编辑器=%s · 组件 %s 个" % ("是" if out.get("editor") else "否", out.get("count"))
     if c == "list":
         return "组件 %s 个" % out.get("count")
+    if c == "logs":
+        return "调试日志 共%s条 匹配%s 返回%s%s" % (
+            out.get("total_messages"), out.get("matched"), out.get("returned"),
+            "，已清空缓存" if out.get("cleared") else "")
     if c == "check":
         return "脚本语法检查通过"
     if c in ("run", "closed-loop"):
@@ -3302,6 +3553,10 @@ def _modgen_summary(args, out):
             return "fill %s 格 → verified=%s" % (out.get("targets"), out.get("verified"))
         if sub == "restore":
             return "restore %d 个操作" % len(out.get("results") or [])
+        if sub == "aim":
+            return "对准 %s → yaw %s pitch %s → relmove %s%s" % (
+                out.get("target"), out.get("target_yaw"), out.get("target_pitch"), out.get("relmove"),
+                "（未执行）" if out.get("dry_run") else "")
     for k in ("uuid", "name", "path", "count", "total"):
         if out.get(k) not in (None, ""):
             return "%s=%s" % (k, str(out[k])[:120])
@@ -3361,15 +3616,47 @@ def _vdesk_state_session():
         return 0
 
 
+def _port_owner_session(port=11460):
+    """监听指定端口的进程所在会话号（netstat -ano 找 PID → ProcessIdToSessionId）；查不到返回 None。
+    用于区分「本命令进程所在会话」和「真正执行 Lua 的 mwrc 服务进程所在会话」。
+    """
+    try:
+        r = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, timeout=8)
+        txt = r.stdout.decode("mbcs", errors="replace") if r.stdout else ""
+        for line in txt.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[1].endswith(":%d" % port) and parts[3].upper() == "LISTENING":
+                try:
+                    return _proc_session_id(int(parts[4]))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return None
+
+
 def session_info():
-    """{session, vdesk, vdesk_session, game_sessions, downgraded}"""
+    """{session, caller_session, vdesk, vdesk_session, game_sessions, downgraded}
+
+    vdesk（P0-1 修正）：原来只比「本命令进程 cur == vdesk 会话 vsid」→ `modgen state/list/check`
+    在 session 1 连 11460（mwrc 服务）干活、游戏其实在 vdesk 子会话里，却误报 vdesk=false /
+    session=1 → 触发 session_warning 甚至被 MWCE_REQUIRE_VDESK 拒绝。
+    现在：只要「游戏进程在 vdesk 子会话里」(vsid ∈ game_sessions)，或本进程就在子会话里，
+    都算走了 vdesk；`session` 报真正执行侧的会话（world 转发后=子会话；走 11460 时=服务进程
+    所在会话，查不到就回落 vsid），`caller_session` 才是本命令进程所在会话。
+    """
     cur = _proc_session_id()
     vsid = _vdesk_state_session()
     gs = _game_process_sessions()
-    is_vdesk = bool(vsid and cur == vsid)
+    in_vdesk_session = bool(vsid and cur == vsid)
+    game_in_vdesk = bool(vsid and vsid in gs)
+    is_vdesk = in_vdesk_session or game_in_vdesk
     downgraded = (not is_vdesk) and bool(gs)
-    return {"session": cur, "vdesk": is_vdesk, "vdesk_session": vsid,
-            "game_sessions": gs, "downgraded": downgraded}
+    runner = cur
+    if not in_vdesk_session and is_vdesk:
+        runner = _port_owner_session(11460) or vsid
+    return {"session": runner, "caller_session": cur, "vdesk": is_vdesk,
+            "vdesk_session": vsid, "game_sessions": gs, "downgraded": downgraded}
 
 
 def session_warning_text(si):
@@ -3393,9 +3680,22 @@ def _require_vdesk():
 
 
 def _ensure_actlog_viewer():
-    """config.local.json "show_actlog": true → 自动拉起置顶日志悬浮窗（已有实例就不重复开，不抢焦点）。"""
+    """config.local.json "show_actlog": true → 自动拉起置顶日志悬浮窗（已有实例就不重复开，不抢焦点）。
+
+    P1-1：在 vdesk 子会话里（MWCE_VDESK_INNER=1 或进程就在 vdesk 会话）**不拉**——否则悬浮窗会
+    弹在虚拟桌面上盖住游戏。`world` 转发前外层（主桌面 session）已先拉过一次；已经拉起的实例
+    在 session 1，互斥体 Local\\ 是会话内作用域，所以子会话里也能安全跳过。
+    """
     if os.environ.get("MWCE_NO_VIEWER") == "1":
         return
+    if os.environ.get("MWCE_VDESK_INNER") == "1":
+        return
+    try:
+        vsid = _vdesk_state_session()
+        if vsid and _proc_session_id() == vsid:
+            return
+    except Exception:
+        pass
     try:
         from mwce_config import show_actlog
         if not show_actlog():
@@ -3467,6 +3767,7 @@ def _vdesk_forward_world(argv):
 
 async def main(argv):
     if argv and argv[0] == "world" and "-h" not in argv and "--help" not in argv:
+        _ensure_actlog_viewer()   # P1-1：悬浮窗在主桌面（本进程所在会话）拉起，别在 vdesk 子会话里弹
         rc = _vdesk_forward_world(argv)
         if rc is not None:
             return rc
@@ -3529,6 +3830,8 @@ async def main(argv):
 
                     if args.cmd == "state":
                         out = await cmd_state(b, args)
+                    elif args.cmd == "logs":
+                        out = await cmd_logs(b, args)
                     elif args.cmd == "list":
                         out = await cmd_list(b, args)
                     elif args.cmd == "check":
@@ -3578,6 +3881,7 @@ async def main(argv):
 
     if isinstance(out, dict) and si:
         out.setdefault("session", si.get("session"))
+        out.setdefault("caller_session", si.get("caller_session"))
         out.setdefault("vdesk", bool(si.get("vdesk")))
         if si.get("downgraded"):
             out.setdefault("session_warning",

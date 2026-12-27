@@ -83,10 +83,14 @@ class VdeskLauncher
                     STARTUPINFO si = new STARTUPINFO();
                     si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
                     si.lpDesktop = null;
+                    // P1-1：cmd.exe 会弹控制台窗口盖在游戏上 → STARTF_USESHOWWINDOW + SW_HIDE，并加 CREATE_NO_WINDOW
+                    si.dwFlags = 0x00000001;
+                    si.wShowWindow = 0;
                     PROCESS_INFORMATION pi;
                     // 关键：CreateEnvironmentBlock 给的是 Unicode 环境块，必须带 CREATE_UNICODE_ENVIRONMENT(0x400)，
                     // 否则 CreateProcessAsUser 报 err=87(ERROR_INVALID_PARAMETER)。
-                    uint flags = env != IntPtr.Zero ? 0x00000400u : 0u;
+                    // 再加 CREATE_NO_WINDOW(0x08000000)：子会话里投递的 cmd.exe 不显示黑框（不遮游戏/不抢焦点）。
+                    uint flags = (env != IntPtr.Zero ? 0x00000400u : 0u) | 0x08000000u;
                     bool okc = CreateProcessAsUser(hdup, null, cmd, IntPtr.Zero, IntPtr.Zero, false, flags, env, cwd, ref si, out pi);
                     outl += "CreateProcessAsUser ok=" + okc + " err=" + Marshal.GetLastWin32Error() + " pid=" + pi.dwProcessId + " cwd=" + (cwd ?? "null") + " env=" + (env != IntPtr.Zero ? "user" : "null") + "\r\n";
                     if (env != IntPtr.Zero) DestroyEnvironmentBlock(env);

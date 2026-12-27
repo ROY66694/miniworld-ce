@@ -80,3 +80,4 @@ $mw = '.\mwrc\mw.ps1'          # 所有命令的入口（内部用 mwrc 的 venv
 - `mwrc.exe --no-hotreload` 在无 TTY 下 console 命令不可用（日志照样写 `third_party\mwrc-main\logs\`）。
 - 敏感文件：`%USERPROFILE%\mwrc_inject\mwrc_connect.json`、`third_party\mwrc-main\config.json` 含明文 token，
   **不要提交到 git / 发到群里**。
+- **升级 / 换安装目录后先停旧 mwrc（MWCE 1.1.0 起 `start.ps1` 自动处理）**：11460 上若还挂着旧目录（或旧版本）起的 mwrc，`start.ps1` 会打印占用者（pid / 进程名 / 路径）：属于本安装目录就复用；**不属于本目录就默认 `Stop-Process -Force` 并用本目录的 mwrc 重启**（`-KeepForeign` 只提示不杀）。手动排查：`Get-NetTCPConnection -State Listen -LocalPort 11460 | Select OwningProcess` → `Get-CimInstance Win32_Process -Filter "ProcessId=<pid>"`。

@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.0 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.1 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -24,7 +24,7 @@ description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1
 | 主 CLI | `<PKG>\modgen\modgen.py` |
 | python（下称 `<PY>`） | `<PKG>\third_party\mwrc-main\.venv\Scripts\python.exe`（**包内不带 venv**，新机器自建见 README） |
 | 链路 | `<PKG>\mwrc\start.ps1`（起服务 + 注入）· `<PKG>\mwrc\mw.ps1`（`& $mw ping` 等） |
-| 小工具 | `<PKG>\tools\lua.py` `fgs.py` `fgclick.py` `mwcall.py` `minidive_lua.py` `minidive_mcp_call.py` |
+| 小工具 | `<PKG>\tools\lua.py`（exec_lua global）`lua_ugc.py`（exec_lua **ugc** 沙箱：Player/Actor/CustomUI/Backpack）`fgs.py` `fgclick.py` `mwcall.py` `minidive_lua.py` `minidive_mcp_call.py` |
 | 日志看板 | `<PKG>\tools\actlog_viewer.ps1`（悬浮窗）· `<PKG>\tools\actlog_report.py`（HTML 时间线） |
 | 主界面 | `<PKG>\tools\mwce_home.ps1`（给人用的：选 AI → 复制「接入提示词」→ 底部常用入口；AI 自己通常用不到） |
 | 全量实测档案 | `<PKG>\references\NOTES.md`（~127KB：逆向 + 实测，遇到怪事先去里面搜） |
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.0.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.1.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -65,18 +65,24 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 - 没连上常见原因：游戏没开 / 没进到一个 3.0 世界（要能进编辑器才行） / 上次注入后游戏重启过 → 重跑 `start.ps1` 再注入一次。
 - 注入 = `InjectorAPC.exe + MwrcLoader_mm.dll`（手动映射 PE + QueueUserAPC，绕腾讯 ACE 对 LoadLibrary 的拦截）；每次注入一次性。
 - mwrc 服务端跑着就别重启（`third_party\mwrc-main\logs\` 有日志）。
+- **v1.1 P0-2**：`start.ps1` 发现 11460 被占时会打印占用者（pid / 进程名 / 路径）并比对是否属于本安装目录；若不是（旧版或别处的 mwrc）→ **默认自动结束它并用本目录的 mwrc 重启**（`-KeepForeign` 可禁用）。换安装目录/升级后旧 mwrc 残留占端口 → 注入后 `minigameapp` 闪退的坑由此避免。
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
 
 ```
-state                                   isEditorMode + 脚本组件列表
+state [--with-world] [--owid N]          isEditorMode + 脚本组件列表 + OWID + 玩家坐标（P2-⑤：同会话时自动查 minidive；否则 player=null，加 --with-world 强制试）
 list                                    列脚本组件（uiid / displayName / runEnv / sourceType / attached / scope）
+logs [--grep S] [--component X] [--tail 50] [--level print|warn|error] [--clear]
+                                        读游戏内真实脚本调试日志（read_debug_log）：按消息时间戳排序 + tail 取最后 N 条（P1-3/4）
+                                        ⚠ 触发器组的 message 是「输出%1%2」模板，实际值在 param；--grep 同时匹配 message 与 param
 check   --script F                      静态检查：CheckCmpCode（语法 + 必须 return table）+ Python 静态检查（Script:xxx 静默陷阱等）
 run     --script F --name N [--display-name X] [--expect S ...] [--timeout 20]
-        [--keep-playing] [--new] [--owid N] [--out FILE]
+        [--keep-playing] [--keep-pos] [--new] [--owid N] [--out FILE]
         [--open-ui UIID] [--send-chat TEXT ...] [--recent-logs 15] [--no-release-cursor]
         [--allow-static] [--ignore-other-errors]
                                         建/更新组件 → 挂世界 → 窗口归位 → 试玩 → 释放光标 → (开UI/发聊天) → 读全量日志按组件过滤 → 诊断 → 回编辑器
+                                        --keep-pos（P2-①）：点试玩前用 minidive 记玩家坐标，进试玩后 UGC Lua Actor:SetPosition 放回原位
+                                        （否则试玩会把玩家重置到出生点；相机朝向不还原）
 heal    --script F --name N [--expect S ...] [--rounds 3] [--fixer "<cmd>"] [--workdir D]
                                         跑失败 → 写 request_roundN.json → 改脚本 → 重试（自修循环）
 delete  --name N | --uiid ID            卸挂 + OnSaveEditData + 删资源索引
@@ -96,8 +102,12 @@ modpack list [--lib all|map]            模组库
 modpack create --name N --prefab U|名字 [--prefab ...] [--desc S]   → data/ugc/mods/<uuid>.mod
 modpack show --uuid U | delete --uuid U
 world info                              玩家坐标 + 世界 token
+world aim X Y Z [--eye 1.62] [--cur-yaw D] [--cur-pitch D] [--deg-per-px 0.15] [--steps 8] [--dry-run]
+                                        算视角：minidive 玩家坐标 → 目标 yaw/pitch（MC 约定 yaw=0 朝 +Z、+90 朝 -X；pitch 正=抬头）→ mwctl relmove（P1-6）
+                                        读不到当前视角：--cur-yaw/--cur-pitch 自己传（默认 0/0）；先 --dry-run 看目标角；未配 minidive 时用 mwctl move+relmove 手调
 world get X Y Z [...]                   读若干方块
-world box X0 Y0 Z0 X1 Y1 Z1 [--top 20]  扫长方体区域 → 方块直方图（验证放置/蓝图是否落盘）
+world box X0 Y0 Z0 X1 Y1 Z1 [--top 20] [--max 4096] [--chunk-limit 65536]
+                                        扫长方体区域 → 方块直方图（P2-④：格数 > --max 自动分块读，不再直接报错；> --chunk-limit 才拒绝并提示缩小）
 world set X Y Z id [--data D]           设一格（自动 journal，可 restore）
 world fill X0 Y0 Z0 X1 Y1 Z1 id [--replace] [--dry-run]
 world restore --op OP                  按 operation_id 还原
@@ -134,7 +144,8 @@ shot                                    截屏（返回 PNG 路径）
 ```
 
 **退出码**：run / heal / trigger / blueprint / prefab / shot / world / texture / modpack / ui-script → 0=ok；2=`need_fix`（heal 需要外部修复）；1=失败。`state`/`list`/`check` 恒 0。
-**会话保护（P0-4 / P2-18）**：游戏和当前命令都在 Console 会话（没走 vdesk 虚拟桌面）时 → **stderr 打「会话降级」警告**（会抢鼠标/键盘/焦点），且所有结果 JSON 多出 `session` / `vdesk` / `session_warning` 字段；设 `MWCE_REQUIRE_VDESK=1` 则直接拒绝执行（ok:false，退出码 1）。
+**会话保护（P0-4 / P2-18 / P0-1 修正）**：只有「游戏在 Console 会话（session 1）里跑 + 本命令也在 session 1」才算会话降级 → stderr 打「会话降级」警告（会抢鼠标/键盘/焦点），结果 JSON 多出 `session` / `vdesk` / `session_warning` 字段；`MWCE_REQUIRE_VDESK=1` 则直接拒绝执行（ok:false，退出码 1）。
+**P0-1 起**：vdesk 开着时，只要**游戏进程在 vdesk 子会话里**（或本进程就在子会话里），`state/list/check/…`（走 11460 MCP 的）都算 `vdesk=true`、不再误报降级；`session` = 真正执行侧会话（走 11460 时 = mwrc 服务进程所在会话；`world` 转发后 = 子会话），`caller_session` 才是本命令进程所在会话。`modgen world …` 仍自动转投子会话（minidive 共享内存按会话隔离）。
 **世界 owid 不再写死**：读 `MWCE_OWID` 环境变量或 `<PKG>\config.local.json` 的 `owid`（见 §0.5）；**没配时 `run / closed-loop / heal / texture / prefab / modpack create` 会直接报错并给出提示**；单次可用 `--owid N` 覆盖。（`state/list/check/delete/attach/cleanup/shot/trigger/blueprint/world/ui` 不吃 owid）
 
 ### run 的内部状态机（一次 ~4.9 s）
@@ -224,7 +235,7 @@ python <PKG>\scripts\mwctl.py ask "帮我改一下代码 C:\work\x.lua 看到 MY
 
 （依赖 Python + Pillow；界面层级表见 references/ui-tree.md，命令见 references/commands.md）
 
-**2026-12-27 新增的 mwctl 命令 / 行为（P1-8/9、P2-13）**：
+**2026-12-27 新增的 mwctl 命令 / 行为（P1-8/9、P2-13；v1.1 再补 P1-2/5）**：
 
 ```powershell
 python <PKG>\scripts\mwctl.py info             # 窗口 rect/尺寸/缩放系数 k + 是否标准 1296x759 + captured + 会话行
@@ -233,10 +244,22 @@ python <PKG>\scripts\mwctl.py cursor status    # captured=False/True（捕获态
 python <PKG>\scripts\mwctl.py cursor release   # 按 ` 切到「光标态」（= 游戏里手动按 ` 键）；仍捕获则退出码 3
 python <PKG>\scripts\mwctl.py click X Y --ensure-cursor   # 捕获态时先自动 release 再点
 python <PKG>\scripts\mwctl.py click X Y --allow-captured  # 确实要在捕获态点（游戏内操作）才加
+python <PKG>\scripts\mwctl.py click X Y --interact        # 捕获态右键交互 = --right --allow-captured（v1.1；左键=攻击/交互，右键=使用/交互）
+python <PKG>\scripts\mwctl.py logs [--grep S] [--component X] [--tail 50] [--level error] [--clear]   # v1.1：真实脚本调试日志（转发 modgen logs）
+python <PKG>\scripts\mwctl.py ocr-logs [--expect S] [--timeout 15] [--up 2]                          # v1.1：OCR 读屏上调试面板（旧 logs 的语义改名；--up 过大会自动夹倍率，不再 MemoryError）
 ```
 
 - 捕获态下直接 `click` 会被**拒绝**（退出码 2，stderr 教先 `cursor release`）——以前是静默把视角拖歪。
 - ⚠ 脚本 `Player:OpenUIView` 打开的 UI，`openShowMouse=true` **对它不生效**：要 `mwctl cursor release` 才点得到按钮（`modgen run` 进试玩后已自动 release）。
+- `mwctl.py --help` / `子命令 -h` 永远在本机打（不再被 vdesk 转发吞掉子命令帮助）。
+- 按键名：`mwctl key` 与 `vdesk.py key` 现在都认 `` ` `` / `backquote` / `0xC0` / `192`（反引号=切光标/捕获态）。
+- ⚠ **两套坐标别搞混**（v1.1 补对照表）：
+
+| | `mwctl.py click X Y` | `vdesk.py click X Y` |
+|---|---|---|
+| 坐标系 | **设计坐标 1296×759 参考系**（窗口被缩放时按 k 自动换算；`--anchor lt/ct/cc/...` 定锚点，默认 lt；`--norm` 千分比） | **绝对屏幕像素**（左上角 0,0 = 屏幕原点，不随游戏窗口位置换算；`--button l|r`，`--double`） |
+| 典型用途 | 点游戏内的 UI 按钮/地标（`click 648 379 --anchor lt`） | 给 `vdesk_launcher`/agent 发原始屏幕坐标点击（一般不用，优先 mwctl） |
+| 旋钮 | `--ensure-cursor` / `--allow-captured` / `--right` / `--interact` / `--double` / `--atomic` | `--button l|r` / `--double` |
 
 ### E2. 虚拟桌面 vdesk（child session：点击/按键不抢用户焦点）
 
@@ -252,7 +275,9 @@ python <PKG>\tools\vdesk\vdesk.py set-password # [--stdin|--user X|--force|--cle
 - **空密码电脑**：Windows 默认 `LimitBlankPasswordUse=1` 会挡空密码回环登录（未实测，实验性）→ 安装向导任务 `blankpwd` 可改 `0`，或建议设 Windows 密码再 `set-password`。
 
 - **开着 vdesk 时 `mwctl.py` 所有命令自动改道进子会话**（`_vdesk_forward`：`%TEMP%\mwce_vdesk\state.json` 在 + 当前不在子会话 → 整条命令交给 vdesk.py 在子会话里跑）→ **照旧调 mwctl 即可**，点击/按键/截图都发生在子会话，用户光标/前台纹丝不动。关改道：`MWCE_NO_VDESK=1`
-- **开着 vdesk 时 `modgen.py world …`（minidive 通道）也自动改道进子会话**（`_vdesk_forward_world` → `vdesk.py run`）。原因：minidive 的共享内存/互斥体是 `Local\`（按会话隔离）+ `EnumWindows` 找窗口只枚举本会话 → MCP/keeper 必须和游戏在同一个会话里。**其它 modgen 子命令（state/run/trigger/ui/prefab/…走 11460 MCP 的）不用改道，照旧在 session 1 跑。**
+- **开着 vdesk 时 `modgen.py world …`（minidive 通道）也自动改道进子会话**（`_vdesk_forward_world` → `vdesk.py run`）。原因：minidive 的共享内存/互斥体是 `Local\`（按会话隔离）+ `EnumWindows` 找窗口只枚举本会话 → MCP/keeper 必须和游戏在同一个会话里。**其它 modgen 子命令（state/run/trigger/ui/prefab/…走 11460 MCP 的）不用改道，照旧在 session 1 跑**（v1.1 起这些命令的 `vdesk` 字段看「游戏是否在子会话」，不再误报降级）。
+- **v1.1 P0-3**：`vdesk.py run` / `vdesk.py mwctl` 生成的 .cmd 会把调用方的 `MINIDIVE_ROOT` / `MINIDIVE_PY` / `MWCE_*`（不含密码）显式 `set` 进去 —— 计划任务投递（SYSTEM→WTSQueryUserToken→CreateProcessAsUser）用用户默认环境块、不继承父进程 env，以前子会话里 `modgen world` 会丢 `MINIDIVE_ROOT`。
+- **v1.1 P1-1**：`vdesk_launcher.cs` 投递加了 `CREATE_NO_WINDOW` + `SW_HIDE`（子会话里不再有 cmd 黑框/终端窗盖住游戏）；操作日志悬浮窗只在主桌面（外层进程）拉起，`MWCE_VDESK_INNER=1` 或已在子会话时跳过（不再弹到虚拟桌面盖游戏）。
 - **整条模组开发进 vdesk 的标准流程**（全部从 session 1 发命令）：
   1. `vdesk.py start` → `vdesk.py exec '"<游戏目录>\MicroMiniNew.exe"' --cwd '<游戏目录>'` → 等 ~50s 到主界面（已自动登录 <uin> <玩家昵称>）
   2. `powershell -File <PKG>\mwrc\start.ps1`（跨会话注入子会话里的 minigameapp：InjectorAPC exit 0 → bridge alive；11460 已在 session 1 听着就复用）
@@ -348,4 +373,4 @@ python <PKG>\tools\vdesk\vdesk.py set-password # [--stdin|--user X|--force|--cle
 - mwrc：11455（WS）· miniworld-mcp：11460（MCP，`http://127.0.0.1:11460/mcp`）
 - 世界 owid / 玩家 uin / 昵称 都属于本机信息，**不在仓库里写**：配在 `config.local.json`（或 `MWCE_OWID`，见 §0.5）；文档里出现的 `modgen_test` 只是作者自测世界名，换机器时是你自己的世界
 - 注入文件：`<PKG>\inject\`（InjectorAPC.exe / MwrcLoader_mm.dll / inject.lua / mwrc_connect.json）；`start.ps1` 默认找 `%USERPROFILE%\mwrc_inject`（`-InjectDir` 可改）
-- 工具脚本跑法：`& <PY> <PKG>\tools\lua.py -e "return 1+1"`（exec_lua 内联）· `tools/fgs.py --screens`（界面列表）· `tools/fgclick.py 4/4/5/0`（按路径点）· `tools/mwcall.py <tool> '<json>'`（任意 MCP 工具）
+- 工具脚本跑法：`& <PY> <PKG>\tools\lua.py -e "return 1+1"`（exec_lua **global** 内联）· `& <PY> <PKG>\tools\lua_ugc.py -e "return tostring(Player:GetHostUin())"`（exec_lua **ugc** 沙箱：Player/Actor/CustomUI/Backpack 在这一层）· `tools/fgs.py --screens`（界面列表）· `tools/fgclick.py 4/4/5/0`（按路径点）· `tools/mwcall.py <tool> '<json>'`（任意 MCP 工具）

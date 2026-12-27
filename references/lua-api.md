@@ -200,3 +200,23 @@ return Script
 - 调试面板（试玩中右上机器人打开）里有「全量监控 / 耗时日志 / 系统日志」分类 —— 本工具 `看日志` 会顺手把「全量监控」打开。
 - 想确认某个 API 存不存在：在编辑器里手打几个字母看有没有补全（本工具没法替你读补全列表）；或者写个只 `print(tostring(SomeName))` 的脚本跑一遍，报错/日志会说话。
 - 其它组件（模型/贴图/触发器/界面）目前**只能走游戏内 UI 手动**，脚本侧无对应的文件导入通道（`.script` 是加密 ZIP）。
+
+---
+
+## 8. 2026-12-27 真机补测（《冰封末日》反馈 · P2-③）
+
+> 全部在 **`exec_lua(mode=ugc)`** 沙箱里测（`tools/lua_ugc.py` 或 `modgen run --open-ui` 同层）；`mode=global`（`tools/lua.py`）只能碰全局 `World` 之类编辑器层对象。
+
+| API | 实测结果 | 正确写法 / 备注 |
+|---|---|---|
+| `Player:GetHostUin()` | ✅ 可用 | `local u = Player:GetHostUin()` → 玩家 uin（数字）。`Player:OpenUIView(u, "<uiid>")` / `HideUIView(u, "<uiid>")` 的第一个参数就是它 |
+| `Actor:GetPosition(u)` | ✅ 可用，**返回 3 个数字的多返回值，不是表** | `local x, y, z = Actor:GetPosition(u)`；写 `local p = Actor:GetPosition(u); p[1]` 会错（p 只是第一个数字） |
+| `Actor:SetPosition(u, x, y, z)` | ✅ 可用 | 四参：uin + 整数坐标。`modgen run --keep-pos` 就是靠它把玩家放回试玩前的位置（`modgen.py _set_ugc_player_pos`） |
+| `Actor:GetRotation` | ❌ 不存在 / 不可用 | 读不到玩家朝向角。要对准某坐标只能用 `modgen world aim`（minidive 玩家坐标算 yaw/pitch → `mwctl relmove` 转鼠标）或自己 `move`+`relmove` 手调 |
+| `World:GetAllPlayers` | ❌ `mode=global` 里是 nil | 全局 `World` 没有这个方法；别在 `tools/lua.py`（global）里调 UGC 的 Player/Actor/CustomUI/Backpack，一律换 `mode=ugc` |
+| `Backpack:AddItem(u, item, num)` | ✅ 可用 | 三参：uin、物品 id/描述、数量 |
+
+**配套备忘（日志侧）**：
+- 脚本组件 `print(...)` 的日志消息前缀带 `[(HH:MM:SS.mmm)]`；`read_debug_log` 返回的脚本条目本身**没有** `timestamp` 字段（游戏按 `timestamp or 0` 排 → 组间乱序），要看时间顺序就用 `modgen logs`（客户端按消息里的时间戳排好再 `--tail N`）。
+- 触发器日志的 `message` 是模板（如 `输出%1%2`），实际值在 `param` 里；`--grep` 同时匹配 message 与 param。
+- `exec_lua` 两种模式参数不同：`global` 要带 `confirm: true`（`tools/lua.py` 已带）；**`ugc` 不带 confirm，带 `name`**（`tools/lua_ugc.py` 已封好）。

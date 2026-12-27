@@ -13,8 +13,9 @@ v3 新增（更快、更像真人操作）：
      命令 `state`（短语 `状态`）。
   5) 条件等待：`wait <状态> [超时]`（短语 `等到 <状态> [超时]`）；短语内部全部改为「轮询到条件即走」，
      不再盲等固定秒数。保存会盯着磁盘 .script 的 mtime 判断是否真的存上。
-  6) Windows OCR（ocr.ps1，WinRT Windows.Media.Ocr）：`logs`（短语 `读日志`）把调试面板日志读成文字；
-     `等日志 <文本> [超时]`（`logs --expect`）自动等某条日志出现；`跑脚本 <lua> [期待文本]` 自动校验。
+  6) Windows OCR（ocr.ps1，WinRT Windows.Media.Ocr）：`ocr-logs`（旧 logs；短语 `读日志`）把调试面板【屏幕上】
+     的日志读成文字；`等日志 <文本> [超时]` 轮询 OCR 等出现；`跑脚本 <lua> [期待文本]` 自动校验。
+     P1-2 起 `logs` = 读游戏内真实脚本调试日志（ScriptLog 缓存，转发 `modgen.py logs`：--grep/--component/--tail）。
   7) 智能状态机 `跑脚本`：先 `state` 看当前在哪 → 试玩中就退出、编辑器已开就跳过、确认框就点确定 →
      导入 → 保存 → 返回 → 试玩 → 看日志 → [等日志]。
   8) 更多短语：重跑、看日志(自动开全量监控)、关面板、按键/发键/长按/打字/点击/移动/拖动/视角/滚轮；
@@ -584,14 +585,39 @@ def _toggle_on(img, g):
 
 
 # ---------------- OCR（Windows 自带 OCR，中文系统 zh-Hans-CN） ----------------
+_OCR_MAX_PIXELS = 16000000   # 放大后面积上限（16MP）——防 --up 40 / 大图把 PIL resize 撑到 MemoryError
+_OCR_MAX_SIDE = 8192
+
+
+def _safe_resize(img, scale=2):
+    """P1-2：给 OCR 放大图片，但先把倍率夹进安全范围（面积≤16MP、边长≤8192），
+    仍抛 MemoryError 就逐级降倍，最后退回原图（k=1）。返回 (图, 实际倍率)。"""
+    try:
+        k = float(scale or 1)
+    except Exception:
+        k = 1.0
+    w, h = int(img.width), int(img.height)
+    if k <= 1.0 or w <= 0 or h <= 0:
+        return img, 1.0
+    k = min(k, _OCR_MAX_SIDE / float(max(w, h)))
+    k = min(k, (_OCR_MAX_PIXELS / float(w * h)) ** 0.5)
+    k = max(1.0, k)
+    while k > 1.0:
+        try:
+            return img.resize((max(1, int(w * k)), max(1, int(h * k))), Image.LANCZOS), k
+        except (MemoryError, OSError):
+            k = k * 0.5
+            if k < 1.0:
+                k = 1.0
+    return img, 1.0
+
+
 def _ocr_lines(img, scale=2):
     """识别图片文字 → list[str]。小窗文字太小，默认放大 2 倍再识别（实测 1500x520 下 2x 才认得全）。"""
     if not os.path.isfile(OCR_PS1):
         raise SystemExit("[mwctl] 缺少 ocr.ps1（应和 mwctl.py 放在同一目录）")
     tmp = os.path.join(tempfile.gettempdir(), "mwctl_ocr_%d.png" % os.getpid())
-    im = img
-    if scale and scale != 1:
-        im = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
+    im, _k = _safe_resize(img, scale)
     im.convert("RGB").save(tmp)
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_PS1, tmp],
@@ -653,9 +679,7 @@ def _ocr_boxes(img, scale=2):
     if not os.path.isfile(OCR_PS1):
         raise SystemExit("[mwctl] 缺少 ocr.ps1（应和 mwctl.py 放在同一目录）")
     tmp = os.path.join(tempfile.gettempdir(), "mwctl_ocrb_%d.png" % os.getpid())
-    im = img
-    if scale and scale != 1:
-        im = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
+    im, used_scale = _safe_resize(img, scale)
     im.convert("RGB").save(tmp)
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_PS1, tmp, "-Boxes"],
@@ -678,8 +702,8 @@ def _ocr_boxes(img, scale=2):
         text = "\t".join(parts[5:]).strip()
         if not text:
             continue
-        box = {"text": text, "x": x / float(scale), "y": y / float(scale),
-               "w": w / float(scale), "h": h / float(scale)}
+        box = {"text": text, "x": x / float(used_scale), "y": y / float(used_scale),
+               "w": w / float(used_scale), "h": h / float(used_scale)}
         if parts[0] == "LINE":
             box["words"] = []
             lines.append(box)
@@ -914,7 +938,7 @@ UI_TREE = {
                 {"name": "关闭 ✕", "at": (1246, 84, "rt"), "hit": "debug_close", "desc": "→ 回 play_cursor"},
             ]},
             {"name": "面板内容（OCR 可读）", "items": [
-                {"name": "分类文字：触发器 / 脚本 / 全量监控 / 耗时日志 / 系统日志", "desc": "用 logs 读"},
+                {"name": "分类文字：触发器 / 脚本 / 全量监控 / 耗时日志 / 系统日志", "desc": "用 ocr-logs 读（OCR）；真实脚本日志用 modgen logs / mwctl logs"},
                 {"name": "日志行：[07:00:42.741]Log: 文本", "desc": "脚本 print() 出现在这里"},
             ]},
         ],
@@ -957,7 +981,7 @@ GOAL_MAP = [
     {"goal": "改完编辑器里的代码重跑验证", "say": "重跑 <标记>", "how": "do \"重跑 <标记>\"（保存→返回→试玩→看日志→等日志，7.6s）", "from": ["editor"], "to": "play（调试面板开着）"},
     {"goal": "开始试玩", "say": "试玩 / 开始测试 / 测试", "how": "do \"试玩\"（= hit play 101,669 lb，轮询等 captured）", "from": ["world", "editor"], "to": "play"},
     {"goal": "看调试日志 / 打开调试面板", "say": "看日志 / 调试面板", "how": "do \"看日志\"（切光标→点 monitor_bug 1026,75 rt→自动开全量监控）", "from": ["play", "play_cursor"], "to": "debug"},
-    {"goal": "读调试面板上的日志文字", "say": "读日志 / logs", "how": "logs [--expect 文本 --timeout 15]", "from": ["debug"], "to": "debug"},
+    {"goal": "读调试面板上的日志文字（OCR 屏幕）", "say": "读日志 / ocr-logs", "how": "ocr-logs [--expect 文本 --timeout 15]；要真实脚本日志（不靠看屏幕）用 modgen logs / mwctl logs", "from": ["debug"], "to": "debug"},
     {"goal": "关掉调试面板", "say": "关面板", "how": "do \"关面板\"（= hit debug_close 1246,84 rt）", "from": ["debug"], "to": "play_cursor"},
     {"goal": "退出试玩回编辑地图", "say": "退出试玩 / 回地图 / 编辑地图 / 不玩了", "how": "do \"退出试玩\"（Esc→暂停卡片→编辑地图；兼容两种 Esc 语义；加载慢 20~47s 别补点）", "from": ["play", "play_cursor", "pause", "menu", "debug"], "to": "world"},
     {"goal": "从准星切到光标（能点 UI 了）", "say": "切光标", "how": "do \"切光标\"（= 发键 `）", "from": ["world_captured", "play"], "to": "world / play_cursor"},
@@ -1427,15 +1451,24 @@ VK = {
 }
 for _i in range(1, 13):
     VK["f%d" % _i] = 0x6F + _i
+# P1-5：与 vdesk.py _vk 对齐（反引号切光标/捕获态；vdesk key 也接受 backquote / ` / 0xC0）
+VK.update({"backquote": 0xC0, "backtick": 0xC0, "grave": 0xC0, "tilde": 0xC0})
 EXT_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5D, 0x90, 0xA3, 0xA5}
 
 
 def vk_of(k):
-    k = str(k).lower()
+    k = str(k).strip().lower()
     if k in VK:
         return VK[k]
     if len(k) == 1:
         return ord(k.upper())
+    try:
+        if k.startswith("0x"):
+            return int(k, 16)
+        if k.isdigit():
+            return int(k)
+    except ValueError:
+        pass
     raise SystemExit("[mwctl] 不认识的按键: %r" % k)
 
 
@@ -1623,6 +1656,10 @@ def _resolve_xy(args):
 
 
 def cmd_click(args):
+    # P1-5：--interact = 捕获态右键交互（等价 --right --allow-captured）
+    if getattr(args, "interact", False):
+        args.right = True
+        args.allow_captured = True
     # P1-8/9：「捕获/准星」态下点击会被游戏当成视角/攻击 → 坐标点不到 UI，还静默把视角拖歪。
     if is_captured() and not getattr(args, "allow_captured", False):
         if getattr(args, "ensure_cursor", False):
@@ -1630,9 +1667,10 @@ def cmd_click(args):
             print("cursor released (captured was True)")
         else:
             sys.stderr.write(
-                "[mwctl] 拒绝点击：鼠标正处于「捕获/准星」态（captured=true）—— 此时点击会被游戏当成视角/攻击，\n"
-                "        点不到 UI。先释放光标：mwctl cursor release（等价于按 ` 键）再重试；\n"
-                "        或直接加 --ensure-cursor 自动释放；确实要在捕获态点（游戏内操作）加 --allow-captured。\n")
+                "[mwctl] 拒绝点击：鼠标正处于「捕获/准星」态（captured=true）—— 此时左键=攻击/交互（如 PlayerClickBlock）、\n"
+                "        右键=使用/交互方块，都点不到 2D UI。先释放光标：mwctl cursor release（等价于按 ` 键）再重试；\n"
+                "        或直接加 --ensure-cursor 自动释放；确实要在捕获态点（游戏内操作）加 --allow-captured，\n"
+                "        或加 --interact（= --right --allow-captured，捕获态右键交互）。\n")
             sys.exit(2)
     sx, sy = _resolve_xy(args)
     button = "right" if args.right else "left"
@@ -2471,8 +2509,51 @@ def cmd_ocr(args):
         print(ln)
 
 
+def _mwce_root_and_modgen():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for c in (os.path.join(here, "..", "modgen", "modgen.py"), os.path.join(here, "modgen", "modgen.py")):
+        c = os.path.normpath(c)
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def _mwce_python():
+    """能跑 modgen 的 python：MWCE_PY > 安装目录第三方便携 venv > 当前解释器。"""
+    env = os.environ.get("MWCE_PY")
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = [env] if env else []
+    cands.append(os.path.normpath(os.path.join(here, "..", "third_party", "mwrc-main", ".venv", "Scripts", "python.exe")))
+    cands.append(os.path.normpath(os.path.join(here, "third_party", "mwrc-main", ".venv", "Scripts", "python.exe")))
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    return sys.executable
+
+
+def cmd_logs_real(args):
+    """P1-2：`mwctl logs` = 真实脚本调试日志（ScriptLog 缓存），转发给 `modgen.py logs`（同一套排序/tail）。
+    旧「OCR 读屏上调试面板」改名为 `ocr-logs`。"""
+    modgen = _mwce_root_and_modgen()
+    if not modgen:
+        sys.exit("[mwctl] 找不到 modgen.py（mwctl logs 依赖它；或改用 mwctl ocr-logs 读屏上文字）")
+    passthru = []
+    if getattr(args, "grep", None):
+        passthru += ["--grep", args.grep]
+    if getattr(args, "component", None):
+        passthru += ["--component", args.component]
+    if getattr(args, "level", None):
+        passthru += ["--level", args.level]
+    passthru += ["--tail", str(getattr(args, "tail", 50))]
+    if getattr(args, "clear", False):
+        passthru += ["--clear"]
+    cmd = [_mwce_python(), "-X", "utf8", modgen, "logs"] + passthru
+    r = subprocess.run(cmd, cwd=os.path.dirname(os.path.dirname(modgen)))
+    sys.exit(r.returncode)
+
+
 def cmd_logs(args):
-    """logs [--expect 文本] [--timeout 15] [--up 2]：OCR 调试面板日志；带 --expect 时先轮询等它出现。"""
+    """【旧 OCR 语义，命令名已改 ocr-logs】[--expect 文本] [--timeout 15] [--up 2]：OCR 调试面板日志；带 --expect 时先轮询等它出现。"""
     rc = 0
     if args.expect:
         ok, dt, hit = wait_log(args.expect, args.timeout, args.up)
@@ -2556,6 +2637,8 @@ def build_parser():
                    help="点击前若鼠标在捕获/准星态 → 先自动释放光标（= mwctl cursor release）")
     s.add_argument("--allow-captured", dest="allow_captured", action="store_true",
                    help="确实要在捕获态点击（游戏内操作）时加；默认捕获态直接拒绝并提示先释放光标")
+    s.add_argument("--interact", action="store_true",
+                   help="捕获态右键交互：等价 --right --allow-captured（左键=攻击/交互，右键=使用/交互）")
     s.set_defaults(fn=cmd_click)
 
     s = sub.add_parser("cursor", help="光标态：status（默认）/ release（= 按 ` 释放光标，回到能点 UI 的光标模式）")
@@ -2635,7 +2718,15 @@ def build_parser():
     s.add_argument("--up", type=float, default=2.0, help="放大倍数（默认 2）")
     s.set_defaults(fn=cmd_ocr)
 
-    s = sub.add_parser("logs", help="OCR 读调试面板日志（--expect 文本：先轮询等它出现）")
+    s = sub.add_parser("logs", help="读游戏内真实脚本调试日志（ScriptLog 缓存；内部调 modgen.py logs，不是 OCR）")
+    s.add_argument("--grep", default=None, help="只留消息里含该子串的条目")
+    s.add_argument("--component", default=None, help="只留某组件（displayName 或 cmpid，子串匹配）")
+    s.add_argument("--level", default=None, choices=["print", "warn", "error"], help="最低级别（error 只留 error）")
+    s.add_argument("--tail", type=int, default=50, help="时间排序后取最后 N 条（默认 50；0=全部）")
+    s.add_argument("--clear", action="store_true", help="读完后清空游戏内调试日志缓存")
+    s.set_defaults(fn=cmd_logs_real)
+
+    s = sub.add_parser("ocr-logs", help="OCR 读调试面板【屏幕上的】日志（旧 logs 的语义；--expect 文本：先轮询等它出现）")
     s.add_argument("file", nargs="?"); s.add_argument("--up", type=float, default=2.0)
     s.add_argument("--expect"); s.add_argument("--timeout", type=float, default=15.0)
     s.set_defaults(fn=cmd_logs)
@@ -2715,12 +2806,17 @@ def _vdesk_state_sid():
 
 
 def session_status():
+    """会话状态。P0-1：区分「游戏在 vdesk 子会话」和「本命令进程在 vdesk 子会话」。
+    mwctl 的键鼠是发给**本进程所在会话**的（转发到子会话才能打到游戏），所以 vdesk 字段仍表示
+    本进程是否在子会话；但游戏已在子会话里时不算「Console 降级」（downgraded=False）。"""
     cur = _proc_session_id()
     vsid = _vdesk_state_sid()
     gs = _game_sessions()
     in_vdesk = bool(vsid and cur == vsid)
+    game_in_vdesk = bool(vsid and vsid in gs)
     return {"session": cur, "vdesk_session": vsid, "vdesk": in_vdesk,
-            "game_sessions": gs, "downgraded": (not in_vdesk) and bool(gs)}
+            "game_sessions": gs, "game_in_vdesk": game_in_vdesk,
+            "downgraded": (not in_vdesk) and (not game_in_vdesk) and bool(gs)}
 
 
 def _vdesk_forward(argv):
@@ -2764,6 +2860,13 @@ def _vdesk_forward(argv):
 def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
+    # P1-5：-h/--help 永远在本机打（转发给 vdesk 后只能看到 vdesk 的透传帮助，子命令/选项全看不到）
+    if any(a in ("-h", "--help") for a in argv):
+        try:
+            build_parser().parse_args(argv)
+        except SystemExit:
+            pass
+        return
     _fwd = _vdesk_forward(argv)
     if _fwd is not None:
         sys.exit(_fwd)

@@ -10,7 +10,8 @@
 param(
     [string]$InjectDir = (Join-Path $env:USERPROFILE 'mwrc_inject'),
     [switch]$NoInject,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$KeepForeign
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -21,9 +22,44 @@ $venv = Join-Path $mwrcMain '.venv\Scripts'
 $mwrcExe = Join-Path $venv 'mwrc.exe'
 $mwPy = Join-Path $PSScriptRoot 'mw.ps1'
 
+# 本安装目录自带的 mwrc 版本（读 pyproject/__init__.py；只用于提示/比对）
+$mwrcVersion = '?'
+$verFile = Join-Path $mwrcMain 'mwrc\__init__.py'
+if (Test-Path -LiteralPath $verFile) {
+    $vm = Select-String -LiteralPath $verFile -Pattern '__version__\s*=\s*["'']([^"'']+)["'']' | Select-Object -First 1
+    if ($vm) { $mwrcVersion = $vm.Matches[0].Groups[1].Value }
+}
+
 function Test-Port([int]$port) {
     $c = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
     return [bool]$c
+}
+
+function Get-PortOwner([int]$port) {
+    # 谁在监听这个端口：PID → 进程名/可执行文件路径/命令行（P0-2：提示「旧版/别处的 mwrc 占着端口」）
+    $out = @()
+    $conns = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
+    foreach ($c in $conns) {
+        $pidNum = [int]$c.OwningProcess
+        $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $pidNum) -ErrorAction SilentlyContinue
+        $out += [pscustomobject]@{
+            Pid  = $pidNum
+            Name = if ($p) { [string]$p.Name } else { '?' }
+            Path = if ($p -and $p.ExecutablePath) { [string]$p.ExecutablePath } else { '' }
+            Cmd  = if ($p -and $p.CommandLine) { [string]$p.CommandLine } else { '' }
+        }
+    }
+    return ,$out
+}
+
+function Test-IsOurMwrc($owner) {
+    # 属于本安装目录：可执行文件在 $mwrcMain 下面（venv 在里面），或命令行里带了这个路径
+    $needle = $mwrcMain.ToLower().TrimEnd('\')
+    $path = ([string]$owner.Path).ToLower()
+    if ($path -and $path.StartsWith($needle)) { return $true }
+    $cmd = ([string]$owner.Cmd).ToLower()
+    if ($cmd -and $cmd.Contains($needle)) { return $true }
+    return $false
 }
 
 function Test-Bridge {
@@ -33,7 +69,41 @@ function Test-Bridge {
     } catch { return $false }
 }
 
-Write-Output "[1/3] mwrc 服务端 (11455 WS / 11460 MCP) ..."
+Write-Output "[1/3] mwrc 服务端 (11455 WS / 11460 MCP)（本安装目录 mwrc $mwrcVersion）..."
+if (Test-Port 11460) {
+    $owners = @(Get-PortOwner 11460)
+    $foreign = @($owners | Where-Object { -not (Test-IsOurMwrc $_) })
+    $desc = ($owners | ForEach-Object { "pid=$($_.Pid) $($_.Name) $($_.Path)" }) -join '; '
+    if ($foreign.Count -gt 0) {
+        # P0-2：旧版/别的目录的 mwrc 占着 11460（它的插件/工具注册可能和游戏版本不匹配 → 注入后游戏闪退。
+        # 必须把「占用者」亮出来；默认结束它并用本安装目录的 mwrc 重启。不想动它就加 -KeepForeign。
+        Write-Output "      ! 11460 被【不是本安装目录】的进程占着：$desc"
+        Write-Output "        本安装目录应为：$mwrcMain (mwrc $mwrcVersion)"
+        if ($KeepForeign) {
+            Write-Output "        已指定 -KeepForeign：不结束它，继续复用这个实例（版本/插件可能不匹配，风险自负）"
+        } else {
+            Write-Output "        -> 自动结束它并用本安装目录的 mwrc 重启（加 -KeepForeign 可禁用）"
+            foreach ($o in $foreign) {
+                try {
+                    Stop-Process -Id $o.Pid -Force -ErrorAction Stop
+                    Write-Output ("           killed pid " + $o.Pid)
+                } catch {
+                    Write-Output ("           结束 pid " + $o.Pid + " 失败: " + $_.Exception.Message)
+                }
+            }
+            for ($i = 0; $i -lt 20; $i++) {
+                Start-Sleep -Milliseconds 250
+                if (-not (Test-Port 11460)) { break }
+            }
+            if (Test-Port 11460) {
+                Write-Output "      FAILED: 11460 还是被占着（可能不是管理员权限，结束不掉）：$desc"
+                exit 1
+            }
+        }
+    } else {
+        Write-Output "      already listening on 11460 ($desc; 属于本安装目录)"
+    }
+}
 if (-not (Test-Port 11460)) {
     $log = Join-Path $env:TEMP 'mwrc_server_run.log'
     $err = Join-Path $env:TEMP 'mwrc_server_err.log'
@@ -47,10 +117,8 @@ if (-not (Test-Port 11460)) {
         Start-Sleep -Milliseconds 250
         if (Test-Port 11460) { break }
     }
-    if (Test-Port 11460) { Write-Output "      started (pid " + ((Get-NetTCPConnection -State Listen -LocalPort 11460 | Select-Object -First 1).OwningProcess) + ")" }
+    if (Test-Port 11460) { Write-Output "      started (pid " + ((Get-NetTCPConnection -State Listen -LocalPort 11460 | Select-Object -First 1).OwningProcess) + ", mwrc $mwrcVersion)" }
     else { Write-Output "      FAILED to listen on 11460, see $log / $err"; exit 1 }
-} else {
-    Write-Output "      already listening on 11460"
 }
 
 Write-Output "[2/3] 检查游戏连接 (ping) ..."

@@ -1518,3 +1518,71 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 静默安装到临时目录：`MWCE-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=<temp> /NOICONS /TASKS="vdesk,showlog"` → exit 0（首次 70 s，含 venv+pip；二次覆盖安装 18.5–30 s 复用 venv）；`install_result.txt`：`game_dir`（中文路径正确无乱码）OK、`vdesk=True`、`show_actlog=True`、token 随机生成并同步三处、注入目录就绪、pip 成功、`venv 依赖验证通过（ok 3.2.0 2.0.1）`。空密码 LogonUser 1326 → 只 WARN 不失败。
 - 静默卸载：`unins000.exe /VERYSILENT` → exit 0（4.6 s）：安装目录整棵没了、`%USERPROFILE%\mwrc_inject` 4 文件删掉（其它文件保留）、两个 Skill 目录删掉、`%TEMP%\mwce_vdesk` 删掉。测试后已把备份的 4 个注入文件与原 Skill 目录恢复回原状态。
 - 坑记录：① Inno「PrivilegesRequired=admin 但用了 localappdata/userstartup」只是 Warning；② Inno Pascal 无 `faDirectory` 常量（`TFindRec.Attributes` 判目录用 `and $10`）；③ `FindFirst(FileName, FindRec)` 只有 2 参；④ `CreateInputOptionPage` 必须 6 参；⑤ 静默安装 `NextButtonClick` 仍会被调用 → 用 `WizardSilent()` 放行 + `SuppressibleMsgBox`；⑥ 中文 `-GameDir` 传给 `install_config.ps1` 经 `Exec` 的 Unicode 命令行无问题。
+
+---
+
+## ㉔ 2026-12-27 · MWCE 1.1.0：《冰封末日》工具反馈全修（P0×3 / P1×6 / P2×5）
+
+> 反馈原文：`…\chats\2026-12-19\new-chat\冰封末日\docs\MWCE工具反馈_2026-12-27.md`。反馈里的测试环境：世界 83478407011239（冰封末日mod）、主控脚本 c77208337060805907599349、UI 脚本 c77208761747172136079801、热量工作台 UI `7720876136062507943-9800`、玩家 UIN 1422646183、游戏 1.62.0.0(176625)、vdesk session 6、窗口 1296×759（客户区 1280×720，左上 312,160）。
+
+### 改了什么
+
+**P0-1 会话语义（`modgen\modgen.py` `session_info()`、`scripts\mwctl.py` `session_status()`）**
+- 旧逻辑：`vdesk = (cur == vsid)` → 从主桌面（session 1）调时游戏在 vdesk（session 6），`cur != vsid` → 误报 `vdesk:false, downgraded:true` + 「会话降级」警告。**实际 git 里 `vdesk` 该看的是「游戏在不在子会话」**。
+- 新：`in_vdesk_session = vsid and cur == vsid`；`game_in_vdesk = vsid in gs`；`vdesk = in_vdesk_session or game_in_vdesk`；`downgraded = (not vdesk) and bool(gs)`；`session` 报 runner 会话：`_port_owner_session(11460) or vsid`（netstat -ano 找 11460 监听 PID → `_proc_session_id`（psutil 拿不到就用 `NtQueryInformationProcess` 的 `ProcessSessionInformation`）），另给 `caller_session`（自己当前会话）。`main()` 的 out 里 `out.setdefault("caller_session", …)`。
+- `mwctl.session_status()` 加 `game_in_vdesk`，`downgraded = not in_vdesk and not game_in_vdesk and bool(gs)`。
+- 实测（session 1 调、游戏在 vdesk 6）：`{'session': 1, 'caller_session': 1, 'vdesk': True, 'vdesk_session': 6, 'game_sessions': [6], 'downgraded': False}`。
+
+**P0-2 mwrc 端口占用（`mwrc\start.ps1`）**
+- 新增 `-KeepForeign`；新增读 `third_party\mwrc-main\mwrc\__init__.py` 的 `__version__`（2.0.1）；新增 `Get-PortOwner`（`Get-NetTCPConnection -State Listen -LocalPort 11460` → `Get-CimInstance Win32_Process` 取 Name/ExecutablePath/CommandLine）与 `Test-IsOurMwrc`（路径或命令行以 `$mwrcMain` 开头）。
+- 11460 被占：属于本安装目录 → 打印 `already listening on 11460 (pid=...; 属于本安装目录)`；非本目录 → 打印占用者（pid / 进程名 / 路径）→ 默认 `Stop-Process -Force` 等端口释放后用本目录的 mwrc 重启（`-KeepForeign` 则不杀不复用）。根除「旧 mwrc 占着 11460 → 注入后 minigameapp 闪退」。
+
+**P0-3 vdesk 环境变量透传（`tools\vdesk\vdesk.py`）**
+- 新 `_ENV_SKIP={"MWCE_VDESK_PASSWORD"}`、`_passthrough_env_lines()`（收 `MWCE_*` / `MINIDIVE*` / `MODGEN_OP`；值含换行的跳过；`set "K=V"`）；`cmd_mwctl` 与 `cmd_run` 生成的 `.cmd` 在 `set MWCE_VDESK_INNER=1` 后写入（`cmd_run` 另保留 `PYTHONUTF8=1`）。原因：计划任务（SYSTEM→`WTSQueryUserToken`→`CreateProcessAsUser`）用用户默认 env block，不继承父进程环境。
+
+**P1-1 viewer 不再弹在子会话 + 无黑框**
+- `modgen.py` `_ensure_actlog_viewer()`：`MWCE_VDESK_INNER=1` 或 `_vdesk_state_session()` == 当前会话 → return；`main()` 在 `world` 转发前先调一次（主桌面 session 1 拉起）。
+- `tools\vdesk\vdesk_launcher.cs`：`STARTUPINFO` `dwFlags=0x1`(STARTF_USESHOWWINDOW) + `wShowWindow=0`；`flags = (env!=0 ? 0x400:0) | 0x08000000 (CREATE_NO_WINDOW)`。csc.exe 编译通过。
+
+**P1-2 `mwctl logs` 语义分裂 + OCR MemoryError（`scripts\mwctl.py`）**
+- `_safe_resize(img, scale)`：面积 ≤16MP、边长 ≤8192，MemoryError/OSError 时逐级降倍回退原图；`_ocr_lines`/`_ocr_boxes` 改用它（`_ocr_boxes` 坐标除以实际倍率 `used_scale`）。
+- `logs` → 真实调试日志：`--grep/--component/--level/--tail/--clear`（`fn=cmd_logs_real`；内部 `_mwce_root_and_modgen()` 找 `modgen.py`，`_mwce_python()` 依次 MWCE_PY → `<here>\..\third_party\mwrc-main\.venv\Scripts\python.exe` → `sys.executable`，执行 `modgen.py logs …`）。**坑：argparse 的 `REMAINDER` 在选项开头会报 unrecognized arguments**，所以 logs 用显式选项而不是透传。
+- 旧 OCR 语义改名 `ocr-logs`（`fn=cmd_logs`，`--expect/--timeout/--up ...`）。顶部 docstring、`STATE_ELEMENTS`（“用 ocr-logs 读”）、goal 表同步。短语 `读日志`/`等日志` 仍是 OCR，未改。
+- 实测 parser：`logs --grep abc --tail 5 --clear` → `cmd_logs_real`；`ocr-logs --expect OK` → `cmd_logs`。
+
+**P1-3/4 `modgen logs` 子命令 + 时间排序（`modgen\modgen.py`）**
+- `_MSG_TS_RE` + `msg_ts_seconds(raw)` 解析消息里 `[(HH:MM:SS.mmm)]`；`flatten_log(lg)` 加 `ts`/`group_timestamp`，稳定排序：有时间戳的按 `ts` 升序在前，无时间戳保持原序垫后。
+- `cmd_logs(b,args)`：`read_debug_log {"limit":500}`（ToolError → `{"ok":False,"error":…,"hint":"游戏内调试日志没开…"}`）；`--component` 匹配 cmp_name/cmpid 子串；`--grep` 匹配 message 或 `entry_text(e)`（含 param）；`--level` print=1/warn=2/error=3 及以上；`--tail` 默认 50、`0`=全部取最后 N；`--clear` 读完再调 `read_debug_log {"limit":1,"clear":True}`；输出 `{ok,debug_enabled,total_groups,total_messages,matched,returned,tail,cleared,entries:[{time,level,cmp_name,cmpid,script_type,message,param}]}`。
+- parser 加 `logs` 子命令；`main()` `elif args.cmd == "logs": out = await cmd_logs(b,args)`；`_modgen_summary` 加 `logs` 分支。单测排序：`['B1 12:00:01.500','A2 12:00:02.000','A3 12:00:03.000','boom']`。
+
+**P1-5 `mwctl` help / `click --interact` / key 别名**
+- `mwctl.py main()`：argv 里有 `-h/--help` → 本地 `build_parser().parse_args(argv)` 打印后 return（不转发 vdesk）。实测 `mwctl --help` rc=0 输出完整子命令（含 logs/ocr-logs）。
+- `click` parser 加 `--interact`；`cmd_click` 开头 `if args.interact: args.right=True; args.allow_captured=True`；捕获态拒绝文案改为教 `cursor release` / `--ensure-cursor` / `--interact`。`--interact` = `--right --allow-captured`。
+- `mwctl.py`：`VK.update({"backquote":0xC0,"backtick":0xC0,"grave":0xC0,"tilde":0xC0})`；`vk_of` 支持 `0x..` 十六进制与纯数字。
+- `vdesk.py` `VK_NAMES` 加 `"` / backquote / backtick / grave / tilde / backspace / capslock / pageup / pagedown / pause / `-` `=` `,` `.` `/` `;` `'` `[` `]` `\` 等；`_vk` 增加 `s.isdigit()` 十进制。实测 `_vk("backquote")/_vk("`")/_vk("0xC0")` 均 `0xC0`。
+
+**P1-6 `modgen world aim X Y Z`（`modgen\modgen.py`）**
+- 非 mwctl 子命令。
+- `_read_player_pos_md()`（minidive `player_pos()`，`asyncio.wait_for` 8s）→ `target_yaw=atan2(-dx,dz)`、`target_pitch=atan2(dy,horiz)`（MC 约定 yaw=0 朝 +Z、+90 朝 -X；pitch 正=抬头）→ 相对 `--cur-yaw/--cur-pitch` 求 delta → `mvx=round(dyaw/k)`、`mvy=round(-dpitch/k)`（k=`--deg-per-px`，默认 0.15）→ 非 dry-run 时 `_mwctl("relmove", str(mvx), str(mvy), "--steps", …)`。
+- 参数：`--eye 1.62 --cur-yaw 0 --cur-pitch 0 --deg-per-px 0.15 --steps 8 --dry-run`。输出 `{ok,player,eye,target,dist,target_yaw,target_pitch,delta_yaw,delta_pitch,relmove,deg_per_px,applied,mwctl,note}`。读不到当前视角（无相机 API，`Actor:GetRotation` 不存在）→ 只能传参或 dry-run。
+- **未在真游戏验证**。
+
+**P2**
+- ① **`run --keep-pos`**：`_read_player_pos_md(timeout=8.0)` + `_set_ugc_player_pos(b,pos)`（`b.ugc(code, name="modgen_keep_pos")`，Lua：`local P=Player; local u=P:GetHostUin(); Actor:SetPosition(u,x,y,z)`）。`do_run(keep_pos=False)`：点 `runModel` 前（fixwin 后）存坐标 → 进试玩后（4.5 节 `release_cursor` 前）写回，结果记 `rep["keep_pos"]`。`add_run_args` 加 `--keep-pos`；`cmd_run` 透传。
+- ② **`tools\lua_ugc.py`（新建）**：仿 `tools\lua.py`，`exec_lua {"mode":"ugc","code":code,"name":name}`（**ugc 不要 confirm，带 name**；global 版才要 confirm）；`-e/-e code`、`--name`、`--out`；actlog 埋点 `lua_ugc`/`exec_lua_ugc`；`URL=os.environ.get("MW_MCP_URL") or "http://127.0.0.1:11460/mcp"`。py_compile 通过。
+- ③ **`references\lua-api.md` §8**：见该节（`Actor:GetPosition(u)` 返回 3 个数字不是表；`World:GetAllPlayers` global nil；`Actor:GetRotation` 不存在；`Player:GetHostUin()`/`Actor:SetPosition`/`Backpack:AddItem` 在 ugc 可用；脚本日志 `[(HH:MM:SS.mmm)]`；触发器 message 是模板、实际值在 param）。
+- ④ **`world box` 自动分块**：去掉 `> --max` 直接报错；`chunk=max(512,args.max)`，`--chunk-limit` 默认 65536，超出返回 `{ok:False,error:"区域太大…",size,hint}`；逐块 `md.read` 汇总直方图，输出多 `chunks`。
+- ⑤ **`cmd_state` 玩家坐标**：加 `--owid`（默认 DEFAULT_OWID，`0`→None）；仅当 `--with-world` 或 `_proc_session_id() in _game_process_sessions()` 时 `_world_brief()`（minidive player_pos/status/world_info，8s），否则 `player=None` + `player_note`；失败给 `player_error`。
+- ⑥ 文档：`SKILL.md`（E 节 mwctl 命令块 + 两套 click 坐标对照表 + start.ps1 端口占用 + vdesk 环境透传/无黑框 + lua_ugc.py）、`references\mwctl-readme.md`「v1.1 变更」节、本 NOTES ㉔、README ㉔、`mwrc\README.md` 补升级说明。
+
+### 验证（2026-12-27）
+
+- 语法：`py_compile` modgen.py / mwctl.py / vdesk.py / lua_ugc.py 全 rc=0（曾有一条 `Local\ ` 的 SyntaxWarning，已改 `Local\\ `）；PowerShell AST 解析 `start.ps1` 0 errors、BOM EF BB BF；`csc.exe` 编 `vdesk_launcher.cs` rc=0（临时产物 `%TEMP%\mwce_launcher_check`）。
+- 冒烟：排序用例、argparse（`logs --grep/--tail/--clear`、`ocr-logs --expect`、`click --interact`）、`vk_of/_vk`、`_passthrough_env_lines`、`session_info` 均过。
+- **未做**：真游戏 / 真 mwrc / vdesk 端到端（打包时游戏与 mwrc 未运行）→ `world aim`、`--keep-pos`、`modgen logs`、`start.ps1` 新端口逻辑只过了静态/单元验证。
+- Python 路径备忘：仓库里没有 `.venv`，验证用的是已安装目录的 `C:\Users\Roy\AppData\Local\Programs\MWCE\third_party\mwrc-main\.venv\Scripts\python.exe`（有 mcp）；PATH 上的 `python` 没 mcp 但有 PIL（mwctl 用）。
+- **安装器 1.1.0 覆盖安装 + start.ps1 实测**（当日 15:27）：
+  - 构建 `dist\MWCE-Setup-1.1.0.exe`（2.98 MB，427 stage 文件，SHA256 04CD60F1…0F8）；自动向导覆盖安装（复用 venv，20 s）→ 卸载注册表 `DisplayVersion = 1.1.0`；装上 `tools\lua_ugc.py`、`SKILL.md` v1.1、`modgen.py` 含 `cmd_logs`（行 1216）。
+  - `start.ps1` 两条路径真机实测：① 11460 是本安装目录 mwrc 占着 → `already listening on 11460 (pid=12048 ...; 属于本安装目录)` 复用；② 用 `C:\Program Files\Python313\python.exe -m http.server 11460` 冒充外部占用 → 打印 `! 11460 被【不是本安装目录】的进程占着：pid=16784 python.exe C:\Program Files\Python313\python.exe` → `killed pid 16784` → `started (pid 8028, mwrc 2.0.1)`，端口新主人 = 本安装目录 .venv 的 `mwrc.exe --no-hotreload`。**P0-2 端到端通过**。小瑕疵：`started (pid ...)` 那行 `+` 是 PS 拼接数组的显示小毛病（无功能影响）。
+  - 坑（安装器 1.1.0 发现）：**升级时若 mwrc 正在运行**（`mwrc.exe --no-hotreload` 从安装目录 `.venv` 起的，pid 14764/14264），`install_config.ps1` 的 `pip install -e` 在卸载旧 `mwrc-console` 时被 `WinError 32 mwrc.exe 占用` 打断 → `mwrc-console` 只剩 `~wrc_console-2.0.1.dist-info`（metadata 丢失，`importlib.metadata.version('mwrc-console')` 抛 `PackageNotFoundError`，`[WARN] venv 依赖验证失败`）。修复：`Stop-Process` 掉旧 mwrc → 删 `site-packages\~*` 残留 → `.venv\Scripts\python.exe -m pip install -e third_party\mwrc-main -e third_party\miniworld-mcp-main` → 重新验证 `mwrc-console 2.0.1 / miniworld-mcp 3.2.0 / pillow 13.0.0` 正常 → `start.ps1` 重启。**升级前先停 mwrc**（`Get-NetTCPConnection -State Listen -LocalPort 11460` 找 pid 杀之）就能避开；安装器本身未改（不属反馈范围）。
+  - 已把 1.1.0 的 `SKILL.md`、`references\*`、`scripts\*` 同步到豆包 `.user_skills\miniworld-ce` 与 `.user_skills\mini-world-console`（后者 SKILL.md 的 frontmatter `name:` 保持 `mini-world-console`）。

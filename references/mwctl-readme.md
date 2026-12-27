@@ -348,3 +348,25 @@ PowerShell 里一条短语就够：`python mwctl.py do "跑脚本 C:\path\my.lua
 - 改代码：全部在 `mwctl.py`；地标在 `P` 字典(+`STATE_ELEMENTS`/`ELEMENT_DESC`)，状态识别在 `classify()`，短语在 `PHRASES`，自然语言在 `plan_request()`，屏幕理解在 `_ocr_boxes()`/`find_text_all()`/`describe_screen()`；`ocr.ps1` 的 `-Boxes` 输出 LINE/WORD 坐标。
 - 调试技巧：改了 `classify()` 后可用离线回归（`offline_classify.py`，40 例）验证不误判；临时截图用 `shot`；卡住先看 `info` 的 hung/前台。
 - 还没做：'冰封末日' 实际玩法脚本；触发器可视化编辑；资源（贴图/模型）导入；断点调试。
+
+---
+
+## v1.1 变更（MWCE 1.1.0 · 2026-12-27，《冰封末日》反馈全修）
+
+1. **`logs` 与 `ocr-logs` 分家**：
+   - `python mwctl.py logs [--grep S] [--component X] [--level error|warn|info] [--tail 50] [--clear]` → **真实调试日志**（内部调 `modgen.py logs` → MCP `read_debug_log`，按消息里的 `[HH:MM:SS.mmm]` 时间戳排序、可按组件/级别/关键字过滤、`--tail` 默认 50、`--clear` 读完清空）。`--component` 可填组件 id 或 displayName 子串；`--level` 填 `print/1` `warn/2` `error/3` 及以上。
+   - `python mwctl.py ocr-logs [--expect S] [--timeout 15] [--up N] ...` → **旧 `logs` 的语义**：OCR 读屏幕上的调试面板（以前叫 `logs`，现已改名）。`--up` 过大会自动夹倍率（面积≤16MP、边长≤8192），不会再 `MemoryError`。
+   - 自然语言短语 `读日志` / `等日志` 仍是 OCR 版（屏幕面板），没变。
+2. **`click --interact`**：等价于 `--right --allow-captured`（捕获态右键交互方块，如 PlayerClickBlock 的右键路径）。捕获态下默认 `click` 仍被拒（退出码 2），报错文案会教用 `--ensure-cursor` / `--interact`。
+3. **按键别名**：`key` 认 `` ` ``（反引号）、`backquote`、`backtick`、`grave`、`tilde`、`0xC0`、`192`，以及 `- = , . / ; ' [ ] \` 等符号键（`vk_of` 支持 `0x..` 十六进制与纯数字）。
+4. **`mwctl.py --help` / `子命令 -h` 永远本地打印**（不转发 vdesk，不再被子会话转发吞掉）。
+5. **`state` / `info` 的会话字段**：`vdesk` 现在是「游戏在子会话」；新增 `game_in_vdesk` / `caller_session`；`downgraded` 仅在「游戏也不在子会话」时才为真。
+6. **坐标系（重要，两套别混用）**：
+
+| | `mwctl.py click X Y` | `tools\vdesk\vdesk.py click X Y` |
+|---|---|---|
+| 坐标系 | **设计坐标 1296×759 参考系**，按窗口缩放系数 k 自动换算；`--anchor lt/ct/cc/...`（默认 lt）或 `--norm` 千分比 | **绝对屏幕像素**（屏幕左上角 0,0；不换算窗口位置） |
+| 按钮 | `--left`(默认)/`--right`/`--double`/`--interact` | `--button l\|r`、`--double` |
+| 用途 | 点游戏内按钮/地标（首选） | vdesk_launcher 原始屏幕点击（兜底，少用） |
+
+7. **`world box`（modgen）自动分块**：区域超 32³/单块上限不再报错，自动按 `--max` 分块读；`--chunk-limit` 默认 65536 块，总块数超过才报错并给 hint。

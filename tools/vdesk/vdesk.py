@@ -95,6 +95,11 @@ VK_NAMES = {
     "ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "f1": 0x70, "f2": 0x71, "f3": 0x72,
     "f4": 0x73, "f5": 0x74, "f6": 0x75, "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79,
     "f11": 0x7A, "f12": 0x7B,
+    # P1-5：与 mwctl.py vk_of 对齐（反引号 = 切光标态/捕获态；之前只能写 0xC0）
+    "`": 0xC0, "backquote": 0xC0, "backtick": 0xC0, "grave": 0xC0, "tilde": 0xC0,
+    "backspace": 0x08, "capslock": 0x14, "pageup": 0x21, "pagedown": 0x22, "pause": 0x13,
+    "-": 0xBD, "=": 0xBB, ",": 0xBC, ".": 0xBE, "/": 0xBF, ";": 0xBA, "'": 0xDE,
+    "[": 0xDB, "]": 0xDD, "\\": 0xDC,
 }
 
 
@@ -762,6 +767,8 @@ def _vk(s: str) -> str:
         return "%02X" % ord(s.upper())
     if low.startswith("0x"):
         s = s[2:]
+    elif s.isdigit():
+        return "%02X" % int(s)
     int(s, 16)  # validate
     return s.upper()
 
@@ -850,6 +857,28 @@ def _child_python():
     return sys.executable
 
 
+_ENV_SKIP = {"MWCE_VDESK_PASSWORD"}   # 密码不落盘进 .cmd 脚本
+
+
+def _passthrough_env_lines():
+    """P0-3：经计划任务投递到子会话的 .cmd 不继承调用方环境块（SYSTEM→WTSQueryUserToken→
+    CreateProcessAsUser 用的是用户默认环境）→ MINIDIVE_ROOT / MWCE_* 全丢。这里显式写进 .cmd：
+    set "K=V"（引号包住，空格/&/| 安全；含换行的值跳过；跳过密码）。"""
+    lines = []
+    for k in sorted(os.environ):
+        ku = k.upper()
+        if not (ku.startswith("MWCE_") or ku.startswith("MINIDIVE") or ku == "MODGEN_OP"):
+            continue
+        if ku in _ENV_SKIP:
+            continue
+        v = os.environ.get(k) or ""
+        if "\r" in v or "\n" in v:
+            continue
+        v = v.replace('"', "")
+        lines.append('set "%s=%s"' % (k, v))
+    return lines
+
+
 def cmd_mwctl(a):
     """在子会话里跑 mwctl.py <args...>，把它的 stdout/stderr/退出码带回来。"""
     st = load_json(STATE) or {}
@@ -867,7 +896,8 @@ def cmd_mwctl(a):
             pass
     argline = subprocess.list2cmdline(list(a.args))
     inner = '"%s" -X utf8 "%s" %s > "%s" 2>&1' % (py, mwctl, argline, out)
-    script = '@echo off\r\nset MWCE_VDESK_INNER=1\r\ncd /d "%s"\r\n%s\r\necho %%ERRORLEVEL%% > "%s"\r\n' % (os.path.dirname(mwctl), inner, rc)
+    envlines = "\r\n".join(["set MWCE_VDESK_INNER=1"] + _passthrough_env_lines())
+    script = '@echo off\r\n%s\r\ncd /d "%s"\r\n%s\r\necho %%ERRORLEVEL%% > "%s"\r\n' % (envlines, os.path.dirname(mwctl), inner, rc)
     sp = os.path.join(BASE, "run_mwctl.cmd")
     with open(sp, "w", encoding="mbcs", errors="replace", newline="") as f:
         f.write(script)
@@ -928,8 +958,9 @@ def cmd_run(a):
     argline = subprocess.list2cmdline(argv)
     inner = '%s > "%s" 2>&1' % (argline, out)
     cwd = a.cwd or os.getcwd()
-    script = ('@echo off\r\nset MWCE_VDESK_INNER=1\r\nset PYTHONUTF8=1\r\ncd /d "%s"\r\n%s\r\necho %%ERRORLEVEL%% > "%s"\r\n'
-              % (cwd, inner, rc))
+    envlines = "\r\n".join(["set MWCE_VDESK_INNER=1", "set PYTHONUTF8=1"] + _passthrough_env_lines())
+    script = ('@echo off\r\n%s\r\ncd /d "%s"\r\n%s\r\necho %%ERRORLEVEL%% > "%s"\r\n'
+              % (envlines, cwd, inner, rc))
     sp = os.path.join(BASE, "run_child.cmd")
     with open(sp, "w", encoding="mbcs", errors="replace", newline="") as f:
         f.write(script)
