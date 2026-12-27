@@ -6,7 +6,7 @@
 ;   - 真正的环境配置逻辑在 install_config.ps1（安装后执行），卸载清理在 uninstall_cleanup.ps1（卸载前弹窗勾选）
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 #define MyAppName "MWCE"
 #define MyAppPublisher "ROY66694"
@@ -34,6 +34,8 @@ SolidCompression=yes
 WizardStyle=modern
 DisableWelcomePage=no
 CloseApplications=no
+; 不用上次记住的任务勾选状态（Inno 默认 UsePreviousTasks=yes 会把旧的 Deselected Tasks 带过来 → 升级时 vdesk/showlog/桌面图标全被取消）
+UsePreviousTasks=no
 UninstallDisplayName={#MyAppName} — 迷你世界 AI 模组工具链
 UninstallDisplayIcon={uninstallexe}
 VersionInfoVersion={#MyAppVersion}
@@ -44,10 +46,10 @@ VersionInfoProductName={#MyAppName}
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
-Name: "vdesk"; Description: "把迷你世界放进「虚拟桌面」子会话里开发（后台注入，不抢鼠标键盘焦点，推荐）"; GroupDescription: "环境选项："; Flags: checkedonce
-Name: "showlog"; Description: "使用 modgen 时自动弹出「AI 操作日志」置顶悬浮窗"; GroupDescription: "环境选项："; Flags: checkedonce
+Name: "vdesk"; Description: "把迷你世界放进「虚拟桌面」子会话里开发（后台注入，不抢鼠标键盘焦点，推荐）"; GroupDescription: "环境选项："
+Name: "showlog"; Description: "使用 modgen 时自动弹出「AI 操作日志」置顶悬浮窗"; GroupDescription: "环境选项："
 Name: "blankpwd"; Description: "【仅无密码电脑】允许空密码账户用于虚拟桌面自动登录（改系统策略 LimitBlankPasswordUse=0，实验性，需要管理员；有密码的电脑不要勾）"; GroupDescription: "环境选项："; Flags: unchecked
-Name: "desktopicon"; Description: "在桌面建一个「MWCE 操作日志」快捷方式"; GroupDescription: "快捷方式："; Flags: checkedonce
+Name: "desktopicon"; Description: "在桌面建一个「MWCE」快捷方式（打开主界面）"; GroupDescription: "快捷方式："
 Name: "startupicon"; Description: "开机自启「AI 操作日志」悬浮窗（登录 Windows 后自动打开日志窗）"; GroupDescription: "快捷方式："; Flags: unchecked
 
 [Files]
@@ -59,12 +61,18 @@ Source: "detect_gamedir.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 [Dirs]
 Name: "{app}\modgen\logs"
 
+[InstallDelete]
+; 1.0.0 的桌面快捷方式是「MWCE 操作日志」（直接开悬浮窗）；1.0.1 起桌面只留「MWCE」（开主界面）
+Type: files; Name: "{autodesktop}\MWCE 操作日志.lnk"
+Type: files; Name: "{userdesktop}\MWCE 操作日志.lnk"
+
 [Icons]
+Name: "{group}\打开 MWCE 主界面"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File ""{app}\tools\mwce_home.ps1"""; WorkingDir: "{app}"; Comment: "MWCE 主界面：选 AI → 复制接入提示词，外加常用入口"
 Name: "{group}\打开「AI 操作日志」悬浮窗"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\tools\actlog_viewer.ps1"""; WorkingDir: "{app}"; Comment: "MWCE 置顶操作日志悬浮窗"
 Name: "{group}\使用说明（README）"; Filename: "{app}\README.md"
 Name: "{group}\MWCE 项目主页（GitHub）"; Filename: "{#MyAppURL}"
 Name: "{group}\卸载 MWCE"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\MWCE 操作日志"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\tools\actlog_viewer.ps1"""; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\MWCE"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File ""{app}\tools\mwce_home.ps1"""; WorkingDir: "{app}"; Comment: "MWCE 主界面"; Tasks: desktopicon
 Name: "{userstartup}\MWCE 操作日志（开机自启）"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\tools\actlog_viewer.ps1"""; WorkingDir: "{app}"; Tasks: startupicon
 
 [Run]
@@ -72,7 +80,7 @@ Filename: "{app}\README.md"; Description: "打开使用说明（README）"; Flag
 
 [Code]
 var
-  GameDirPage: TInputDirWizardPage;
+  GameDirPage: TInputQueryWizardPage;
   OwidPage: TInputQueryWizardPage;
   PythonPage: TInputOptionWizardPage;
   PwdPage: TInputQueryWizardPage;
@@ -177,12 +185,11 @@ var
 begin
   GD := DetectGameDirPS();
 
-  GameDirPage := CreateInputDirPage(wpSelectDir,
+  GameDirPage := CreateInputQueryPage(wpSelectDir,
     '迷你世界安装目录',
     'MWCE 需要知道迷你世界 PC 版（开发 3.0）装在哪里（那一层要有 MicroMiniNew.exe 或 minigameapp.exe），用来找游戏进程、启动游戏和注入。',
-    '若下面已自动填好且正确就直接「下一步」；找不到或不正确也可以先留空，之后在 config.local.json 的 "game_dir" 里改。',
-    False, '');
-  GameDirPage.Add('迷你世界（启动器）目录：');
+    '若下面已自动填好且正确就直接「下一步」；找不到或不正确也可以留空（之后在 config.local.json 的 "game_dir" 里改）。');
+  GameDirPage.Add('迷你世界（启动器）目录（可留空，可直接粘贴路径）：', False);
   GameDirPage.Values[0] := GD;
 
   WTxt := DetectWorldsText();
@@ -227,6 +234,10 @@ begin
   if CurPageID = GameDirPage.ID then
   begin
     GM := Trim(GameDirPage.Values[0]);
+    // 允许直接粘贴带引号的路径（"E:\...\miniworldLauncher"）
+    if (Length(GM) >= 2) and (GM[1] = '"') and (GM[Length(GM)] = '"') then
+      GM := Trim(Copy(GM, 2, Length(GM) - 2));
+    GameDirPage.Values[0] := GM;
     if GM <> '' then
     begin
       if not DirExists(GM) then

@@ -26,6 +26,7 @@ description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1
 | 链路 | `<PKG>\mwrc\start.ps1`（起服务 + 注入）· `<PKG>\mwrc\mw.ps1`（`& $mw ping` 等） |
 | 小工具 | `<PKG>\tools\lua.py` `fgs.py` `fgclick.py` `mwcall.py` `minidive_lua.py` `minidive_mcp_call.py` |
 | 日志看板 | `<PKG>\tools\actlog_viewer.ps1`（悬浮窗）· `<PKG>\tools\actlog_report.py`（HTML 时间线） |
+| 主界面 | `<PKG>\tools\mwce_home.ps1`（给人用的：选 AI → 复制「接入提示词」→ 底部常用入口；AI 自己通常用不到） |
 | 全量实测档案 | `<PKG>\references\NOTES.md`（~127KB：逆向 + 实测，遇到怪事先去里面搜） |
 
 ## 0.5 首次配置（每台机器一次；仓库里不带任何个人路径 / 账号 / 世界 ID）

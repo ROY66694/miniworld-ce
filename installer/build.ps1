@@ -15,7 +15,7 @@
 # 依赖：Inno Setup 6（winget install -e --id JRSoftware.InnoSetup）；installer\ChineseSimplified.isl 已在仓库里。
 param(
     [string]$RepoDir = '',
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.0.1',
     [string]$Iscc = '',
     [switch]$KeepStage
 )

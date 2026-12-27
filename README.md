@@ -1,4 +1,4 @@
-# 迷你造物引擎 MWCE（miniworld-ce）v1.0.0
+# 迷你造物引擎 MWCE（miniworld-ce）v1.0.1
 
 > MiniWorld Creation Engine · GitHub: https://github.com/ROY66694/miniworld-ce · License: MIT
 
@@ -34,9 +34,9 @@
 - Python 3.11 ~ 3.13（建 venv 用）
 - 可选：`minidive3.0mcp`（只有 `modgen.py world …` 子命令需要；路径在 `config.local.json` 的 `minidive_root` 或环境变量 `MINIDIVE_ROOT` 里配，见下方「配置」）
 
-## 一键安装（Windows 安装包 `MWCE-Setup-1.0.0.exe`）
+## 一键安装（Windows 安装包 `MWCE-Setup-1.0.1.exe`）
 
-装好环境最省事的方式：拿 `MWCE-Setup-1.0.0.exe`（发行版或仓库 `dist\`；自己从源码打见文末「构建安装包」），双击按向导走。
+装好环境最省事的方式：拿 `MWCE-Setup-1.0.1.exe`（发行版或仓库 `dist\`；自己从源码打见文末「构建安装包」），双击按向导走。
 
 1. **安装目录**：默认 `%LOCALAPPDATA%\Programs\MWCE`（per-user 可写 —— modgen 运行时要在这里写 `config.local.json`、`modgen\logs\`）。需要管理员权限（写 SYSTEM 计划任务、装 Python、改空密码策略要用）。
 2. **迷你世界目录**：向导自动探测（运行中的游戏进程 / 卸载注册表）并预填，可改、可留空（之后在 `config.local.json` 的 `"game_dir"` 改）。
@@ -47,10 +47,10 @@
    - `vdesk`（默认勾）：模组开发走虚拟桌面（`config.local.json` 的 `"vdesk": true`，后台子会话注入，不抢主桌面鼠标键盘焦点）
    - `showlog`（默认勾）：modgen 运行时自动弹出「AI 操作日志」置顶悬浮窗（`"show_actlog": true`）
    - `blankpwd`（默认不勾，**仅无密码电脑**）：允许空密码账户用于虚拟桌面自动登录 —— 把 `HKLM\SYSTEM\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse` 设为 `0`（实验性、有安全风险、需要管理员；卸载不会自动改回）
-   - 桌面快捷方式「MWCE 操作日志」/ 开机自启日志窗
+   - 桌面快捷方式「MWCE」（打开主界面）/ 开机自启日志窗
 7. 安装末尾自动运行 `installer\install_config.ps1`：写 `config.local.json` → 随机生成 mwrc token（替换占位符 `CHANGE_ME_MWRC_TOKEN`）并同步 `inject\mwrc_connect.json` 与 `%USERPROFILE%\mwrc_inject\mwrc_connect.json` → 把 `InjectorAPC.exe / MwrcLoader_mm.dll / inject.lua / mwrc_connect.json` 放进 `%USERPROFILE%\mwrc_inject` → 建 venv 装依赖并验证 → 结果写到 `<安装目录>\install_result.txt` 并弹窗摘要（有 `[WARN]` 也不影响已完成的项，可按提示补）。
 
-静默安装（脚本 / 批量）：`MWCE-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<目录>" /TASKS="vdesk,showlog"`。
+静默安装（脚本 / 批量）：`MWCE-Setup-1.0.1.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<目录>" /TASKS="vdesk,showlog"`。
 
 ### 卸载
 
@@ -194,6 +194,15 @@ $mg = '<PKG>\modgen\modgen.py'
 
 ---
 
+## 主界面（`tools\mwce_home.ps1`）
+
+装好之后，**桌面「MWCE」快捷方式 / 开始菜单「打开 MWCE 主界面」**打开的就是它（PowerShell + WinForms，无额外依赖）：
+
+- 选 AI（豆包 / Claude Code / Codex（ChatGPT）/ Cursor / Trae / 通用模板）→ 中间只读文本框给出对应的**「接入提示词」**——它只是 AI 的**开机引导**（告诉 AI 本机有 MWCE、文档在哪、怎么起步），不含具体需求 → 点「复制提示词」→ 去 AI 聊天窗口 Ctrl+V 粘贴发送，然后自己跟 AI 说要做什么。
+- 底部入口：**AI 操作日志悬浮窗** / **使用说明（README）** / **打开安装目录** / **检查环境**（config、game_dir、owid、venv 依赖、mwrc 端口、注入目录）/ **编辑配置**（notepad 打开 `config.local.json`）。
+- 自测：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\mwce_home.ps1 -PrintPrompts` 打印所有提示词后退出。
+- 1.0.1 起桌面快捷方式只有「MWCE」（开主界面）；原 1.0.0 的「MWCE 操作日志」桌面快捷方式在升级安装时会被删掉（开机自启日志窗那个不受影响）。
+
 ## 怎么把这个给 AI 用
 
 **前提**：AI 得能执行命令（有 shell 的 agent，比如豆包、Claude Code、Cursor、Codex CLI、Cline…）。纯聊天框模型只能读文档、写代码，跑不了。
@@ -236,6 +245,12 @@ $mg = '<PKG>\modgen\modgen.py'
 - 实测：安装包静默装到临时目录 exit 0（venv 复用二次安装 18.5 s）→ `install_result.txt` 全 OK；静默卸载 exit 0，安装目录 / 注入 4 文件 / Skill 目录 / `%TEMP%\mwce_vdesk` 全清；DPAPI 注入后 `vdesk.py start` 无环境变量 `vdesk ready`（`put_ClearTextPassword hr=0`）。
 - 详见 `references/NOTES.md` ㉑ 节。
 
+## 2026-12-27 更新（㉒：主界面 `tools\mwce_home.ps1` + 安装包 1.0.1）
+
+- **主界面**：新增 `tools\mwce_home.ps1`（WinForms）：选 AI → 生成「接入提示词」→ 一键复制（复制成功按钮变「已复制 ✓」）；底部：AI 操作日志悬浮窗 / 使用说明 / 打开安装目录 / 检查环境 / 编辑配置。
+- **安装器 1.0.1**：桌面快捷方式改为「MWCE」（打开主界面，`{autodesktop}\MWCE.lnk`）；开始菜单新增「打开 MWCE 主界面」；升级安装时自动删除 1.0.0 留下的 `MWCE 操作日志.lnk`。
+- **修 bug**：① `detect_gamedir.ps1` 现在也认卸载注册表项的 `DisplayIcon` / `UninstallString`（之前只认 `InstallLocation`，很多国产游戏那项是空的 → 探测为空）；② 迷你世界目录页由 `TInputDirWizardPage` 换成 `TInputQueryWizardPage`，真正可以留空（之前空值会被 Inno 内置校验拦住，和「可留空」文案矛盾），并自动去掉粘贴路径两侧的引号；③ `[Tasks]` 的 vdesk / showlog / desktopicon 去掉 `checkedonce`（Inno 的 `checkedonce` 是「只有首次安装才默认勾」，升级安装时会变成全不勾 → vdesk/showlog 被悄悄关掉、桌面快捷方式不建），并加 `UsePreviousTasks=no`（Inno 默认会记住上次的任务勾选并沿用，一旦某次全不勾，后面就一直不勾），现在每次安装/升级都默认勾选。
+
 ## 已知限制 / 注意
 
 - `modgen.py` 的默认世界 owid **不再写死**：读 `config.local.json` 的 `owid` 或环境变量 `MWCE_OWID`（见「配置」）→ 没配会报错给指引；单次可用 `--owid N` 覆盖
@@ -252,8 +267,8 @@ $mg = '<PKG>\modgen\modgen.py'
 
 ```powershell
 # 依赖 Inno Setup 6（一次）：winget install -e --id JRSoftware.InnoSetup
-powershell -ExecutionPolicy Bypass -File installer\build.ps1                 # → dist\MWCE-Setup-1.0.0.exe
-powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.0.1  # 改版本号
+powershell -ExecutionPolicy Bypass -File installer\build.ps1                 # → dist\MWCE-Setup-1.0.1.exe
+powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.0.2  # 改版本号
 ```
 
 - `installer\build.ps1` 会：把 `installer\*.ps1` 与 `mwce.iss` 统一转 **UTF-8 with BOM**（Windows PowerShell 5.1 读中文需要）→ 用 PS 5.1 语法解析器自检 3 个 ps1 → `robocopy` 把仓库 stage 到 `installer\build\stage`（排除 `.git / dist / installer / build / decrypted / venv / .venv / __pycache__ / logs / node_modules`、`config.local.json / *.pyc / *.log`）→ 安全检查（stage 里出现 `config.local.json` 或 `vdesk_password_dpapi` 密文直接拒绝打包）→ 调 `ISCC.exe` 编译 → 打印大小 + SHA256。
