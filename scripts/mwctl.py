@@ -115,6 +115,21 @@ def game_launch_paths():
         return None, None
     return os.path.join(d, "MicroMiniNew.exe"), d
 
+
+def _require_vdesk():
+    """是否强制必须走 vdesk：环境变量 MWCE_REQUIRE_VDESK（1/0，空=未设）> config.local.json 的 "vdesk" > False。"""
+    env = (os.environ.get("MWCE_REQUIRE_VDESK") or "").strip()
+    if env != "":
+        return env == "1"
+    raw = _load_local_config().get("vdesk")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on", "y", "是")
+    return False
+
 # 设计参考：窗口 1296x759（客户区 1280x720，边框左8上31）
 REF_W, REF_H = 1296, 759
 REF_CW, REF_CH = 1280, 720
@@ -2765,8 +2780,8 @@ def main(argv=None):
             % (",".join(str(x) for x in si["game_sessions"]) or "?", si["session"],
                ("session %s" % si["vdesk_session"]) if si["vdesk_session"] else "无(未启动)"))
         sys.stderr.flush()
-        if os.environ.get("MWCE_REQUIRE_VDESK") == "1":
-            print("[mwctl] MWCE_REQUIRE_VDESK=1：拒绝在 Console 会话直接操作游戏（先修好 vdesk：vdesk.py status → start）")
+        if _require_vdesk():
+            print("[mwctl] 已启用「必须走 vdesk」（MWCE_REQUIRE_VDESK=1 或 config.local.json \"vdesk\": true）：拒绝在 Console 会话直接操作游戏（先修好 vdesk：vdesk.py status → start）")
             sys.exit(1)
     global _USER_CURSOR
     _USER_CURSOR = cursor_pos()      # v5：记下用户光标位置，命令收尾时还回去

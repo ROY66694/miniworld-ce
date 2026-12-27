@@ -3376,11 +3376,50 @@ def session_warning_text(si):
     return (
         "⚠ [会话降级] 迷你世界正在 Console 会话(session %s) 里跑，当前命令也在 session %s 直接操作它 —— "
         "没走 vdesk 虚拟桌面，会抢你的鼠标/键盘/焦点。\n"
-        "  vdesk 状态：state.json=%s。修法：vdesk.py status 看诊断 → 注销 console 改用「密码」方式重新登录 → vdesk.py start；"
-        "要强制必须走 vdesk：设环境变量 MWCE_REQUIRE_VDESK=1（没修好就直接拒绝执行）。"
+        "  vdesk 状态：state.json=%s。修法：vdesk.py status 看诊断 → vdesk.py start（没配密码就先 vdesk.py set-password）；"
+        "要强制必须走 vdesk：设环境变量 MWCE_REQUIRE_VDESK=1，或在 config.local.json 设 \"vdesk\": true（安装向导勾了就会设）。"
         % (",".join(str(x) for x in (si.get("game_sessions") or [])) or "?",
            si.get("session"), ("session %s" % si["vdesk_session"]) if si.get("vdesk_session") else "无(未启动)")
     )
+
+
+def _require_vdesk():
+    """是否强制必须走 vdesk：环境变量 MWCE_REQUIRE_VDESK（1/0）> config.local.json 的 "vdesk" > False。"""
+    try:
+        from mwce_config import require_vdesk
+        return bool(require_vdesk())
+    except Exception:
+        return os.environ.get("MWCE_REQUIRE_VDESK") == "1"
+
+
+def _ensure_actlog_viewer():
+    """config.local.json "show_actlog": true → 自动拉起置顶日志悬浮窗（已有实例就不重复开，不抢焦点）。"""
+    if os.environ.get("MWCE_NO_VIEWER") == "1":
+        return
+    try:
+        from mwce_config import show_actlog
+        if not show_actlog():
+            return
+    except Exception:
+        return
+    try:
+        import ctypes
+        h = ctypes.windll.kernel32.OpenMutexW(0x00100000, False, "Local\\Doubao_ActLogViewer")
+        if h:
+            ctypes.windll.kernel32.CloseHandle(h)
+            return
+    except Exception:
+        pass
+    ps1 = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "actlog_viewer.ps1"))
+    if not os.path.exists(ps1):
+        return
+    try:
+        flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
+        subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1],
+                         cwd=os.path.dirname(ps1), creationflags=flags,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
 
 
 def _vdesk_forward_world(argv):
@@ -3454,13 +3493,14 @@ async def main(argv):
     if si and si.get("downgraded"):
         sys.stderr.write(session_warning_text(si) + "\n")
         sys.stderr.flush()
-        if os.environ.get("MWCE_REQUIRE_VDESK") == "1":
+        if _require_vdesk():
             out = {"ok": False,
-                   "error": "MWCE_REQUIRE_VDESK=1：拒绝在 Console 会话直接操作游戏 —— 请先修好 vdesk（vdesk.py status → start）",
+                   "error": "已启用「必须走 vdesk」（MWCE_REQUIRE_VDESK=1 或 config.local.json \"vdesk\": true）：拒绝在 Console 会话直接操作游戏 —— 请先修好 vdesk（vdesk.py status → start）",
                    "session": si.get("session"), "vdesk": False, "game_sessions": si.get("game_sessions")}
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 1
 
+    _ensure_actlog_viewer()
     t0 = time.time()
     try:
         from actlog import log as _actlog

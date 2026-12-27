@@ -1475,3 +1475,46 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - **mwctl 的 stderr 有会话降级警告**：`_mwctl()` 在 rc==0 时只取 stdout，否则步骤说明里全是警告噪声。
 - **`modgen ui list` 里「新建UI2」有 36 节点**：说明 ui_project 索引在 playtest 后恢复正常；但 `ui list` 的 `script_components` 按 id 前缀配（`c<uiid 数字段>`）配不上时走 `ui-script get` 的 code-ref 匹配兜底。
 - **vdesk 子会话登录失败后 4625 只有 `proc=User32 logontype=2 ip=127.0.0.1`**：读事件要 namespace-agnostic（`tag.rsplit("}",1)[-1]`），不同系统 Event XML 带不带 ns 不一样。
+
+
+---
+
+## ㉑ Windows 安装/卸载向导 + vdesk 显式密码（DPAPI）+ 新配置字段（2026-12-27）
+
+### 目标与定稿口径（用户逐条确认）
+
+- 交付 **Inno Setup 向导 exe**（`dist\MWCE-Setup-1.0.0.exe`）：下载 → 向导 → 一次配好基础环境 → 可卸载且「我们产出的本地文件」全删 / 由用户勾选保留哪些。
+- 向导页要点：迷你世界目录（自动探测预填）；是否走虚拟桌面（vdesk）；是否自动弹置顶日志（showlog）；Windows 密码（可选、**本地 DPAPI 当前用户加密保存、不联网不上传**，无密码电脑尽量免设）；Python 二选一（用本机已有 / 安装程序自动装）+ 跳过。
+- 默认装到 `%LOCALAPPDATA%\Programs\MWCE`（per-user 可写：`modgen` 运行时会写 `config.local.json`、`modgen\logs\`）；`PrivilegesRequired=admin`（SYSTEM 计划任务 / 装 Python / 改 `LimitBlankPasswordUse`）。
+- Inno 官方安装目录 `Languages\` **不带 ChineseSimplified.isl**；raw.githubusercontent / jsdelivr / ghfast 在本机都连不上（SSL 失败或 DNS 解析失败），最终走 **GitHub API contents 端点**（base64）从社区翻译仓库 `kira-96/Inno-Setup-Chinese-Simplified-Translation` 下载（`; *** Inno Setup version 6.5.0+ Chinese Simplified messages ***`，21 KB）放进 `installer\ChineseSimplified.isl`。
+
+### vdesk 显式密码链路（已实测）
+
+- 根因：子会话靠 RDP ActiveX `ConnectToChildSession=true` → Windows 官方机制「自动用当前 console 登录会话凭据回环登录」；主桌面 PIN / Windows Hello 登录时密码不缓存 → 4625 `0xc000006a`。
+- `child_session_host.cs`：dump `mstscax.dll` typelib 确认 `IMsTscNonScriptable`（IID `C1E6743A-41C1-4A74-832A-0DD06C1C7A0E`，10 个 vtable slot，slot0=`put_ClearTextPassword(BSTR)`）→ 新增 `[ComImport]` 接口 + 10 个占位方法；读环境变量 `MWCE_VDESK_USER` / `MWCE_VDESK_PASSWORD`，设置 `UserName`/`Domain`（按 `\` 拆）并 `put_ClearTextPassword`；日志只记 `hr` 与长度不记密码；`=== start ... cred=explicit|sso`。
+- 坑：`ClearTextPassword` **不在 IDispatch 上** → `InvokeMember("ClearTextPassword")` 报 `DISP_E_UNKNOWNNAME 0x80020006`；`SetProperty|PutDispProperty` 混用报 `0x80070057`。只能 ComImport vtable 直调。
+- `tools/vdesk/vdesk.py`：ctypes `CryptProtectData/CryptUnprotectData`（DPAPI CurrentUser）封装；`_load_cfg()/​_save_cfg()`；`verify_logon()`（`LogonUserW`，错密码 err=1326）；`saved_credentials()` 优先级 **env `MWCE_VDESK_PASSWORD` > `vdesk_password_dpapi`（base64 解密）> `vdesk_blank_password`**；`cmd_start` 用 `Popen(..., env=env)` 传凭据；`status` 输出「凭据」行；新增 `set-password [--user] [--stdin] [--force] [--clear]`。
+- 实测结果：`MWCE_VDESK_PASSWORD=wrong-...` → `put_ClearTextPassword hr=0` 但子会话 4625（证明显式密码确实被用）；正确密码 → `vdesk ready`；`set-password --stdin` → LogonUser 校验 → DPAPI 写 `config.local.json`；**去掉环境变量、只靠 DPAPI 字段** `vdesk.py start` → `凭据：DPAPI 加密保存的密码(...)` → `vdesk ready: session=5 host_pid=... agent_pid=...`，host 日志 `cred=explicit` + `put_ClearTextPassword hr=0x00000000 len=4`。
+- 「免密码电脑」口径（诚实）：空密码账户同样会被 Windows 策略 `LimitBlankPasswordUse=1` 挡（**未实测空密码路径**，标实验性）；安装器提供 `blankpwd` 任务（设 `LimitBlankPasswordUse=0`，需管理员，有风险提示），否则建议给 Windows 设密码 + `vdesk.py set-password`。
+
+### 新配置字段（`modgen/mwce_config.py`）
+
+- `vdesk`：是否必须走虚拟桌面 —— `require_vdesk()`：env `MWCE_REQUIRE_VDESK` 优先，其次 config `vdesk`，默认 False。`modgen.py` / `scripts/mwctl.py` 的 `_require_vdesk()` 都改走它。
+- `show_actlog`：modgen 运行时是否自动拉起置顶日志窗 —— `show_actlog()`：env `MWCE_SHOW_ACTLOG` 优先；`modgen.py` 新增 `_ensure_actlog_viewer()`：`OpenMutexW("Local\\Doubao_ActLogViewer")` 判单实例 → `subprocess.Popen([powershell.exe, -NoProfile, -ExecutionPolicy Bypass, -WindowStyle Hidden, -File tools\actlog_viewer.ps1])`。
+- `config.example.json` 同步新增：`vdesk` / `show_actlog` / `vdesk_user` / `vdesk_password_dpapi` / `vdesk_blank_password` 及 `_说明`。
+
+### 安装器文件
+
+- `installer\mwce.iss`：`AppId={{6C1F7D2A-9B54-4E0F-A3E1-2D7C8B9A6F10}`；`DefaultDirName={localappdata}\Programs\MWCE`；`OutputDir=..\dist`；`OutputBaseFilename=MWCE-Setup-{#MyAppVersion}`；`lzma2/max` + `SolidCompression`；语言 `ChineseSimplified.isl`；`[Files]` = `build\stage\*` + `install_config.ps1`/`detect_gamedir.ps1` 到 `{tmp}` `dontcopy` + `uninstall_cleanup.ps1` 到 `{app}\installer`（**卸载阶段不能用 `ExtractTemporaryFile`**，会抛「Cannot call ExtractTemporaryFile function during Uninstall」→ 只能安装时随 [Files] 装进去）；任务：`vdesk`/`showlog`（checkedonce）、`blankpwd`（unchecked）、`desktopicon`（checkedonce）、`startupicon`（unchecked）。
+- 向导 `[Code]`：`GameDirPage`（`TInputDirWizardPage`，默认值来自 `detect_gamedir.ps1` 写 UTF-8 BOM 文件 → Inno 用 `LoadStringsFromFile` 读：**`LoadStringFromFile` 到 `AnsiString` 会把中文路径读成乱码**）；`OwidPage`（`TInputQueryPage`，列出 `%APPDATA%\miniworddata*\data\w<数字>`；注意 `TInputQueryPage` 没有 `SubCaption` 属性，副标题要在 `CreateInputQueryPage` 构造时传）；`PythonPage`（`CreateInputOptionPage(..., True, False)` 6 参）；`PwdPage`（两个密码框）。`NextButtonClick` 校验（目录存在 / 含 exe 否则询问；owid 纯数字；两次密码一致；`WizardSilent()` 时直接放行）；`CurStepChanged(ssPostInstall)`：把密码写 `{tmp}\mwce_setup_pwd.txt`（**不走环境变量**）→ 调 `powershell -File install_config.ps1 -AppDir {...} -GameDir ... -Owid ... -Vdesk -ShowLog -PythonMode auto|install|skip -PasswordMode user|blank|skip -AllowBlank -PasswordFile ... -ResultFile {app}\install_result.txt` → 读结果弹窗。**静默安装时 `MsgBox` 会阻塞**（`/SUPPRESSMSGBOXES` 不压普通 `MsgBox`）→ 全部换 `SuppressibleMsgBox(..., 默认按钮)`。
+- `installer\install_config.ps1`：写/合并 `config.local.json`；token 占位符 → 随机 32hex 写 `third_party\mwrc-main\config.json` 并同步 `inject\mwrc_connect.json` + `%USERPROFILE%\mwrc_inject\mwrc_connect.json`（`script` 写绝对路径）；拷 `inject\{InjectorAPC.exe,MwrcLoader_mm.dll,inject.lua}` 到 `%USERPROFILE%\mwrc_inject`；密码 `LogonUserW` 校验 + `ProtectedData.Protect(CurrentUser)` → `vdesk_password_dpapi`；`blank` 模式可选改 `LimitBlankPasswordUse=0`；Python 探测（`MWCE_SETUP_PYTHON` → 注册表 PythonCore → `py -0p` → PATH，限 3.11~3.13 排除 WindowsApps）→ 缺则 `Install-Python313`（winget machine scope → 华为云镜像 / python.org 静默 `InstallAllUsers=1 PrependPath=1`）；建 `.venv` + `pip install -e mwrc-main -e miniworld-mcp-main pillow`；验证用 `importlib.metadata.version('miniworld-mcp')`（**miniworld-mcp 是 mwrc 的 Lua 插件包（`src/lua/*.lua`），Python 里没有 `miniworld_mcp` 模块**，`import miniworld_mcp` 必失败）。
+- `installer\uninstall_cleanup.ps1`：WinForms 勾选窗 4 项（默认全勾）① 配置与日志 ② 注入文件/临时/计划任务 ③ 豆包 Skill 目录（`.user_skills\{miniworld-ce,mini-world-console}` + `.skills\`）④ 快捷方式/开机自启（`MWCE*.lnk`、`AI 操作日志*.lnk`）；参数 `-Silent`（不弹窗全删，卸载器 `UninstallSilent()` 时传）/ `-Keep config,inject,skills,shortcuts`（调试）；**总是先删** `.venv` 与 `__pycache__`；② **只删 `%USERPROFILE%\mwrc_inject` 里 MWCE 写入的 4 个文件（目录空了才删目录，里面其它文件不动）**；退出码 0=全删 / 3=有保留 / 2=取消。卸载器 `InitializeUninstall()` 传 `-Silent`（静默时）；`CurUninstallStepChanged(usPostUninstall)`：没保留项就 `DelTree({app})` 整棵删。
+- `installer\detect_gamedir.ps1`：探测迷你世界目录（运行中进程 `MiniGameApp/MicroMiniNew/miniworldLauncher` → 卸载注册表）写 UTF-8 BOM。
+- `installer\build.ps1`：`*.ps1`/`mwce.iss` 转 UTF-8 BOM → PS 5.1 语法解析器自检 → `robocopy` stage 到 `installer\build\stage`（排除 `.git/dist/installer/build/decrypted/venv/.venv/__pycache__/logs/node_modules`、`config.local.json/*.pyc/*.log`）→ 安全检查（stage 里有 `config.local.json` 或 `vdesk_password_dpapi` 密文就拒绝打包）→ `ISCC /DMyAppVersion=... /O<repo>\dist` → 打印大小/SHA256。`.gitignore` 加 `dist/`、`installer/build/`。
+
+### 实测（2026-12-27）
+
+- 构建：ISCC 6.7.3 编译成功，`dist\MWCE-Setup-1.0.0.exe` ≈ 2.96 MB（425 个 stage 文件）。
+- 静默安装到临时目录：`MWCE-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=<temp> /NOICONS /TASKS="vdesk,showlog"` → exit 0（首次 70 s，含 venv+pip；二次覆盖安装 18.5–30 s 复用 venv）；`install_result.txt`：`game_dir`（中文路径正确无乱码）OK、`vdesk=True`、`show_actlog=True`、token 随机生成并同步三处、注入目录就绪、pip 成功、`venv 依赖验证通过（ok 3.2.0 2.0.1）`。空密码 LogonUser 1326 → 只 WARN 不失败。
+- 静默卸载：`unins000.exe /VERYSILENT` → exit 0（4.6 s）：安装目录整棵没了、`%USERPROFILE%\mwrc_inject` 4 文件删掉（其它文件保留）、两个 Skill 目录删掉、`%TEMP%\mwce_vdesk` 删掉。测试后已把备份的 4 个注入文件与原 Skill 目录恢复回原状态。
+- 坑记录：① Inno「PrivilegesRequired=admin 但用了 localappdata/userstartup」只是 Warning；② Inno Pascal 无 `faDirectory` 常量（`TFindRec.Attributes` 判目录用 `and $10`）；③ `FindFirst(FileName, FindRec)` 只有 2 参；④ `CreateInputOptionPage` 必须 6 参；⑤ 静默安装 `NextButtonClick` 仍会被调用 → 用 `WizardSilent()` 放行 + `SuppressibleMsgBox`；⑥ 中文 `-GameDir` 传给 `install_config.ps1` 经 `Exec` 的 Unicode 命令行无问题。

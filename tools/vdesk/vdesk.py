@@ -20,6 +20,14 @@
     python tools/vdesk/vdesk.py state              # 子会话内 光标 + 前台窗口
     python tools/vdesk/vdesk.py exec "<命令行>" [--cwd DIR]   # 在子会话里起任意进程（SYSTEM 任务投递）
     python tools/vdesk/vdesk.py kill-session       # 注销占着子会话槽位的外部会话（如豆包的）
+    python tools/vdesk/vdesk.py set-password       # 保存 Windows 密码（DPAPI 当前用户加密进 config.local.json；不联网）
+    python tools/vdesk/vdesk.py set-password --clear
+
+凭据（vdesk 怎么登录子会话）：
+  · 默认走「当前 console 登录会话的 SSO」——用 PIN/Windows Hello 登录的 console 会 4625（密码没缓存），别用 PIN。
+  · 配了密码（set-password 或安装向导里填；config.local.json 的 vdesk_password_dpapi = Windows DPAPI 密文，
+    只有本机当前 Windows 用户能解密，程序不上传任何网络）→ 启动子会话宿主时通过环境变量交给 RDP 控件
+    （UserName + ClearTextPassword），不依赖 console 是密码还是 PIN 登录。
 
 依赖：管理员权限（schtasks 建 SYSTEM 任务、WTSLogoffSession）。全部产物落在 %TEMP%\\mwce_vdesk\\。
 """
@@ -241,6 +249,131 @@ def is_admin() -> bool:
         return False
 
 
+# ---- 本机配置 / Windows DPAPI 密码（只在本机加密保存，绝不上传） ----
+
+def _config_path():
+    return os.path.normpath(os.path.join(HERE, "..", "..", "config.local.json"))
+
+
+def _load_cfg():
+    """读 <PKG>/config.local.json（复用 modgen/mwce_config.py；读不到返回 {}）。"""
+    try:
+        p = os.path.normpath(os.path.join(HERE, "..", "..", "modgen"))
+        if p not in sys.path:
+            sys.path.insert(0, p)
+        import mwce_config
+        return mwce_config.load_local_config()
+    except Exception:
+        return {}
+
+
+def _save_cfg(cfg):
+    path = _config_path()
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_ulong), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+_crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+_k32_local = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32_local.LocalFree.argtypes = [ctypes.c_void_p]
+_k32_local.LocalFree.restype = ctypes.c_void_p
+_crypt32.CryptProtectData.argtypes = [ctypes.POINTER(_DATA_BLOB), ctypes.c_wchar_p, ctypes.POINTER(_DATA_BLOB),
+                                      ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_DATA_BLOB)]
+_crypt32.CryptProtectData.restype = ctypes.c_int
+_crypt32.CryptUnprotectData.argtypes = [ctypes.POINTER(_DATA_BLOB), ctypes.c_void_p, ctypes.POINTER(_DATA_BLOB),
+                                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_DATA_BLOB)]
+_crypt32.CryptUnprotectData.restype = ctypes.c_int
+
+
+def dpapi_protect(data: bytes) -> bytes:
+    """CryptProtectData（CurrentUser 范围）：只有本机当前 Windows 用户能解密。"""
+    if not data:
+        raise ValueError("dpapi_protect: 空数据")
+    buf = ctypes.create_string_buffer(data, len(data))
+    inb = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    outb = _DATA_BLOB()
+    if not _crypt32.CryptProtectData(ctypes.byref(inb), "MWCE vdesk password", None, None, None, 0x01, ctypes.byref(outb)):
+        raise OSError("CryptProtectData 失败 err=%s" % ctypes.get_last_error())
+    try:
+        return ctypes.string_at(outb.pbData, outb.cbData)
+    finally:
+        _k32_local.LocalFree(outb.pbData)
+
+
+def dpapi_unprotect(blob: bytes) -> bytes:
+    """CryptUnprotectData（CurrentUser 范围）。"""
+    if not blob:
+        raise ValueError("dpapi_unprotect: 空数据")
+    buf = ctypes.create_string_buffer(blob, len(blob))
+    inb = _DATA_BLOB(len(blob), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    outb = _DATA_BLOB()
+    if not _crypt32.CryptUnprotectData(ctypes.byref(inb), None, None, None, None, 0x01, ctypes.byref(outb)):
+        raise OSError("CryptUnprotectData 失败 err=%s" % ctypes.get_last_error())
+    try:
+        return ctypes.string_at(outb.pbData, outb.cbData)
+    finally:
+        _k32_local.LocalFree(outb.pbData)
+
+
+def _default_user():
+    dom = (os.environ.get("USERDOMAIN") or "").strip()
+    usr = (os.environ.get("USERNAME") or "").strip()
+    return (dom + "\\" + usr) if dom else usr
+
+
+def saved_credentials():
+    """(user, password, source)：能拿到显式凭据就返回，否则 (None, None, '')。
+
+    优先级：环境变量 MWCE_VDESK_PASSWORD（明文，仅测试/临时用）
+            > config.local.json 的 vdesk_password_dpapi（DPAPI 密文，解密）
+            > config.local.json 的 vdesk_blank_password=true（显式空密码，实验性）
+    user：环境变量 MWCE_VDESK_USER > config vdesk_user > %USERDOMAIN%\\%USERNAME%。
+    密码只在本机内存/环境变量里出现，不写日志、不发任何网络请求。
+    """
+    cfg = _load_cfg()
+    user = (os.environ.get("MWCE_VDESK_USER") or "").strip() or str(cfg.get("vdesk_user") or "").strip() or _default_user()
+    pw_env = os.environ.get("MWCE_VDESK_PASSWORD")
+    if pw_env is not None:
+        return user, pw_env, "环境变量 MWCE_VDESK_PASSWORD"
+    blob = str(cfg.get("vdesk_password_dpapi") or "").strip()
+    if blob:
+        try:
+            import base64
+            pw = dpapi_unprotect(base64.b64decode(blob)).decode("utf-8")
+            return user, pw, "DPAPI 加密保存的密码"
+        except Exception as e:
+            print("[vdesk] 注意：config.local.json 的 vdesk_password_dpapi 解不开（换了 Windows 用户/账户？）：%s" % e)
+    if cfg.get("vdesk_blank_password") in (True, "true", "1", 1):
+        return user, "", "空密码（实验性）"
+    return None, None, ""
+
+
+_adv = ctypes.WinDLL("advapi32", use_last_error=True)
+_adv.LogonUserW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                            ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+_adv.LogonUserW.restype = ctypes.c_int
+
+
+def verify_logon(user: str, password: str):
+    """LogonUserW(LOGON32_LOGON_INTERACTIVE) 验证用户名+密码；返回 (ok, winerr)。"""
+    dom, usr = None, (user or "").replace("/", "\\")
+    if "\\" in usr:
+        dom, usr = usr.split("\\", 1)
+    tok = ctypes.c_void_p()
+    ok = _adv.LogonUserW(usr, dom, password, 2, 0, ctypes.byref(tok))
+    err = ctypes.get_last_error()
+    if tok:
+        _k32.CloseHandle(tok)
+    return bool(ok), err
+
+
 def run(args, timeout=60, cwd=None):
     return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
                           timeout=timeout, cwd=cwd)
@@ -420,7 +553,16 @@ def cmd_start(a):
             raise SystemExit("已有子会话 %d 被占用（可能是豆包等别的虚拟桌面）。先执行: python vdesk.py kill-session" % cs)
         baseline = set(wts_sessions().keys())
         flags = [] if a.visible else ["-hidden"]
-        p = subprocess.Popen([HOST_EXE] + flags, cwd=BIN)
+        env = os.environ.copy()
+        cred_user, cred_pw, cred_src = saved_credentials()
+        used_pw = cred_pw is not None
+        if used_pw:
+            env["MWCE_VDESK_USER"] = cred_user or ""
+            env["MWCE_VDESK_PASSWORD"] = cred_pw
+            print("凭据：%s（user=%s；只在本机内存/环境变量里使用，不联网）" % (cred_src, cred_user))
+        else:
+            print("凭据：未保存 Windows 密码 → 走当前登录会话 SSO（console 若是 PIN 登录会 4625；可 vdesk.py set-password）")
+        p = subprocess.Popen([HOST_EXE] + flags, cwd=BIN, env=env)
         t0 = time.time()
         cs = 0
         while time.time() - t0 < 30:
@@ -479,8 +621,12 @@ def cmd_start(a):
             tail = _launcher_tail()
             if tail:
                 msg.append("launcher.log 末尾：\n  " + "\n  ".join(tail))
-            msg.append("提示：子会话自动登录复用你当前登录会话的凭据 —— 如果这次开机是用 PIN/Windows Hello 登录的 console，"
-                       "请改成用账户密码登录（锁屏界面选「密码」/ 注销重登）后再试。")
+            if used_pw:
+                msg.append("提示：本次已用显式密码登录（来源：%s），仍失败 —— 密码可能改过了（重新运行 vdesk.py set-password），"
+                           "或用户名不对（vdesk.py set-password --user 电脑名\\用户名；当前=%s）。" % (cred_src, cred_user))
+            else:
+                msg.append("提示：没有保存 Windows 密码。子会话自动登录依赖当前 console 登录会话的凭据 —— 如果这次开机是用 PIN/Windows Hello "
+                           "登录的 console，请改密码登录，或运行 vdesk.py set-password（DPAPI 本地加密保存，不联网）后再试。")
             msg.append("已清理：" + "；".join(notes))
             raise RuntimeError("\n".join(msg))
     print("vdesk ready: session=%d host_pid=%s agent_pid=%s" % (cs, st.get("host_pid"), aj.get("pid")))
@@ -503,6 +649,20 @@ def cmd_status(a):
     print("agent.json           : %s" % (aj or "-"))
     if aj:
         print("agent alive          : %s" % proc_alive(aj.get("pid")))
+    cfg = _load_cfg()
+    if os.environ.get("MWCE_VDESK_PASSWORD") is not None:
+        print("凭据                 : 环境变量 MWCE_VDESK_PASSWORD（明文）")
+    elif str(cfg.get("vdesk_password_dpapi") or "").strip():
+        try:
+            import base64
+            dpapi_unprotect(base64.b64decode(cfg["vdesk_password_dpapi"]))
+            print("凭据                 : 已保存（DPAPI 当前用户加密，user=%s）" % (cfg.get("vdesk_user") or _default_user()))
+        except Exception as e:
+            print("凭据                 : vdesk_password_dpapi 解不开（%s）→ 重新 vdesk.py set-password" % e)
+    elif cfg.get("vdesk_blank_password") in (True, "true", "1", 1):
+        print("凭据                 : 空密码（实验性；需允许空密码回环登录）")
+    else:
+        print("凭据                 : 未保存（走 console 会话 SSO；PIN 登录会失败 → vdesk.py set-password）")
     if cs and agent_alive():
         try:
             print("state                : " + send("state", 3))
@@ -549,6 +709,48 @@ def cmd_kill_session(a):
         print("会话 %d 不存在（WTSEnumerateSessions 里没有）→ 无法注销" % cs)
         return
     print("logoff %d -> %s" % (cs, logoff(cs)))
+
+
+def cmd_set_password(a):
+    """保存 / 清除 Windows 密码（DPAPI 当前用户加密 → config.local.json；不联网不上传）。"""
+    cfg = _load_cfg()
+    cfg_path = _config_path()
+    if a.clear:
+        cfg.pop("vdesk_password_dpapi", None)
+        cfg.pop("vdesk_blank_password", None)
+        _save_cfg(cfg)
+        print("已清除保存的 vdesk 密码（%s）" % cfg_path)
+        return 0
+    user = (a.user or "").strip() or str(cfg.get("vdesk_user") or "").strip() or _default_user()
+    if a.stdin or not sys.stdin.isatty():
+        pw = sys.stdin.readline().rstrip("\r\n")
+    else:
+        try:
+            import getpass
+            pw = getpass.getpass("Windows 密码（%s，输入不回显）: " % user)
+        except Exception as e:
+            print("读密码失败：%s（可用 --stdin 从标准输入传一行）" % e)
+            return 1
+    ok, err = verify_logon(user, pw)
+    if not ok and not a.force:
+        why = "用户名或密码错误" if err == 1326 else ("Win32 错误 %s" % err)
+        print("校验失败（LogonUser）：%s —— 没有保存。确认是当前 Windows 账户的登录密码（不是 PIN）；"
+              "账户名不对可加 --user 电脑名\\用户名；确实要强行保存加 --force。" % why)
+        return 1
+    if not ok and a.force:
+        print("警告：LogonUser 校验失败（err=%s），按 --force 仍然保存。" % err)
+    if pw == "":
+        cfg["vdesk_blank_password"] = True
+        cfg.pop("vdesk_password_dpapi", None)
+        print("已保存：显式空密码模式（只适用于没有密码的本机账户；免密码登录依赖系统允许空密码回环登录，属实验性）。")
+    else:
+        import base64
+        cfg["vdesk_user"] = user
+        cfg["vdesk_password_dpapi"] = base64.b64encode(dpapi_protect(pw.encode("utf-8"))).decode("ascii")
+        cfg.pop("vdesk_blank_password", None)
+        print("已保存：DPAPI（当前 Windows 用户）加密进 %s —— 只有本机这个 Windows 用户能解密；不联网、不上传。" % cfg_path)
+    _save_cfg(cfg)
+    return 0
 
 
 def _vk(s: str) -> str:
@@ -772,6 +974,13 @@ def main(argv=None):
     s = sub.add_parser("kill-session")
     s.add_argument("sid", nargs="?", type=int, default=0)
     s.set_defaults(fn=cmd_kill_session)
+
+    s = sub.add_parser("set-password", help="保存 Windows 密码（DPAPI 本地加密进 config.local.json，不联网）")
+    s.add_argument("--user", default=None, help="账户名，默认 当前 域\\用户名；也可写 电脑名\\用户名")
+    s.add_argument("--stdin", action="store_true", help="从标准输入读一行密码")
+    s.add_argument("--force", action="store_true", help="跳过 LogonUser 校验强行保存")
+    s.add_argument("--clear", action="store_true", help="清除已保存的密码")
+    s.set_defaults(fn=cmd_set_password)
 
     s = sub.add_parser("shot"); s.add_argument("out", nargs="?", default=None); s.set_defaults(fn=cmd_shot)
 

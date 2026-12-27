@@ -87,3 +87,33 @@ def minidive_py(root=None):
         return Path(v)
     root = root or minidive_root()
     return (Path(root) / ".venv" / "Scripts" / "python.exe") if root else None
+
+
+def _truthy(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on", "y", "是")
+    return False
+
+
+def require_vdesk():
+    """是否强制要求 vdesk（没走虚拟桌面就拒绝在 Console 会话操作游戏）。
+
+    优先级：环境变量 MWCE_REQUIRE_VDESK（1/0，空=未设）> config.local.json 的 "vdesk" 布尔值 > False。
+    安装向导勾了「在虚拟桌面（vdesk）里开发模组」会把 "vdesk": true 写进 config.local.json。
+    """
+    env = (os.environ.get("MWCE_REQUIRE_VDESK") or "").strip()
+    if env != "":
+        return env == "1"
+    return _truthy(load_local_config().get("vdesk"))
+
+
+def show_actlog():
+    """config.local.json 的 "show_actlog": true → modgen 启动时自动拉起置顶日志悬浮窗（已在跑就不重复开）。"""
+    env = (os.environ.get("MWCE_SHOW_ACTLOG") or "").strip()
+    if env != "":
+        return env == "1"
+    return _truthy(load_local_config().get("show_actlog"))

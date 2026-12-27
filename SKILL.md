@@ -38,14 +38,19 @@ description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1
 | 迷你世界启动器目录 | `MWCE_GAME_DIR` | `game_dir` | 里面要有 `MicroMiniNew.exe`（`mwctl launch` / 进 vdesk 起游戏用） |
 | minidive 根目录 | `MINIDIVE_ROOT` | `minidive_root` | 里面要有 `server.py`（只有 `modgen world …` 子命令用） |
 | minidive 的 python（可选） | `MINIDIVE_PY` | `minidive_py` | 缺省 `<minidive_root>\.venv\Scripts\python.exe` |
+| 必须走虚拟桌面 | `MWCE_REQUIRE_VDESK` | `vdesk`（bool，默认 `false`） | `true` = 游戏不在 vdesk 子会话时 `modgen`/`mwctl` 直接拒绝执行（环境变量优先） |
+| modgen 自动弹出置顶日志窗 | `MWCE_SHOW_ACTLOG` | `show_actlog`（bool，默认 `false`） | `true` = `modgen.py` 启动时自动拉起 `tools\actlog_viewer.ps1`（互斥体单实例） |
+| 虚拟桌面账户 / 加密密码 | `MWCE_VDESK_USER` / `MWCE_VDESK_PASSWORD`（临时） | `vdesk_user` / `vdesk_password_dpapi` / `vdesk_blank_password` | 一般 **不要手改**：用 `python <PKG>\tools\vdesk\vdesk.py set-password`（DPAPI 当前用户加密，只在本机、不上传）；优先级 环境变量 > DPAPI 字段 > 空密码模式 |
 | 注入目录 | — | — | `mwrc\start.ps1 -InjectDir <目录>`，默认 `%USERPROFILE%\mwrc_inject` |
 
 ```powershell
 Copy-Item <PKG>\config.example.json <PKG>\config.local.json
-notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root（用不到的留空/删掉）
+notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vdesk / show_actlog（用不到的留空/删掉）
 ```
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
+
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.0.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -236,10 +241,14 @@ python <PKG>\scripts\mwctl.py click X Y --allow-captured  # 确实要在捕获�
 
 ```powershell
 python <PKG>\tools\vdesk\vdesk.py start        # 开：起子会话宿主(-hidden) → 拿 session id → SYSTEM 任务投递常驻 agent（首次等 ~25s）
-python <PKG>\tools\vdesk\vdesk.py status|stop  # 看状态 / 关（退 agent → 杀宿主 → 注销子会话）
+python <PKG>\tools\vdesk\vdesk.py status|stop  # 看状态 / 关（退 agent → 杀宿主 → 注销子会话）；status 会显示「凭据」来源
 python <PKG>\tools\vdesk\vdesk.py exec '"<游戏目录>\MicroMiniNew.exe"' --cwd '<游戏目录>'
 python <PKG>\tools\vdesk\vdesk.py shot out.png | click X Y | key 0D | fg 迷你世界 | list | state
+python <PKG>\tools\vdesk\vdesk.py set-password # [--stdin|--user X|--force|--clear] 交互输入 → LogonUserW 校验 → DPAPI 当前用户加密写 config.local.json
 ```
+
+- **虚拟桌面要 Windows 密码（2026-12-27 ㉑ 节）**：主桌面用 **PIN / Windows Hello** 登录时，子会话 loopback 自动登录会 4625（`0xc000006a`）——`child_session_host.cs` 通过 `IMsTscNonScriptable::put_ClearTextPassword` 显式传密码即可解决。密码用 **DPAPI（CurrentUser）** 加密存 `config.local.json` 的 `vdesk_password_dpapi`（只在本机、不上传、别的用户/电脑解不开）。让用户跑 `vdesk.py set-password`（或安装向导的密码页）填一次即可；`status` 的「凭据」行显示：`DPAPI 加密保存的密码` / `空密码模式` / `未保存`。优先级：`MWCE_VDESK_PASSWORD`（临时）> DPAPI 字段 > `vdesk_blank_password`。
+- **空密码电脑**：Windows 默认 `LimitBlankPasswordUse=1` 会挡空密码回环登录（未实测，实验性）→ 安装向导任务 `blankpwd` 可改 `0`，或建议设 Windows 密码再 `set-password`。
 
 - **开着 vdesk 时 `mwctl.py` 所有命令自动改道进子会话**（`_vdesk_forward`：`%TEMP%\mwce_vdesk\state.json` 在 + 当前不在子会话 → 整条命令交给 vdesk.py 在子会话里跑）→ **照旧调 mwctl 即可**，点击/按键/截图都发生在子会话，用户光标/前台纹丝不动。关改道：`MWCE_NO_VDESK=1`
 - **开着 vdesk 时 `modgen.py world …`（minidive 通道）也自动改道进子会话**（`_vdesk_forward_world` → `vdesk.py run`）。原因：minidive 的共享内存/互斥体是 `Local\`（按会话隔离）+ `EnumWindows` 找窗口只枚举本会话 → MCP/keeper 必须和游戏在同一个会话里。**其它 modgen 子命令（state/run/trigger/ui/prefab/…走 11460 MCP 的）不用改道，照旧在 session 1 跑。**

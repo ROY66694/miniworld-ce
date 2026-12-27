@@ -34,6 +34,55 @@
 - Python 3.11 ~ 3.13（建 venv 用）
 - 可选：`minidive3.0mcp`（只有 `modgen.py world …` 子命令需要；路径在 `config.local.json` 的 `minidive_root` 或环境变量 `MINIDIVE_ROOT` 里配，见下方「配置」）
 
+## 一键安装（Windows 安装包 `MWCE-Setup-1.0.0.exe`）
+
+装好环境最省事的方式：拿 `MWCE-Setup-1.0.0.exe`（发行版或仓库 `dist\`；自己从源码打见文末「构建安装包」），双击按向导走。
+
+1. **安装目录**：默认 `%LOCALAPPDATA%\Programs\MWCE`（per-user 可写 —— modgen 运行时要在这里写 `config.local.json`、`modgen\logs\`）。需要管理员权限（写 SYSTEM 计划任务、装 Python、改空密码策略要用）。
+2. **迷你世界目录**：向导自动探测（运行中的游戏进程 / 卸载注册表）并预填，可改、可留空（之后在 `config.local.json` 的 `"game_dir"` 改）。
+3. **世界 ID（owid）**：向导会列出 `%APPDATA%\miniworddata*\data\w<数字>` 里检测到的存档目录供参考；可留空。
+4. **Python 环境**（三选一）：① 用本机已有 Python 3.11~3.13（没找到就自动装 3.13）② 安装程序直接自动装 Python 3.13（winget → 官方安装包静默 `InstallAllUsers=1`）③ 跳过（自己按下面「在新机器上安装（恢复 venv）」手动建）。选好会自动建 `third_party\mwrc-main\.venv` 并 `pip install -e mwrc-main -e miniworld-mcp-main pillow`。
+5. **Windows 账户密码（可选）**：只用于「虚拟桌面」子会话自动登录。本地 `LogonUserW` 校验一次，然后用 **Windows DPAPI（当前用户）** 加密写入 `config.local.json` 的 `vdesk_password_dpapi` —— 只在本机、只有当前 Windows 用户能解密，**不联网、不上传**。不想填可留空，之后 `tools\vdesk\vdesk.py set-password` 随时补。
+6. **任务页**：
+   - `vdesk`（默认勾）：模组开发走虚拟桌面（`config.local.json` 的 `"vdesk": true`，后台子会话注入，不抢主桌面鼠标键盘焦点）
+   - `showlog`（默认勾）：modgen 运行时自动弹出「AI 操作日志」置顶悬浮窗（`"show_actlog": true`）
+   - `blankpwd`（默认不勾，**仅无密码电脑**）：允许空密码账户用于虚拟桌面自动登录 —— 把 `HKLM\SYSTEM\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse` 设为 `0`（实验性、有安全风险、需要管理员；卸载不会自动改回）
+   - 桌面快捷方式「MWCE 操作日志」/ 开机自启日志窗
+7. 安装末尾自动运行 `installer\install_config.ps1`：写 `config.local.json` → 随机生成 mwrc token（替换占位符 `CHANGE_ME_MWRC_TOKEN`）并同步 `inject\mwrc_connect.json` 与 `%USERPROFILE%\mwrc_inject\mwrc_connect.json` → 把 `InjectorAPC.exe / MwrcLoader_mm.dll / inject.lua / mwrc_connect.json` 放进 `%USERPROFILE%\mwrc_inject` → 建 venv 装依赖并验证 → 结果写到 `<安装目录>\install_result.txt` 并弹窗摘要（有 `[WARN]` 也不影响已完成的项，可按提示补）。
+
+静默安装（脚本 / 批量）：`MWCE-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<目录>" /TASKS="vdesk,showlog"`。
+
+### 卸载
+
+控制面板 → 应用 → MWCE → 卸载，或开始菜单「卸载 MWCE」。卸载前会弹窗，**逐项勾选要删的数据**（默认全勾 = 全删；**取消勾选 = 保留**）：
+
+| 勾选项 | 删什么 |
+|---|---|
+| ① 配置与日志 | `config.local.json`、`install_result.txt`、`install.log`、`modgen\logs\`（AI 操作日志 / 时间线 / 悬浮窗设置） |
+| ② 注入文件 / 临时文件 / 计划任务 | `%USERPROFILE%\mwrc_inject` 里由 MWCE 写入的 4 个文件（`InjectorAPC.exe / MwrcLoader_mm.dll / inject.lua / mwrc_connect.json`；目录空了才删目录，**里面其它文件不动**）、`%TEMP%\mwce_vdesk`、`%TEMP%\g25_host.log` 等、计划任务 `mwce_vdesk_launch` |
+| ③ 豆包 Skill 目录 | `.user_skills\miniworld-ce` 与 `.user_skills\mini-world-console`（以及 `.skills\` 下的同名目录） |
+| ④ 快捷方式 / 开机自启 | 桌面 / 启动文件夹 / 开始菜单里的 `MWCE*.lnk`、`AI 操作日志*.lnk` |
+
+- 安装目录本身（程序本体 + `.venv` + `__pycache__` + `installer\uninstall_cleanup.ps1`）总是删；**只要有任一项被保留，就不再整棵删安装目录**（被保留的 ① 数据留在原安装目录里）。点「取消卸载」直接中止。
+- 静默卸载（`unins000.exe /VERYSILENT`）不弹窗，按「4 项全勾（全删）」处理。
+- 卸载不会自动改回 `LimitBlankPasswordUse`，也不会删你的 `decrypted\` 之类自建目录。
+
+### Windows 密码与虚拟桌面（vdesk）
+
+- **为什么要密码**：`tools/vdesk/vdesk.py` 靠 RDP ActiveX `ConnectToChildSession` 起子会话，Windows 官方机制拿当前 console 登录凭据做回环登录；主桌面用 **PIN / Windows Hello** 登录时密码没缓存 → 子会话登录 4625（`0xc000006a`），vdesk 起不来。
+- **怎么存**：密码用 **DPAPI `CurrentUser`** 加密存 `config.local.json` 的 `vdesk_password_dpapi`；起子会话时经 `IMsTscNonScriptable::put_ClearTextPassword` 显式传给子会话（`tools/child_session/child_session_host.cs`）。只在本机，不上传，别的 Windows 用户 / 别的电脑解不开。
+- **优先级**：环境变量 `MWCE_VDESK_PASSWORD`（临时测试用）> `vdesk_password_dpapi`（DPAPI 解密）> `vdesk_blank_password`（空密码模式）。`vdesk.py status` 会显示当前用的是哪种。
+- **本来就是空密码的电脑**：Windows 默认策略 `LimitBlankPasswordUse=1` 会拒绝空密码回环登录（该路径**未实测**，标实验性）。可以在安装向导任务页勾 `blankpwd`（把 `LimitBlankPasswordUse=0`，需管理员、有安全风险），或者给 Windows 账户设个密码再 `vdesk.py set-password`（推荐）。若实在不想设密码且 vdesk 起不来，`vdesk` 失败时诊断会给出 4625 中文原因，此时可把 `config.local.json` 的 `"vdesk"` 改 `false` 退回主桌面直连（会抢焦点，不推荐）。
+- **常用命令**：
+
+```powershell
+$py = '<PKG>\third_party\mwrc-main\.venv\Scripts\python.exe'
+& $py <PKG>\tools\vdesk\vdesk.py status               # 看会话 / 凭据来源（DPAPI 已保存 / 空密码 / 未保存）
+& $py <PKG>\tools\vdesk\vdesk.py set-password         # 交互输入（不回显）→ LogonUserW 校验 → DPAPI 加密保存
+& $py <PKG>\tools\vdesk\vdesk.py set-password --stdin # 从管道读一行密码（脚本用）
+& $py <PKG>\tools\vdesk\vdesk.py set-password --clear # 清掉保存的密码
+```
+
 ## 配置（`config.local.json` / 环境变量）
 
 **仓库里不带任何个人路径 / 账号 / 世界 ID**，这些值由 `modgen/mwce_config.py` 统一解析：**环境变量 > `<PKG>\config.local.json`（已进 `.gitignore`，不会入库）> 无（报错并给指引）**。
@@ -48,7 +97,12 @@ notepad <PKG>\config.local.json
   "owid": 0,                        // 目标世界 owid（整数）。modgen 的默认世界；必填，没配会报错给指引；单次可用 --owid N 覆盖
   "game_dir": "D:\\...\\miniworldLauncher",   // 迷你世界启动器目录（里面有 MicroMiniNew.exe）
   "minidive_root": "D:\\...\\minidive3.0mcp", // 可选：minidive 根目录（里面有 server.py，只有 modgen world … 用）
-  "minidive_py": ""                 // 可选：minidive 的 python；留空用 <minidive_root>\.venv\Scripts\python.exe
+  "minidive_py": "",                // 可选：minidive 的 python；留空用 <minidive_root>\.venv\Scripts\python.exe
+  "vdesk": true,                    // 是否必须走虚拟桌面（不抢主桌面焦点）；等价于 MWCE_REQUIRE_VDESK=1（环境变量优先）
+  "show_actlog": true,              // modgen 运行时是否自动拉起「AI 操作日志」置顶悬浮窗；等价于 MWCE_SHOW_ACTLOG=1
+  "vdesk_user": "",                 // 保存虚拟桌面密码时记下的 Windows 账户（DOMAIN\\User）
+  "vdesk_password_dpapi": "",       // 由 vdesk.py set-password / 安装向导写入：Windows DPAPI（当前用户）加密后的密码（base64），不联网不上传
+  "vdesk_blank_password": false     // true = 空密码电脑模式（起子会话时不传密码）
 }
 ```
 
@@ -58,18 +112,25 @@ notepad <PKG>\config.local.json
 | 启动器目录 | `MWCE_GAME_DIR` | `game_dir` | `scripts\mwctl.py launch`、vdesk 起游戏示例 |
 | minidive 根目录 | `MINIDIVE_ROOT` | `minidive_root` | `modgen.py world …`、`tools\minidive_*.py` |
 | minidive 的 python | `MINIDIVE_PY` | `minidive_py` | 同上（缺省用 minidive 自带的 `.venv`） |
+| 必须走虚拟桌面 | `MWCE_REQUIRE_VDESK` | `vdesk` | `modgen.py` / `scripts\mwctl.py` 的会话守卫 |
+| 自动拉起置顶日志窗 | `MWCE_SHOW_ACTLOG` | `show_actlog` | `modgen.py`（`_ensure_actlog_viewer`，用互斥体 `Local\Doubao_ActLogViewer` 判单实例） |
+| 虚拟桌面密码（临时） | `MWCE_VDESK_PASSWORD` | ——（不要写进文件） | `tools\vdesk\vdesk.py`：优先级 环境变量 > DPAPI 字段 > 空密码模式 |
 
 > 注入目录不属于配置项：`mwrc\start.ps1 -InjectDir <目录>`，默认 `%USERPROFILE%\mwrc_inject`。
+> 安装向导（见上）会自动生成并写好上面大部分字段，一般不用手改。
 
-## 在新机器上安装（恢复 venv）
+## 在新机器上安装（恢复 venv，手动版）
+
+> 一般直接用上面的 `MWCE-Setup-1.0.0.exe` 安装向导即可，下面是手动等价步骤（或者安装时选了「跳过 Python」后补做）。
 
 ```powershell
 cd <PKG>\third_party\mwrc-main
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e .
 .venv\Scripts\python.exe -m pip install -e ..\miniworld-mcp-main
-# 验证
-.venv\Scripts\python.exe -c "import mwrc, miniworld_mcp, mcp; print('ok')"
+.venv\Scripts\python.exe -m pip install pillow
+# 验证（miniworld-mcp 是 mwrc 的 Lua 插件包，Python 里没有叫 miniworld_mcp 的模块，要按发行版名查）
+.venv\Scripts\python.exe -c "import mwrc, mcp, PIL, importlib.metadata as m; print('ok', m.version('miniworld-mcp'), m.version('mwrc-console'))"
 ```
 
 > 原机的 venv 是绑死 Python 路径的（`pyvenv.cfg`），不能直接拷走，所以包里没带。
@@ -165,14 +226,45 @@ $mg = '<PKG>\modgen\modgen.py'
 - **工具名事实**：组件代码读写是 `component_code`（`action: get|save`），没有 `get_component_code`；`read_debug_log` 没有按组件过滤参数（modgen 客户端做）。
 - 详见 `SKILL.md` §2/§3/§E/§F 与 `references/NOTES.md` ⑳ 节。
 
+## 2026-12-27 更新（㉑：Windows 安装/卸载向导 + vdesk 显式密码/DPAPI + 新配置字段）
+
+- **安装包**：`installer\mwce.iss` + `installer\build.ps1` → `dist\MWCE-Setup-1.0.0.exe`（Inno Setup 6；中文向导；装到 `%LOCALAPPDATA%\Programs\MWCE`；开始菜单 / 控制面板卸载 / 桌面日志快捷方式 / 可选开机自启）。向导页：安装目录 → 迷你世界目录（自动探测预填）→ owid（列出 `miniworddata*\data\w*` 存档）→ Python 三选一（本机已有 / 自动装 3.13 / 跳过）→ Windows 密码（可选，DPAPI 加密）→ 任务页（vdesk / showlog / blankpwd / 快捷方式）。
+- **安装后配置** `installer\install_config.ps1`：写 `config.local.json`（`game_dir` / `owid` / `vdesk` / `show_actlog` / `vdesk_user` / `vdesk_password_dpapi` / `vdesk_blank_password`）；随机生成 mwrc token 并同步到 `third_party\mwrc-main\config.json`、`inject\mwrc_connect.json`、`%USERPROFILE%\mwrc_inject\mwrc_connect.json`；把 `inject\` 4 个文件拷进 `%USERPROFILE%\mwrc_inject`；建 venv + `pip install -e`（mwrc-main、miniworld-mcp-main、pillow）并用 `importlib.metadata` 验证；结果写 `<AppDir>\install_result.txt`。
+- **卸载** `installer\uninstall_cleanup.ps1`：WinForms 勾选窗 4 项（① 配置与日志 ② 注入文件/临时/计划任务 ③ 豆包 Skill 目录 ④ 快捷方式/开机自启），全勾=全删（含整棵安装目录 + venv），有保留则不删安装目录；② 只删 MWCE 写入的 4 个文件，`%USERPROFILE%\mwrc_inject` 里其它文件不动；静默卸载（`/VERYSILENT`）按全勾处理。
+- **vdesk 密码链路**：`child_session_host.cs` 新增 `IMsTscNonScriptable` ComImport 接口（`put_ClearTextPassword`，明文密码属性不在 IDispatch 上，`InvokeMember` 会 `DISP_E_UNKNOWNNAME`），从 `MWCE_VDESK_USER` / `MWCE_VDESK_PASSWORD` 读凭据并设 `UserName`/`Domain`；`vdesk.py` 新增 DPAPI（`CryptProtectData/CryptUnprotectData`，CurrentUser）与 `set-password [--stdin] [--force] [--clear]`，凭据优先级 环境变量 > DPAPI 字段 > `vdesk_blank_password`，`status` 显示凭据来源。
+- **新配置字段**：`vdesk`（必须走虚拟桌面，等价 `MWCE_REQUIRE_VDESK=1`）、`show_actlog`（modgen 自动拉起置顶日志窗；`modgen.py` 的 `_ensure_actlog_viewer` 用互斥体 `Local\Doubao_ActLogViewer` 判单实例）—— `mwce_config.require_vdesk()/show_actlog()`，环境变量优先于 config。
+- 实测：安装包静默装到临时目录 exit 0（venv 复用二次安装 18.5 s）→ `install_result.txt` 全 OK；静默卸载 exit 0，安装目录 / 注入 4 文件 / Skill 目录 / `%TEMP%\mwce_vdesk` 全清；DPAPI 注入后 `vdesk.py start` 无环境变量 `vdesk ready`（`put_ClearTextPassword hr=0`）。
+- 详见 `references/NOTES.md` ㉑ 节。
+
 ## 已知限制 / 注意
 
 - `modgen.py` 的默认世界 owid **不再写死**：读 `config.local.json` 的 `owid` 或环境变量 `MWCE_OWID`（见「配置」）→ 没配会报错给指引；单次可用 `--owid N` 覆盖
 - `minidive` 路径同样走 `config.local.json` 的 `minidive_root` / 环境变量 `MINIDIVE_ROOT`（只有 `modgen world …` 需要）；`modgen/minidive_link.py`、`tools/minidive_*.py` 已统一走 `modgen/mwce_config.py`
-- `third_party\mwrc-main\config.json` 与 `inject\mwrc_connect.json` 里的 token 是一对（127.0.0.1 本地回环用）；仓库里已替换成占位符 `CHANGE_ME_MWRC_TOKEN`，**用之前把两处改成同一个随机串**（并同步到 `%USERPROFILE%\mwrc_inject\mwrc_connect.json`；`inject\mwrc_connect.json` 里的 `script` 是占位路径 `%USERPROFILE%/mwrc_inject/inject.lua`，按你的注入目录改）
+- `third_party\mwrc-main\config.json` 与 `inject\mwrc_connect.json` 里的 token 是一对（127.0.0.1 本地回环用）；仓库里是占位符 `CHANGE_ME_MWRC_TOKEN` —— **安装向导会自动生成随机 token 并同步两处 + `%USERPROFILE%\mwrc_inject\mwrc_connect.json`**；手动装就自己把两处改成同一个随机串（`inject\mwrc_connect.json` 里的 `script` 指向注入目录的 `inject.lua`）
+- 安装包需要管理员权限（`PrivilegesRequired=admin`），而默认安装目录在 `%LOCALAPPDATA%\Programs\MWCE`：同一账户 UAC 提权时 `{localappdata}` 仍是你的目录；若用**另一个管理员账户**去批准 UAC，会装到那个管理员的 `%LOCALAPPDATA%` 下（尽量避免）
+- 空密码电脑的虚拟桌面（`vdesk_blank_password` + `LimitBlankPasswordUse=0`）**未实测**，标实验性；推荐给 Windows 账户设密码 + `vdesk.py set-password`
 - 开发机的 `decrypted/`（183MB 反编译产物）与 `.venv`（83MB）**未进包**；要研究游戏源码自己解包（`tools\mw_pc_*.py`）
 - 游玩/发布链：`modpack create` 只产 `.mod` 文件；**AI 不自动发布**——正式发布由用户在游戏里走「发布」UI + 审核（步骤见 `references/NOTES.md` ⑪）
 - 操作日志悬浮窗需要 PowerShell + WinForms（Windows 自带），`actlog_viewer.ps1` 必须存为 UTF-8 BOM
+---
+
+## 构建安装包（开发者）
+
+```powershell
+# 依赖 Inno Setup 6（一次）：winget install -e --id JRSoftware.InnoSetup
+powershell -ExecutionPolicy Bypass -File installer\build.ps1                 # → dist\MWCE-Setup-1.0.0.exe
+powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.0.1  # 改版本号
+```
+
+- `installer\build.ps1` 会：把 `installer\*.ps1` 与 `mwce.iss` 统一转 **UTF-8 with BOM**（Windows PowerShell 5.1 读中文需要）→ 用 PS 5.1 语法解析器自检 3 个 ps1 → `robocopy` 把仓库 stage 到 `installer\build\stage`（排除 `.git / dist / installer / build / decrypted / venv / .venv / __pycache__ / logs / node_modules`、`config.local.json / *.pyc / *.log`）→ 安全检查（stage 里出现 `config.local.json` 或 `vdesk_password_dpapi` 密文直接拒绝打包）→ 调 `ISCC.exe` 编译 → 打印大小 + SHA256。
+- 安装包文件：
+  - `installer\mwce.iss` — Inno 脚本：向导页（目录 / 迷你世界目录 / owid / Python / 密码）、任务、开始菜单与桌面快捷方式、`ssPostInstall` 调配置脚本、卸载勾选窗与 `DelTree`
+  - `installer\install_config.ps1` — 安装后环境配置脚本（见上）
+  - `installer\uninstall_cleanup.ps1` — 卸载勾选窗 + 清理脚本（`-Silent` = 全删；`-Keep config,inject,skills,shortcuts` 仅调试）
+  - `installer\detect_gamedir.ps1` — 探测迷你世界目录（运行中进程 → 卸载注册表）预填向导
+  - `installer\ChineseSimplified.isl` — 简体中文语言文件（社区翻译，适配 Inno 6.5+；官方 Inno 安装目录不带中文）
+- 产物 `dist\` 与 `installer\build\` 已进 `.gitignore`，不入库。
+
 ---
 
 ## 开源协议
