@@ -370,3 +370,23 @@ PowerShell 里一条短语就够：`python mwctl.py do "跑脚本 C:\path\my.lua
 | 用途 | 点游戏内按钮/地标（首选） | vdesk_launcher 原始屏幕点击（兜底，少用） |
 
 7. **`world box`（modgen）自动分块**：区域超 32³/单块上限不再报错，自动按 `--max` 分块读；`--chunk-limit` 默认 65536 块，总块数超过才报错并给 hint。
+
+---
+
+## v1.2 变更（MWCE 1.2.0 · 2026-12-27，「少看图」：固定 ROI OCR + 回归截图 + 瞄准做实）
+
+背景：《冰封末日》开发 AI 复盘「几十次截图识图，真正必须看图的只有 UI 长什么样 / Toast 写了什么 / 是否被遮挡」。1.2.0 给 mwctl 补两件轻量视觉校验工具（其余交给日志断言 / UGC 状态 / `modgen world aim` / `click-block`，规范见 SKILL.md §G）。
+
+1. **`ocr-roi X1 Y1 X2 Y2 [--expect 文字 ...] [--grep S] [--timeout 8] [--poll 0.4] [--up 2] [--json] [--save F]`**
+   - 只截 **设计坐标 1296×759** 里的 ROI（`_design_roi_to_img(g, roi)` 按窗口缩放系数 k 与边框 8,31 自动换算成窗口图像素 `px_roi`）→ 放大 `--up` 倍 OCR → 关键词断言。
+   - `--expect` 可多次 = **全部都要出现（AND）**；会自动轮询到 `--timeout`（秒，默认 8）为止（`--poll` 默认 0.4s）；不给 `--expect` 只读一次文字。
+   - `--grep` 只过滤输出行（任一命中即保留），不影响断言；`--json` 打**单行 JSON**：`{ok, roi, px_roi, expect, missing, matched, lines, elapsed, saved, up}`。
+   - **退出码 0=断言通过/无断言，1=--expect 没等到**（可直接当测试断言用）；`--save` 把 ROI 裁剪图存盘当回归证据。
+   - 用法示例：`python mwctl.py ocr-roi 980 70 1290 130 --expect "材料不足" --json`
+2. **`snap 标签 [--roi X1 Y1 X2 Y2] [--dir D] [--json]`**
+   - 回归截图：`snapshot()` 截当前窗口 → 按标签存 `<PKG>\modgen\logs\snaps\<YYYYmmdd_HHMMSS>_<标签>.png`（标签只留字母数字下划线中文横线；同秒重名自动加 `_2`）；`--roi` 只截一块设计坐标区域；`--dir` 改目录；`--json` → `{ok, path, w, h, roi, px_roi}`。
+   - 只该在关键节点各截一张（打开 UI / 100% / 领取后），**不要每步都截**；布局/裁切/文字/遮挡用图看，判定用日志。
+3. 相关（modgen 侧，不属于 mwctl）：
+   - `modgen world aim X Y Z`（v1.2.0 重写）：UGC 读 `Actor:GetFaceYaw/GetFacePitch` + `Player:GetRayOriginPos` + `Player:GetAimPos` → 目标角 → `mwctl relmove --steps 8` → 每轮实测 Δ角/px 更新增益（clamp 0.05–0.8）→ 直到 `GetAimPos == 目标方块`。默认灵敏度 0.165°/px（实测 0.16–0.36 漂移，所以必须闭环）。
+   - `modgen world click-block X Y Z [--button left|right] [--expect-log S ...]`：对准后对屏幕中心（设计坐标 648,391）`click --allow-captured`，点前清空调试日志、等 `--wait`（默认 0.8s）后读 `read_debug_log` 断言。
+   - 实测（2026-12-27 冰封末日试玩态）：`click-block -687 64 664 --expect-log 点击机器` → `[冰封] 点击机器 kind=convert OpenUIView=true`，ok=true；`relmove(240,40)` 转偏后 `aim` 2 轮收敛命中（round1 px=-160 → dyaw=-57.2° → 增益 0.3577；round2 已在目标上）。

@@ -1,9 +1,9 @@
 ---
 name: miniworld-ce
-description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
+description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.1 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.2 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.1.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.2.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -102,9 +102,16 @@ modpack list [--lib all|map]            模组库
 modpack create --name N --prefab U|名字 [--prefab ...] [--desc S]   → data/ugc/mods/<uuid>.mod
 modpack show --uuid U | delete --uuid U
 world info                              玩家坐标 + 世界 token
-world aim X Y Z [--eye 1.62] [--cur-yaw D] [--cur-pitch D] [--deg-per-px 0.15] [--steps 8] [--dry-run]
-                                        算视角：minidive 玩家坐标 → 目标 yaw/pitch（MC 约定 yaw=0 朝 +Z、+90 朝 -X；pitch 正=抬头）→ mwctl relmove（P1-6）
-                                        读不到当前视角：--cur-yaw/--cur-pitch 自己传（默认 0/0）；先 --dry-run 看目标角；未配 minidive 时用 mwctl move+relmove 手调
+world aim X Y Z [--rounds 8] [--deg-per-px 0.165] [--steps 8] [--max-step 160] [--settle 0.35] [--dry-run]
+                                        v1.2.0 重写（UGC 实况闭环，需在试玩·准星态）：读 Actor:GetFaceYaw/Pitch + Player:GetRayOriginPos + Player:GetAimPos
+                                        → 算目标角 → mwctl relmove → 读回按实测 Δ角/px 更新增益 → 直到 Player:GetAimPos == 目标方块 (X,Y,Z)
+                                        输出 {ok,hit,rounds,aim_pos,aim_block_id,player,eye,yaw,pitch,target_yaw,target_pitch,err_*,deg_per_px,history}
+                                        编辑器态没有 GetAimPos → 返回 ok:false + hint「先点试玩」；灵敏度随鼠标加速漂 → 所以必须闭环别手算
+world click-block X Y Z [--button left|right] [--rounds 8] [--steps 8] [--max-step 160] [--wait 0.8]
+          [--expect-log SUBSTR ...] [--no-aim] [--dry-run]
+                                        v1.2.0 新增：先 world aim 对准 → 对屏幕中心（设计坐标 648,391）`mwctl click --allow-captured` 真点一下
+                                        左键=PlayerClickBlock（默认），右键=使用/交互；--expect-log 点击前先清空 read_debug_log 缓存，点完 --wait 秒后断言（可多次=AND）
+                                        输出 {ok,aim,clicked,after,matched_logs,missing_logs,logs_tail}；--dry-run 只瞄准不点
 world get X Y Z [...]                   读若干方块
 world box X0 Y0 Z0 X1 Y1 Z1 [--top 20] [--max 4096] [--chunk-limit 65536]
                                         扫长方体区域 → 方块直方图（P2-④：格数 > --max 自动分块读，不再直接报错；> --chunk-limit 才拒绝并提示缩小）
@@ -247,6 +254,8 @@ python <PKG>\scripts\mwctl.py click X Y --allow-captured  # 确实要在捕获�
 python <PKG>\scripts\mwctl.py click X Y --interact        # 捕获态右键交互 = --right --allow-captured（v1.1；左键=攻击/交互，右键=使用/交互）
 python <PKG>\scripts\mwctl.py logs [--grep S] [--component X] [--tail 50] [--level error] [--clear]   # v1.1：真实脚本调试日志（转发 modgen logs）
 python <PKG>\scripts\mwctl.py ocr-logs [--expect S] [--timeout 15] [--up 2]                          # v1.1：OCR 读屏上调试面板（旧 logs 的语义改名；--up 过大会自动夹倍率，不再 MemoryError）
+python <PKG>\scripts\mwctl.py ocr-roi X1 Y1 X2 Y2 [--expect 字幕 ...] [--grep S] [--timeout 8] [--poll 0.4] [--up 2] [--json] [--save F]   # v1.2.0：只对固定 ROI（设计坐标 1296x759）OCR + 关键词断言；--expect 可多次=AND，轮询到超时；退出码 0=ok/1=没等到；--json 给脚本解析
+python <PKG>\scripts\mwctl.py snap 标签 [--roi X1 Y1 X2 Y2] [--dir D] [--json]                       # v1.2.0：回归截图 → <PKG>\modgen\logs\snaps\<时间>_<标签>.png（只截固定 ROI 也行）
 ```
 
 - 捕获态下直接 `click` 会被**拒绝**（退出码 2，stderr 教先 `cursor release`）——以前是静默把视角拖歪。
@@ -325,6 +334,21 @@ python <PKG>\tools\vdesk\vdesk.py set-password # [--stdin|--user X|--force|--cle
 10. ⚠ 还差一处**没打通**（别当已可用）：① 按钮点击 → Lua 回调：`AddTriggerEvent(TriggerEvent.UIButtonClick/UIBtnClick/UIButtonTouchBegin)` 注册 ok，但 fgui `emit`/`click`/`hit` 模拟都不触发（UI 在 BACKGROUND 层，被试玩工具条 `miniui.Window` 和 `InMapSetMainAutoGen` 挡住 hit；原生派发未证实）。（② 自定义 UI 贴图导入 ✅ 已通：`ui img-import` 走 `UGCMapResourceImport` 本地导入通道，见上文第 1 条）
 - 细节 & 实测：`references/NOTES.md` ⑯ ⑰ ⑳ 节
 
+### G. 自动化测试规范（v1.2.0）：少看图 —— 先日志断言，再固定 ROI OCR，最后才看整屏截图
+
+《冰封末日》开发 AI 复盘：几十次截图识图里，真正必须看图的只有「UI 长什么样、Toast 写了什么、是否被遮挡」，其余都能用结构化信号替代。按这个优先级写测试：
+
+1. **能用结构化信号就别看图（首选）**
+   - 在界面/主控脚本的关键分支自己 `print`（如 `print("[冰封界面] toast 材料不足…")`、`print("[冰封界面] state 制作中 40%")`），测试脚本用 `modgen logs --grep "冰封界面"` 或 `modgen run --expect` 断言；按钮/状态切换、Toast、进度百分比都各留一条
+   - 点方块/按钮后确认事件到了：`modgen world click-block X Y Z --expect-log 点击机器`（点前自动清日志 → 点 → 读 `read_debug_log` 断言，`--expect-log` 可多次=AND）
+   - 背包/坐标/朝向/准星命中：`tools\lua_ugc.py -e "…"` 直接查（`Player:GetAimPos(u)`=准星命中的方块坐标、`Actor:GetPosition(u)`、`Player:GetRayOriginPos(u)`、`Backpack`…）
+2. **需要看 UI 时：固定 ROI + OCR 断言，不整屏识图**
+   - `python <PKG>\scripts\mwctl.py ocr-roi X1 Y1 X2 Y2 --expect "材料不足" --json`：设计坐标 1296×759 的 ROI；`--expect` 多个=都要出现，自动轮询到 `--timeout`（默认 8s）；退出码 0/1 直接当断言；`--save` 可留 ROI 裁剪证据图
+   - `python <PKG>\scripts\mwctl.py snap ui_open` / `snap bench100 --roi X1 Y1 X2 Y2`：只在关键节点（打开 UI、100%、领取后）各截一张回归图，放 `modgen\logs\snaps\`；用来看布局/裁切/文字/遮挡，不用于每步判定
+3. **瞄准/点击方块走坐标，不靠识图**：`modgen world aim X Y Z`（UGC 闭环，读得到真实朝向与 `Player:GetAimPos`，每轮 relmove 自动校正灵敏度）→ `modgen world click-block X Y Z`
+4. **验收口径**：一个闭环用例 = **0～2 张回归截图 + 全程日志/状态断言**；别再用「截图 → 裁剪放大几十倍 → 盯像素」当主判定手段
+5. 菜单/世界卡片这类大厅导航仍可用 `mwctl find <文字> --click` / `mwctl do <短语>`（OCR 找字，已经脚本化）
+
 ## 5. AI 干了什么（actlog 操作日志）
 
 - 每个 modgen / tools 命令结束自动往 `modgen/logs/actions.jsonl` 追加一条（tool / cmd / summary / ok / ms）+ **人话中文字段 `zh`**
@@ -353,7 +377,7 @@ python <PKG>\tools\vdesk\vdesk.py set-password # [--stdin|--user X|--force|--cle
 
 | 文件 | 内容 |
 |---|---|
-| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断 |
+| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范） |
 | `references/lua-api.md` | 迷你世界 Lua 脚本 API 边界 + 最小模板 |
 | `references/modgen-pipeline.md` | 六层流水线总览（规格/脚本/触发器/贴图模型/地形建筑/装配发布） |
 | `references/save-generation.md` | 存档/世界 ID/wdesc/云同步/发布 硬事实 |

@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -943,6 +944,312 @@ async def _set_ugc_player_pos(b, pos):
     detail = str(rv[0]) if isinstance(rv, list) and rv else (str(rv) if rv else "")
     ok = ("ERR" not in detail) and ("ok=false" not in detail.lower())
     return ok, detail or json.dumps(res, ensure_ascii=False)[:200]
+
+
+# --------------------------------------------------------------------------- #
+# v1.2.0：瞄准 / 点击方块 —— UGC 实况闭环（读真实朝向 + 准星命中，不靠猜）
+#   实测（2026-12-27，试玩态）：Player:GetHostUin()、Actor:GetPosition(u)、
+#   Player:GetRayOriginPos(u)、Actor:GetFaceYaw(u)/GetFacePitch(u)、
+#   Player:GetAimPos(u)（返回准星命中的方块整数坐标；编辑器态为空）、
+#   Block:GetBlockID(x,y,z) 都可用。Actor:SetFaceYaw/Pitch 会被相机覆盖 → 必须 mwctl relmove。
+#   朝向约定：yaw=-180 → +Z、yaw=-90 → +X；pitch 正 = 低头。
+#   灵敏度非恒定（系统鼠标加速）→ 每轮用实测 Δ角/px 更新增益，闭环直到准星命中。
+# --------------------------------------------------------------------------- #
+LUA_AIM_STATE = r'''
+local okU, u = pcall(function() return Player:GetHostUin() end)
+if not okU or u == nil then return "NOUIN" end
+local okP, px, py, pz = pcall(function() return Actor:GetPosition(u) end)
+if not okP or px == nil then return "ERRPOS:" .. tostring(px) end
+local okR, ox, oy, oz = pcall(function() return Player:GetRayOriginPos(u) end)
+if not okR or ox == nil then ox, oy, oz = px, py + 1.62, pz end
+local okY, yaw = pcall(function() return Actor:GetFaceYaw(u) end)
+if not okY or yaw == nil then return "ERRYAW:" .. tostring(yaw) end
+local okT, pitch = pcall(function() return Actor:GetFacePitch(u) end)
+if not okT or pitch == nil then return "ERRPITCH:" .. tostring(pitch) end
+local aim, bid = "nil", ""
+local okA, ax, ay, az = pcall(function() return Player:GetAimPos(u) end)
+if okA and ax ~= nil and ay ~= nil and az ~= nil then
+  ax, ay, az = math.floor(ax), math.floor(ay), math.floor(az)
+  aim = tostring(ax) .. "," .. tostring(ay) .. "," .. tostring(az)
+  local okB, id = pcall(function() return Block:GetBlockID(ax, ay, az) end)
+  if okB and id ~= nil then bid = tostring(id) end
+end
+return table.concat({
+  tostring(u),
+  string.format("%.3f,%.3f,%.3f", px, py, pz),
+  string.format("%.4f,%.4f,%.4f", ox, oy, oz),
+  string.format("%.4f", yaw),
+  string.format("%.4f", pitch),
+  aim, bid,
+}, "|")
+'''
+
+# mwctl 设计坐标（1296×759 客户区 + 窗口偏移 8,31）里的客户区中心 = 准星落点
+CENTER_DESIGN = (648, 391)
+
+
+def _wrap180(a):
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def _clampf(v, lo, hi):
+    return lo if v < lo else (hi if v > hi else v)
+
+
+async def ugc_aim_state(b):
+    """读一次 UGC 实况状态 → (state, err)。
+
+    state = {uin, pos[3], eye[3], yaw, pitch, aim[3]|None, aim_block_id}
+    编辑器态 Player:GetAimPos 返回空 → aim=None（无法确认准星命中）。
+    """
+    try:
+        res = await b.ugc(LUA_AIM_STATE, name="modgen_aim_state")
+    except ToolError as e:
+        return None, e.message[:300]
+    except Exception as e:
+        return None, "%s: %s" % (type(e).__name__, str(e)[:200])
+    rv = res.get("returns") if isinstance(res, dict) else None
+    if isinstance(rv, list) and rv:
+        txt = str(rv[0])
+    elif rv is None:
+        txt = ""
+    else:
+        txt = str(rv)
+    if not txt:
+        return None, "empty returns: " + json.dumps(res, ensure_ascii=False)[:200]
+    if txt.startswith("NOUIN"):
+        return None, "UGC 里拿不到 Player:GetHostUin()（可能不在试玩态 / 还没进世界）"
+    if txt.startswith("ERR"):
+        return None, txt[:200]
+    p = txt.split("|")
+    if len(p) < 6:
+        return None, "unexpected: " + txt[:200]
+    try:
+        pos = [float(x) for x in p[1].split(",")]
+        eye = [float(x) for x in p[2].split(",")]
+        yaw, pitch = float(p[3]), float(p[4])
+        aim = None
+        if p[5] != "nil" and "," in p[5]:
+            aim = [int(round(float(x))) for x in p[5].split(",")]
+    except Exception as e:
+        return None, "parse %s: %s" % (e, txt[:160])
+    return {"uin": p[0], "pos": pos, "eye": eye, "yaw": yaw, "pitch": pitch,
+            "aim": aim, "aim_block_id": ((p[6] or None) if len(p) > 6 else None)}, None
+
+
+def _aim_errors(st, target_center):
+    """按 眼位→方块中心 算目标 yaw/pitch 与当前误差（度）。"""
+    ex, ey, ez = target_center
+    dx, dy, dz = ex - st["eye"][0], ey - st["eye"][1], ez - st["eye"][2]
+    t_yaw = math.degrees(math.atan2(-dx, -dz))            # yaw=-180 → +Z；yaw=-90 → +X
+    t_pitch = math.degrees(math.atan2(-dy, math.hypot(dx, dz)))  # pitch 正 = 低头
+    return t_yaw, t_pitch, _wrap180(t_yaw - st["yaw"]), t_pitch - st["pitch"], (dx, dy, dz)
+
+
+async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
+                       max_step=160, settle=0.35, dry_run=False):
+    """闭环把准星对准方块 (tx,ty,tz)：读 UGC 实况 → 算误差 → mwctl relmove → 读回校正增益，直到
+    Player:GetAimPos == 目标方块坐标。返回结果 dict（ok=True 即准星已命中该方块）。"""
+    target = [int(tx), int(ty), int(tz)]
+    tc = (tx + 0.5, ty + 0.5, tz + 0.5)      # 瞄准方块中心
+    out = {"ok": False, "hit": False, "mode": "ugc-closed-loop", "target": target,
+           "rounds": 0, "history": [], "hint": None}
+    st, err = await ugc_aim_state(b)
+    if st is None:
+        out["error"] = "读 UGC 状态失败: %s" % err
+        out["hint"] = "world aim 需要在「试玩·准星模式」里跑（编辑器态 Player:GetAimPos 为空）"
+        return out
+    gx = gy = float(deg_per_px or 0.165)
+    out["deg_per_px"] = [round(gx, 4), round(gy, 4)]
+    hist = out["history"]
+    max_rounds = max(1, int(rounds or 1))
+    max_step = max(8, int(max_step or 160))
+    for rnd in range(1, max_rounds + 1):
+        t_yaw, t_pitch, e_yaw, e_pitch, (dx, dy, dz) = _aim_errors(st, tc)
+        rec = {"round": rnd, "yaw": round(st["yaw"], 3), "pitch": round(st["pitch"], 3),
+               "err_yaw": round(e_yaw, 3), "err_pitch": round(e_pitch, 3),
+               "aim": st["aim"], "aim_block_id": st.get("aim_block_id")}
+        out.update({"player": [round(v, 3) for v in st["pos"]],
+                    "eye": [round(v, 3) for v in st["eye"]],
+                    "yaw": round(st["yaw"], 3), "pitch": round(st["pitch"], 3),
+                    "target_yaw": round(t_yaw, 3), "target_pitch": round(t_pitch, 3),
+                    "err_yaw": round(e_yaw, 3), "err_pitch": round(e_pitch, 3),
+                    "aim_pos": st["aim"], "aim_block_id": st.get("aim_block_id"),
+                    "dist": round(math.sqrt(dx * dx + dy * dy + dz * dz), 3),
+                    "rounds": rnd})
+        if st["aim"] == target:
+            rec["result"] = "hit"
+            hist.append(rec)
+            out["ok"] = True
+            out["hit"] = True
+            out["hint"] = None
+            return out
+        # 按当前误差换算像素增量（yaw/pitch 正 → 鼠标往右/往下）
+        px = int(round(e_yaw / gx))
+        py = int(round(e_pitch / gy))
+        px = max(-max_step, min(max_step, px))
+        py = max(-max_step, min(max_step, py))
+        if px == 0 and abs(e_yaw) > 0.05:
+            px = 1 if e_yaw > 0 else -1
+        if py == 0 and abs(e_pitch) > 0.05:
+            py = 1 if e_pitch > 0 else -1
+        rec["px"], rec["py"] = px, py
+        if dry_run:
+            rec["result"] = "dry-run"
+            hist.append(rec)
+            out["dry_run"] = True
+            out["ok"] = False
+            out["hint"] = "dry-run：只读实况并算目标角/第一轮像素，没动鼠标"
+            return out
+        if st["aim"] is None and abs(e_yaw) <= 1.0 and abs(e_pitch) <= 1.0:
+            rec["result"] = "in-tol-no-aimpos"
+            hist.append(rec)
+            out["error"] = "角度已对准，但 Player:GetAimPos 为空（不在试玩态？），无法确认准星命中"
+            out["hint"] = "在编辑器点「试玩」进游戏后再跑（mwctl info 的 state 应为 play）"
+            return out
+        okm, om = _mwctl("relmove", str(px), str(py), "--steps", str(int(steps or 8)), quiet=True)
+        if not okm:
+            rec["result"] = "relmove-fail"
+            rec["detail"] = (om or "")[:160]
+            hist.append(rec)
+            out["error"] = "mwctl relmove 失败: %s" % (om or "")[:160]
+            out["hint"] = "确认 vdesk 在跑、游戏在子会话里；mwctl info 看 captured 是否 True"
+            return out
+        time.sleep(max(0.05, float(settle if settle is not None else 0.35)))
+        st2, err2 = await ugc_aim_state(b)
+        if st2 is None:
+            rec["result"] = "readback-fail"
+            hist.append(rec)
+            out["error"] = "relmove 后读 UGC 状态失败: %s" % err2
+            return out
+        dyaw = _wrap180(st2["yaw"] - st["yaw"])
+        dpitch = st2["pitch"] - st["pitch"]
+        rec["dyaw"], rec["dpitch"] = round(dyaw, 3), round(dpitch, 3)
+        rec["after_aim"] = st2["aim"]
+        # 同号才说明方向对，才更新增益（clamp 0.05~0.8 °/px）
+        if abs(px) >= 6 and dyaw * px > 0:
+            gx = _clampf(dyaw / px, 0.05, 0.8)
+        if abs(py) >= 6 and dpitch * py > 0:
+            gy = _clampf(dpitch / py, 0.05, 0.8)
+        rec["gain"] = [round(gx, 4), round(gy, 4)]
+        hist.append(rec)
+        st = st2
+        out["deg_per_px"] = [round(gx, 4), round(gy, 4)]
+        out["player"] = [round(v, 3) for v in st["pos"]]
+        out["eye"] = [round(v, 3) for v in st["eye"]]
+        out["yaw"] = round(st["yaw"], 3)
+        out["pitch"] = round(st["pitch"], 3)
+        out["err_yaw"] = round(_wrap180(t_yaw - st["yaw"]), 3)
+        out["err_pitch"] = round(t_pitch - st["pitch"], 3)
+        out["aim_pos"] = st["aim"]
+        out["aim_block_id"] = st.get("aim_block_id")
+    # 轮次用完仍未命中
+    out["ok"] = False
+    out["hit"] = False
+    if st["aim"] is None:
+        out["error"] = "没拿到 Player:GetAimPos —— 不在试玩态（编辑器里没有准星命中）"
+        out["hint"] = "先在编辑器点「试玩」进游戏（mwctl info 的 state 应为 play）；world aim 只在试玩准星模式可用"
+    else:
+        out["error"] = "转了 %d 轮还没命中目标方块（准星现在对着 %s）" % (max_rounds, st["aim"])
+        out["hint"] = ("可能：目标被别的方块挡住 / 超出射线距离 / 增益漂移；"
+                       "看 history 每轮 err→aim；可加大 --rounds 或调小 --max-step")
+    return out
+
+
+async def cmd_world_aim(b, args):
+    """`modgen world aim X Y Z`（v1.2.0）：UGC 实况闭环对准方块。"""
+    tx, ty, tz = args.coords
+    out = await aim_to_block(b, tx, ty, tz,
+                             rounds=getattr(args, "rounds", 8),
+                             deg_per_px=getattr(args, "deg_per_px", 0.165),
+                             steps=getattr(args, "steps", 8),
+                             max_step=getattr(args, "max_step", 160),
+                             settle=getattr(args, "settle", 0.35),
+                             dry_run=getattr(args, "dry_run", False))
+    out["via"] = "ugc"
+    return out
+
+
+async def cmd_world_click_block(b, args):
+    """`modgen world click-block X Y Z`（v1.2.0）：先对准方块 → 对屏幕中心真点一下 → 可选日志断言。"""
+    tx, ty, tz = args.coords
+    target = [int(tx), int(ty), int(tz)]
+    btn = getattr(args, "button", "left") or "left"
+    out = {"ok": False, "target": target, "button": btn, "click_design": list(CENTER_DESIGN)}
+    if not getattr(args, "no_aim", False):
+        aim = await aim_to_block(b, tx, ty, tz,
+                                 rounds=args.rounds, deg_per_px=args.deg_per_px,
+                                 steps=args.steps, max_step=args.max_step,
+                                 settle=args.settle, dry_run=getattr(args, "dry_run", False))
+        out["aim"] = aim
+        if not aim.get("ok"):
+            out["stage"] = "aim"
+            out["error"] = "瞄准未命中：%s" % (aim.get("error") or "准星不在目标方块上")
+            out["hint"] = aim.get("hint")
+            return out
+        if getattr(args, "dry_run", False):
+            out["ok"] = True
+            out["dry_run"] = True
+            out["note"] = "dry-run：只瞄准不点击"
+            return out
+    expects = list(getattr(args, "expect_log", None) or [])
+    if expects:
+        # 先清空调试日志缓存，避免旧日志把断言误判成通过
+        try:
+            await b.call("read_debug_log", {"limit": 1, "clear": True})
+            out["logs_cleared"] = True
+        except Exception as exc:
+            out["logs_cleared"] = False
+            out["logs_clear_error"] = str(exc)[:160]
+    cx, cy = CENTER_DESIGN
+    cargv = ["click", str(int(cx)), str(int(cy)), "--allow-captured"]
+    if btn == "right":
+        cargv.append("--right")
+    okc, oc = _mwctl(*cargv, quiet=True)
+    out["clicked"] = bool(okc)
+    out["click_detail"] = (oc or "")[:200]
+    if not okc:
+        out["stage"] = "click"
+        out["error"] = "mwctl click 失败: %s" % (oc or "")[:200]
+        out["hint"] = "确认游戏在试玩·准星捕获态（mwctl info）；vdesk 在跑"
+        return out
+    time.sleep(max(0.0, float(getattr(args, "wait", 0.8) or 0.0)))
+    st2, e2 = await ugc_aim_state(b)
+    if st2 is not None:
+        out["after"] = {"aim_pos": st2.get("aim"), "aim_block_id": st2.get("aim_block_id"),
+                        "yaw": round(st2["yaw"], 3), "pitch": round(st2["pitch"], 3)}
+    else:
+        out["after_error"] = e2
+    ok = True
+    if expects:
+        try:
+            lg = await b.call("read_debug_log", {"limit": 500})
+            flat = flatten_log(lg)
+            texts = [entry_text(e) for e in flat]
+        except Exception as exc:
+            out["stage"] = "log"
+            out["error"] = "读调试日志失败: %s" % str(exc)[:200]
+            out["hint"] = "确认游戏里调试日志「全量监控」开着"
+            return out
+        matched, missing = [], []
+        for need in expects:
+            hits = [t for t in texts if need in t]
+            if hits:
+                matched.append({"expect": need, "hit": True, "count": len(hits),
+                                "sample": hits[-1][:220]})
+            else:
+                missing.append(need)
+        out["matched_logs"] = matched
+        out["missing_logs"] = missing
+        if missing:
+            ok = False
+            out["stage"] = "expect-log"
+            out["error"] = "点完没在调试日志里找到: %s" % " | ".join(missing)
+            out["hint"] = ("看 out['after'] 准星是否还在目标上；或在界面/方块脚本关键分支补 print；"
+                           "下面 logs_tail 是清空后新产生的最后几条日志")
+            out["logs_tail"] = [t[:200] for t in texts[-12:]]
+    out["ok"] = ok
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -2907,44 +3214,6 @@ async def cmd_world(md, args):
                 "histogram": [{"id": k[0], "data": k[1], "count": n} for k, n in top],
                 "world_token": token}
 
-    if wc == "aim":
-        # P1-6：按玩家眼位 → 目标坐标算 yaw/pitch，再转成 relmove 像素增量（MC 约定：yaw=0 朝 +Z，+90 朝 -X；
-        # pitch 正=抬头）。游戏里读不到当前视角 → 当前 yaw/pitch 由 --cur-yaw/--cur-pitch 传入（默认 0/0）。
-        import math
-        try:
-            ppos, perr = await _read_player_pos_md()
-        except Exception as e:
-            ppos, perr = None, str(e)
-        if ppos is None:
-            return {"ok": False, "error": "拿不到玩家坐标（minidive）: %s" % perr,
-                    "hint": "确认 MINIDIVE_ROOT/minidive_root 配好且本命令与游戏同会话（vdesk 下用 world 命令转发）"}
-        tx, ty, tz = args.coords
-        ex, ey, ez = float(ppos[0]), float(ppos[1]) + float(args.eye), float(ppos[2])
-        dx, dy, dz = tx - ex, ty - ey, tz - ez
-        horiz = math.sqrt(dx * dx + dz * dz)
-        target_yaw = math.degrees(math.atan2(-dx, dz))      # yaw=0 → +Z；+90 → -X
-        target_pitch = math.degrees(math.atan2(dy, horiz))  # 正=抬头
-        dyaw = (target_yaw - args.cur_yaw + 180.0) % 360.0 - 180.0
-        dpitch = target_pitch - args.cur_pitch
-        k = float(args.deg_per_px) or 0.15
-        mvx = int(round(dyaw / k))
-        mvy = int(round(-dpitch / k))     # 抬头 = 鼠标往上（dy 负）
-        out = {"ok": True, "player": ppos, "eye": [ex, ey, ez], "target": [tx, ty, tz],
-               "dist": round(math.sqrt(dx * dx + dy * dy + dz * dz), 2),
-               "target_yaw": round(target_yaw, 2), "target_pitch": round(target_pitch, 2),
-               "delta_yaw": round(dyaw, 2), "delta_pitch": round(dpitch, 2),
-               "relmove": [mvx, mvy], "deg_per_px": k, "applied": False}
-        if args.dry_run:
-            out["dry_run"] = True
-            return out
-        okm, om = _mwctl("relmove", str(mvx), str(mvy), "--steps", str(args.steps), quiet=True)
-        out["applied"] = bool(okm)
-        out["mwctl"] = (om or "")[:200]
-        out["note"] = ("若朝向没对准：游戏灵敏度换算不是 %.2f°/px，或当前视角不是 (%s,%s)；"
-                       "可用 --dry-run 看目标角、调 --cur-yaw/--cur-pitch/--deg-per-px 后重试"
-                       % (k, args.cur_yaw, args.cur_pitch))
-        return out
-
     if wc == "set":
         x, y, z = args.coords
         cur = await md.read([(x, y, z)])
@@ -3219,16 +3488,38 @@ def build_parser():
     wb.add_argument("--top", type=int, default=20)
     add_out(wb)
 
-    wa = ws.add_parser("aim", help="P1-6：算并（默认）转动视角对准世界坐标 (x,y,z)：从 minidive 玩家坐标算 yaw/pitch → mwctl relmove")
+    wa = ws.add_parser("aim", help="v1.2.0：UGC 实况闭环对准方块 (x,y,z)：读真实 yaw/pitch + Player:GetAimPos，"
+                                   "mwctl relmove 每轮按实测增益校正，直到准星命中（需在试玩态）")
     wa.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
-    wa.add_argument("--eye", type=float, default=1.62, help="眼位高出脚底多少格（默认 1.62）")
-    wa.add_argument("--cur-yaw", dest="cur_yaw", type=float, default=0.0, help="当前水平朝向角（度；默认 0，按 MC 约定 yaw=0 朝 +Z、+90 朝 -X）")
-    wa.add_argument("--cur-pitch", dest="cur_pitch", type=float, default=0.0, help="当前俯仰角（度；正=抬头，负=低头）")
-    wa.add_argument("--deg-per-px", dest="deg_per_px", type=float, default=0.15,
-                    help="每像素鼠标位移转多少度（默认 0.15；不准就多试几次或传 --dry-run 看目标角）")
-    wa.add_argument("--steps", type=int, default=8, help="relmove 分几步走（默认 8）")
-    wa.add_argument("--dry-run", action="store_true", help="只算目标 yaw/pitch 和要转的像素，不动鼠标")
+    wa.add_argument("--rounds", type=int, default=8, help="最多转几轮（默认 8）")
+    wa.add_argument("--deg-per-px", dest="deg_per_px", type=float, default=0.165,
+                    help="初始灵敏度 度/像素（默认 0.165；每轮用实测 Δ角/px 自动更新）")
+    wa.add_argument("--steps", type=int, default=8, help="relmove 分几步走（默认 8；实测 steps=1 的大位移可能无效）")
+    wa.add_argument("--max-step", dest="max_step", type=int, default=160, help="单轮 relmove 像素上限（默认 160）")
+    wa.add_argument("--settle", type=float, default=0.35, help="每轮 relmove 后等多久再读状态（秒，默认 0.35）")
+    wa.add_argument("--dry-run", action="store_true", help="只读实况状态 + 算目标角/第一轮像素，不动鼠标")
+    # 兼容 1.1 旧参数（接受但忽略：v1.2 起角度/眼位直接从 UGC 读，不用手传）
+    wa.add_argument("--eye", type=float, default=None, help=argparse.SUPPRESS)
+    wa.add_argument("--cur-yaw", dest="cur_yaw", type=float, default=None, help=argparse.SUPPRESS)
+    wa.add_argument("--cur-pitch", dest="cur_pitch", type=float, default=None, help=argparse.SUPPRESS)
     add_out(wa)
+
+    wcb = ws.add_parser("click-block", help="v1.2.0：先 world aim 对准方块 (x,y,z)，再对屏幕中心真点一下（试玩准星捕获态）"
+                                             "→ 触发 PlayerClickBlock；可 --expect-log 断言调试日志")
+    wcb.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
+    wcb.add_argument("--button", choices=["left", "right"], default="left",
+                     help="left=左键（默认，触发 PlayerClickBlock）/ right=右键（使用/交互）")
+    wcb.add_argument("--rounds", type=int, default=8)
+    wcb.add_argument("--deg-per-px", dest="deg_per_px", type=float, default=0.165)
+    wcb.add_argument("--steps", type=int, default=8)
+    wcb.add_argument("--max-step", dest="max_step", type=int, default=160)
+    wcb.add_argument("--settle", type=float, default=0.35)
+    wcb.add_argument("--wait", type=float, default=0.8, help="点完等多久再读状态/日志（秒，默认 0.8）")
+    wcb.add_argument("--expect-log", dest="expect_log", action="append", default=None, metavar="SUBSTR",
+                     help="点完后要求出现在调试日志里的子串（可多次=都要出现）；点击前会先清空调试日志缓存，避免旧日志误判")
+    wcb.add_argument("--no-aim", dest="no_aim", action="store_true", help="不瞄准，直接对屏幕中心点一下")
+    wcb.add_argument("--dry-run", action="store_true", help="只瞄准不点击")
+    add_out(wcb)
 
     wse = ws.add_parser("set", help="设一格方块: x y z id [--data D]（自动备份 journal，可 world restore 还原）")
     wse.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
@@ -3815,13 +4106,24 @@ async def main(argv):
 
     try:
         if args.cmd == "world":
-            # minidive 通道：不连 11460，直接开 minidive 的 stdio MCP 会话
             if not getattr(args, "world_cmd", None):
                 ap.print_help()
                 return 0
-            from minidive_link import open_minidive
-            async with open_minidive() as md:
-                out = await cmd_world(md, args)
+            if args.world_cmd in ("aim", "click-block"):
+                # v1.2.0：aim / click-block 走 11460 的 MCP（exec_lua ugc 读实况 + read_debug_log），不用 minidive
+                async with streamablehttp_client(URL) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        b = Bridge(session)
+                        if args.world_cmd == "aim":
+                            out = await cmd_world_aim(b, args)
+                        else:
+                            out = await cmd_world_click_block(b, args)
+            else:
+                # minidive 通道：不连 11460，直接开 minidive 的 stdio MCP 会话
+                from minidive_link import open_minidive
+                async with open_minidive() as md:
+                    out = await cmd_world(md, args)
         else:
             async with streamablehttp_client(URL) as (read, write, _):
                 async with ClientSession(read, write) as session:

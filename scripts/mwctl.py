@@ -2509,6 +2509,128 @@ def cmd_ocr(args):
         print(ln)
 
 
+# ---------------- v1.2.0 轻量视觉校验：固定 ROI 的 OCR 断言 + 回归截图 ----------------
+def _design_roi_to_img(g, roi):
+    """设计坐标 ROI (x1,y1,x2,y2 ∈ 1296×759 参考系) → 窗口截图像素框 (ix1,iy1,ix2,iy2)。
+    capture_window() 得到的是整窗图（含边框：客户区原点在 (bx,by)、缩放系数 k）。"""
+    x1, y1, x2, y2 = [float(v) for v in roi]
+    k, bx, by = g["k"], g["bx"], g["by"]
+    ix1 = int(round(bx + x1 * k))
+    iy1 = int(round(by + y1 * k))
+    ix2 = int(round(bx + x2 * k))
+    iy2 = int(round(by + y2 * k))
+    if ix2 < ix1:
+        ix1, ix2 = ix2, ix1
+    if iy2 < iy1:
+        iy1, iy2 = iy2, iy1
+    return ix1, iy1, ix2, iy2
+
+
+def _roi_crop_from_snapshot(roi, img=None, g=None):
+    """截一次窗口（或复用传入的 img/g）→ 裁出 ROI。返回 (crop, px_box)。"""
+    if img is None or g is None:
+        img, g, _cap = snapshot()
+    ix1, iy1, ix2, iy2 = _design_roi_to_img(g, roi)
+    ix1 = max(0, min(img.width - 1, ix1)); iy1 = max(0, min(img.height - 1, iy1))
+    ix2 = max(0, min(img.width, ix2));     iy2 = max(0, min(img.height, iy2))
+    if ix2 - ix1 < 2 or iy2 - iy1 < 2:
+        raise SystemExit("[mwctl] ROI 太小/在窗口外: 设计坐标 %s → 图像像素 (%d,%d)-(%d,%d)（窗口 %dx%d）"
+                         % (list(roi), ix1, iy1, ix2, iy2, img.width, img.height))
+    return img.crop((ix1, iy1, ix2, iy2)), (ix1, iy1, ix2, iy2)
+
+
+def _roi_eval(lines, expects, greps):
+    """对 OCR 行做断言：missing=expects 里没在任何一行（归一化后）出现的；matched=过 --grep 过滤后的行。"""
+    nlines = [norm_text(l) for l in lines]
+    missing = [e for e in expects if not any(norm_text(e) in n for n in nlines)]
+    if greps:
+        ng = [norm_text(g) for g in greps]
+        matched = [l for l, n in zip(lines, nlines) if any(g in n for g in ng)]
+    else:
+        matched = list(lines)
+    return matched, missing
+
+
+def cmd_ocr_roi(args):
+    """v1.2.0：只对固定 ROI（设计坐标 1296×759）做 OCR；--expect 断言（可多个=AND，轮询到 --timeout）；
+    --grep 过滤输出行；--json 输出单行 JSON（给脚本/CI）；--save 存 ROI 裁剪图（回归证据）。退出码 0=ok / 1=expect 没等到。"""
+    import json as _json
+    roi = [int(v) for v in args.roi]
+    expects = list(getattr(args, "expect", None) or [])
+    greps = list(getattr(args, "grep", None) or [])
+    timeout = float(getattr(args, "timeout", 8.0) or 0) if expects else 0.0
+    poll = max(0.05, float(getattr(args, "poll", 0.4) or 0.4))
+    t0 = time.time()
+    crop = px = lines = None
+    matched, missing = [], expects
+    while True:
+        crop, px = _roi_crop_from_snapshot(roi)
+        lines = _ocr_lines(crop, args.up)
+        matched, missing = _roi_eval(lines, expects, greps)
+        if not expects or not missing or (time.time() - t0) >= timeout:
+            break
+        time.sleep(poll)
+    elapsed = round(time.time() - t0, 2)
+    ok = (not expects) or (not missing)
+    saved = None
+    if getattr(args, "save", None):
+        saved = os.path.abspath(args.save)
+        d = os.path.dirname(saved)
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        crop.save(saved)
+    res = {"ok": bool(ok), "roi": roi, "px_roi": list(px), "expect": expects, "missing": missing,
+           "matched": matched, "lines": lines, "elapsed": elapsed, "saved": saved, "up": args.up}
+    if getattr(args, "json", False):
+        print(_json.dumps(res, ensure_ascii=False))
+    else:
+        if expects:
+            print(("MATCH (%.1fs): %s" % (elapsed, " / ".join(expects))) if ok
+                  else ("NO MATCH in %.1fs: 还缺 %s" % (elapsed, " / ".join(missing))))
+        print("ROI %s → px %s  %dx%d  行数 %d" % (roi, list(px), crop.width, crop.height, len(lines)))
+        for l in matched:
+            print("  | " + l)
+        if saved:
+            print("saved " + saved)
+    if not ok:
+        sys.exit(1)
+
+
+def _default_snaps_dir():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "..", "modgen", "logs", "snaps"), os.path.join(here, "modgen", "logs", "snaps")):
+        cand = os.path.normpath(cand)
+        if os.path.isdir(os.path.dirname(cand)):
+            return cand
+    return os.path.join(os.getcwd(), "snaps")
+
+
+def cmd_snap(args):
+    """v1.2.0 回归截图：按标签在关键节点存一张 PNG（可 --roi 只截一块）。
+    默认目录 <PKG>\\modgen\\logs\\snaps\\<YYYYmmdd_HHMMSS>_<标签>.png；--json 输出 {ok,path,w,h}。"""
+    import json as _json
+    img, g, _cap = snapshot()
+    px = None
+    if getattr(args, "roi", None):
+        img, px = _roi_crop_from_snapshot(args.roi, img=img, g=g)
+    label = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", str(args.label or "snap")).strip("_")[:60] or "snap"
+    d = os.path.abspath(args.dir) if getattr(args, "dir", None) else _default_snaps_dir()
+    if not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    name = "%s_%s.png" % (time.strftime("%Y%m%d_%H%M%S"), label)
+    path = os.path.join(d, name)
+    n = 1
+    while os.path.exists(path):
+        n += 1
+        path = os.path.join(d, "%s_%s_%d.png" % (time.strftime("%Y%m%d_%H%M%S"), label, n))
+    img.save(path)
+    res = {"ok": True, "path": path, "w": img.width, "h": img.height, "roi": getattr(args, "roi", None) or None, "px_roi": list(px) if px else None}
+    if getattr(args, "json", False):
+        print(_json.dumps(res, ensure_ascii=False))
+    else:
+        print("saved %s %dx%d" % (path, img.width, img.height))
+
+
 def _mwce_root_and_modgen():
     here = os.path.dirname(os.path.abspath(__file__))
     for c in (os.path.join(here, "..", "modgen", "modgen.py"), os.path.join(here, "modgen", "modgen.py")):
@@ -2717,6 +2839,24 @@ def build_parser():
     s.add_argument("file", nargs="?")
     s.add_argument("--up", type=float, default=2.0, help="放大倍数（默认 2）")
     s.set_defaults(fn=cmd_ocr)
+
+    s = sub.add_parser("ocr-roi", help="v1.2.0：只对固定 ROI（设计坐标 1296x759）做 OCR + 关键词断言（--expect 可多次=AND，轮询到 --timeout；--json 给脚本用）")
+    s.add_argument("roi", nargs=4, type=int, metavar=("X1", "Y1", "X2", "Y2"), help="设计坐标 ROI（1296x759 参考系，随窗口缩放自动换算）")
+    s.add_argument("--expect", action="append", default=[], help="ROI 内必须出现的文字（可多次=全部都要有）；会轮询到 --timeout")
+    s.add_argument("--grep", action="append", default=[], help="只输出含此子串的行（可多次=任一命中）；不影响 --expect 判定")
+    s.add_argument("--timeout", type=float, default=8.0, help="--expect 时最多等多少秒（默认 8）")
+    s.add_argument("--poll", type=float, default=0.4, help="轮询间隔秒（默认 0.4）")
+    s.add_argument("--up", type=float, default=2.0, help="OCR 放大倍数（默认 2）")
+    s.add_argument("--json", action="store_true", help="输出单行 JSON（ok/roi/px_roi/missing/matched/lines/elapsed/saved）")
+    s.add_argument("--save", default=None, help="把 ROI 裁剪图存到该路径（回归证据）")
+    s.set_defaults(fn=cmd_ocr_roi)
+
+    s = sub.add_parser("snap", help="v1.2.0 回归截图：按标签存一张 PNG（默认 <PKG>\\modgen\\logs\\snaps\\<时间>_<标签>.png；可 --roi）")
+    s.add_argument("label", help="标签，如 ui_open / toast_insufficient / bench_100")
+    s.add_argument("--dir", default=None, help="输出目录（默认 <PKG>\\modgen\\logs\\snaps）")
+    s.add_argument("--roi", nargs=4, type=int, metavar=("X1", "Y1", "X2", "Y2"), help="只截这个设计坐标 ROI")
+    s.add_argument("--json", action="store_true", help="输出单行 JSON（ok/path/w/h）")
+    s.set_defaults(fn=cmd_snap)
 
     s = sub.add_parser("logs", help="读游戏内真实脚本调试日志（ScriptLog 缓存；内部调 modgen.py logs，不是 OCR）")
     s.add_argument("--grep", default=None, help="只留消息里含该子串的条目")

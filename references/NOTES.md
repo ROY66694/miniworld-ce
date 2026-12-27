@@ -1586,3 +1586,75 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
   - `start.ps1` 两条路径真机实测：① 11460 是本安装目录 mwrc 占着 → `already listening on 11460 (pid=12048 ...; 属于本安装目录)` 复用；② 用 `C:\Program Files\Python313\python.exe -m http.server 11460` 冒充外部占用 → 打印 `! 11460 被【不是本安装目录】的进程占着：pid=16784 python.exe C:\Program Files\Python313\python.exe` → `killed pid 16784` → `started (pid 8028, mwrc 2.0.1)`，端口新主人 = 本安装目录 .venv 的 `mwrc.exe --no-hotreload`。**P0-2 端到端通过**。小瑕疵：`started (pid ...)` 那行 `+` 是 PS 拼接数组的显示小毛病（无功能影响）。
   - 坑（安装器 1.1.0 发现）：**升级时若 mwrc 正在运行**（`mwrc.exe --no-hotreload` 从安装目录 `.venv` 起的，pid 14764/14264），`install_config.ps1` 的 `pip install -e` 在卸载旧 `mwrc-console` 时被 `WinError 32 mwrc.exe 占用` 打断 → `mwrc-console` 只剩 `~wrc_console-2.0.1.dist-info`（metadata 丢失，`importlib.metadata.version('mwrc-console')` 抛 `PackageNotFoundError`，`[WARN] venv 依赖验证失败`）。修复：`Stop-Process` 掉旧 mwrc → 删 `site-packages\~*` 残留 → `.venv\Scripts\python.exe -m pip install -e third_party\mwrc-main -e third_party\miniworld-mcp-main` → 重新验证 `mwrc-console 2.0.1 / miniworld-mcp 3.2.0 / pillow 13.0.0` 正常 → `start.ps1` 重启。**升级前先停 mwrc**（`Get-NetTCPConnection -State Listen -LocalPort 11460` 找 pid 杀之）就能避开；安装器本身未改（不属反馈范围）。
   - 已把 1.1.0 的 `SKILL.md`、`references\*`、`scripts\*` 同步到豆包 `.user_skills\miniworld-ce` 与 `.user_skills\mini-world-console`（后者 SKILL.md 的 frontmatter `name:` 保持 `mini-world-console`）。
+
+---
+
+## ㉕ 2026-12-27 · MWCE 1.2.0：少看图 —— `mwctl ocr-roi` / `snap` + UGC 闭环瞄准（`world aim` 重写）+ `world click-block` + 测试规范
+
+**起因**：《冰封末日》开发 AI 的复盘（见 `冰封末日/docs/MWCE工具反馈_2026-12-27.md` 追加段）—— 开发中几十次 `vdesk.py shot` 截图 + 裁剪放大识图，真正必须看图的只有「UI 长什么样、Toast 写了什么、是否被遮挡」；其余（准星相对机器位置、是否进入试玩、Toast 文案、进度百分比、HUD 数值）都应该用结构化信号。三项全做（用户勾选）：① `mwctl ocr-roi` / `snap`；② 瞄准做实（真机实测 API → 重写 `world aim` → 新增 `world click-block`）；③ 测试规范写进 SKILL/文档。
+
+### ① `mwctl ocr-roi` + `snap`（`scripts\mwctl.py`）
+
+- `_design_roi_to_img(g, roi)`：设计坐标（1296×759 参考系）→ 窗口图像素：`k = g["w"]/1296`，`px = ( (roi[0]+bx)*k, (roi[1]+by)*k, (roi[2]+bx)*k, (roi[3]+by)*k )` 取整（bx=8,by=31 为窗口边框）。`_roi_crop_from_snapshot(roi)` 调 `snapshot()` 截当前窗口 → 裁剪；`_roi_eval(lines, expects, greps)` 做 expect AND 判定 + grep 过滤。
+- `cmd_ocr_roi(args)`：`ocr-roi X1 Y1 X2 Y2 [--expect S ...] [--grep S ...] [--timeout 8] [--poll 0.4] [--up 2] [--json] [--save F]`；有 `--expect` 时轮询到 `--timeout`；输出 `{ok, roi, px_roi, expect, missing, matched, lines, elapsed, saved, up}`；`--json` 单行 JSON；`--save` 存 ROI 裁剪图；**退出码 0=ok / 1=expect 没等到**。
+- `cmd_snap(args)`：`snap 标签 [--roi X1 Y1 X2 Y2] [--dir D] [--json]` → `<PKG>\modgen\logs\snaps\<YYYYmmdd_HHMMSS>_<标签>.png`（标签清洗 `[^0-9A-Za-z_\-\u4e00-\u9fff]→_`、≤60 字；重名加 `_2`）；`--json` → `{ok,path,w,h,roi,px_roi}`。
+- parser：`ocr-roi` 放在 `ocr` 后、`snap` 放在它后面（约 2843–2859 行）。
+- 单测 `工作文件\脚本\test_mwctl_ocr_roi.py`（mock `snapshot`/`_ocr_lines`）：ROI 换算 k=1 → (108,81,508,231)、k=0.5 → (58,56,258,131)；`--expect` 第 1 次缺词第 2 次命中（轮询生效）`ok=true, matched=["材料不足：积雪×3 → 冰块×1 需要3，你有0"]`；expect 失败退出码 1。全过。
+
+### ② 瞄准做实：UGC API 真机探测（试玩态，`exec_lua mode=ugc`）
+
+探测脚本：`工作文件\脚本\`（`lua_ugc.py -e` 内联 / `probe_*.lua`），输出在 `工作文件\探针输出\`（`probe_cam_keys.txt` = Player 99 / Actor 91 / World 86 个方法名全表；`bfwc_world_script.lua` = 世界组件源码 63292 字节）。
+
+| API | 结果 |
+|---|---|
+| `Player:GetHostUin()` | ✅ 1422646183 |
+| `Actor:GetPosition(u)` | ✅ 3 数字多返回值（脚位，如 -687.25,65,664.25） |
+| `Actor:GetEyeHeight(u)` | ✅ 1.42 |
+| `Player:GetRayOriginPos(u)` | ✅ 3 数字（≈脚+1.5，±0.03 浮动） |
+| `Player:GetAimDir(u)` | ✅ 表 {x,y,z} |
+| `Player:GetAimPos(u)` | ✅ **3 个整数 = 准星命中的方块坐标**（编辑器态为空/nil，仅试玩态有） |
+| `Actor:GetFaceYaw(u)` / `Actor:GetFacePitch(u)` | ✅ 度。约定：forward.x=-sin(yaw)、forward.z=-cos(yaw)、forward.y=-sin(pitch)；yaw=-180→+Z、yaw=-90→+X；**pitch 正=低头** |
+| `Actor:SetFaceYaw/SetFacePitch` | ⚠ 返回 true 并即时改值，**下一帧被相机覆盖**（对玩家无效）→ 不能用来瞄准 |
+| `Player:RotateCamera/ResetCameraAttr/ChangeViewMode` | ❌ 返回 true 无实际效果 |
+| `Player:SetCameraRotTransformTo(u,{x=0,y=60,z=0})` | ❌ false |
+| `Player:SetCameraPosTransformBy(u, …)` | ❌ 报错（内部 Lua wrapper `.../luascript/ugc/framework/services/Player.lua:2639`） |
+| `World:GetRayBlock / GetRayLength / GetDirRayDetection / CalcDirectionByYawAngle` | ❌ 各种参数组合都 nil/空；`World.CalcDirectionByCoord` 返回向量表（未深入） |
+| `Block:GetBlockID(x,y,z)` | ✅ 任意方块；自定义方块是字符串 `r0_...` |
+
+- 机器坐标（UGC `Block:GetBlockID` 扫 ±8 找到）：CONVERT（热量工作台）`r0_7720874452435327911_9729` @ (-687,64,664)；RESTORE（加热台）`r0_7720872644254096295_9658` @ (-688,64,663)。
+- 原型 `工作文件\脚本\aim_probe.py`（venv python）：读状态 → `target_yaw=deg(atan2(-dx,-dz))`、`target_pitch=deg(atan2(-dy,hypot(dx,dz)))`（目标点=方块中心+0.5，眼位=`GetRayOriginPos`）→ `mwctl relmove px py --steps 8` → 读回实测 Δ角/px 更新增益 → 直到 `GetAimPos == 目标`。实测 yaw -93.288/pitch 23.167 一轮 relmove(-98,+120)/steps 8 → aim 命中 [-687,64,664]（yaw -122.76、pitch 55.79，角度误差 13° 仍命中）。
+- **灵敏度非恒定**（Windows 鼠标加速）：50px→0.162–0.168°/px；-98px→0.30°/px；+120px→0.27°/px；单步 100px/steps 1 无效（必须 `--steps 8`）。→ 必须闭环自适应（初值 0.165/0.168，每轮 `gx=Δyaw/px`，clamp 0.05–0.8，限幅 160px/轮）。
+
+### ③ `modgen.py` 正式实现（v1.2.0）
+
+- `LUA_AIM_STATE`：一条 ugc Lua 读 uin / 脚位 / 眼位 / yaw / pitch / `Player:GetAimPos` / `Block:GetBlockID(aim)` → `|` 拼接（`NOUIN` / `ERRPOS:` / `ERRYAW:` / `ERRPITCH:` 错误前缀；aim 为空时写 `nil`）。
+- `ugc_aim_state(b)`：`b.ugc(LUA_AIM_STATE, name="modgen_aim_state")` → 解析 returns[0] → `{uin,pos,eye,yaw,pitch,aim,aim_block_id}`。
+- `aim_to_block(b, tx,ty,tz, rounds=8, deg_per_px=0.165, steps=8, max_step=160, settle=0.35, dry_run=False)`：每轮算 `_aim_errors`（t_yaw/t_pitch/e_yaw/e_pitch/dist）→ **`st["aim"] == target` 立即 ok/hit=true 返回** → `px=round(e_yaw/gx)`、`py=round(e_pitch/gy)` → 限幅 → `_mwctl("relmove", px, py, "--steps", steps)` → sleep settle → 重读 → `dyaw=wrap180(new-old)`、`dpitch`；`|px|≥6 且 dyaw·px>0` 才更新 `gx=clamp(dyaw/px,0.05,0.8)`（pitch 同理）→ 记录 history[round]: `{round,yaw,pitch,err_yaw,err_pitch,aim,px,py,dyaw,dpitch,after_aim,gain,result}`。轮次用完：aim 为空 → 「不在试玩态」hint；否则「转了 N 轮没命中」hint（遮挡/超距/增益漂移）。`dry_run` 只读状态 + 算第一轮像素不动鼠标。
+- `cmd_world_aim(b,args)`：`world aim X Y Z [--rounds 8] [--deg-per-px 0.165] [--steps 8] [--max-step 160] [--settle 0.35] [--dry-run]`；**1.1 旧参数 `--eye/--cur-yaw/--cur-pitch` 仍接受但忽略（help=SUPPRESS）**；`out["via"]="ugc"`。
+- `cmd_world_click_block(b,args)`：`world click-block X Y Z [--button left|right] [--rounds 8] [--deg-per-px 0.165] [--steps 8] [--max-step 160] [--settle 0.35] [--wait 0.8] [--expect-log S ...] [--no-aim] [--dry-run]`：
+  1. 先 `aim_to_block`；没命中 → `{ok:false, stage:"aim", error, hint}`；`--dry-run` 到此返回 ok=true。
+  2. 有 `--expect-log` 时先 `read_debug_log {"limit":1,"clear":true}`（清缓存，避免旧日志误判；`logs_cleared`）。
+  3. `_mwctl("click","648","391","--allow-captured"[, "--right"])`（`CENTER_DESIGN=(648,391)` = 1296×759 设计坐标客户区中心）。
+  4. sleep `--wait` → 再读 UGC 状态 → `after:{aim_pos,aim_block_id,yaw,pitch}`。
+  5. 有 `--expect-log`：`read_debug_log(limit=500)` → `flatten_log` → `entry_text`（message+param）逐个 expect 子串 AND → `matched_logs[{expect,hit,count,sample}]` / `missing_logs` / `logs_tail`(最后 12 条)；缺失 → `{ok:false, stage:"expect-log", error, hint, logs_tail}`。
+- `main()`：`args.cmd=="world"` 且 `world_cmd in ("aim","click-block")` → 走 `streamablehttp_client(URL)` MCP 会话建 `Bridge` 调 cmd_world_aim / cmd_world_click_block（不再走 minidive）；其余 world 子命令仍走 `open_minidive()`。`_vdesk_forward_world` 不变（整条 world 命令照旧投进子会话）。旧 `cmd_world` 里的 `wc=="aim"`（minidive 算角 + 手传 cur_yaw）整段删除。
+- `actlog_zh._zh_world` 加 `aim` / `click-block` 中文摘要分支。
+- `modgen.py` 顶部 `import math`。
+
+### 真机验证（2026-12-27，vdesk session 7，冰封末日世界 83478407011239 试玩态，minigameapp pid 15100，mwrc 8028）
+
+- `modgen world aim -687 64 664`（`工作文件\探针输出\aim_test_1.json`）：round 1 即 `aim=[-687,64,664]`、`aim_block_id=r0_7720874452435327911_9729` → `ok=true, hit=true, rounds=1`（上一轮探针已把准星留在目标上）。
+- `modgen world click-block -687 64 664 --expect-log 点击机器 --wait 1.0`（`clickblock_test_1.json`）：`logs_cleared=true`、`clicked=true`（click 648,391 → 屏幕 960,551）、`after.aim_pos=[-687,64,664]`、`matched_logs[0].sample="[(16:22:24.494)]Log:  [冰封] 点击机器 kind=convert OpenUIView=true"`、`ok=true`。
+- 转偏后多轮收敛（`aim_test_2.json`）：先关 UI（点 X）→ 自动回到 captured `play` → `mwctl relmove 240 40 --steps 8`（yaw -122.76→-18.537）→ `world aim`：
+  - round 1：yaw -18.537 pitch 71.406，err(-91.136,-3.241)，瞄准 [-688,64,663]（加热台）→ px=-160,py=-20 → dyaw -57.238 → 增益 [0.3577,0.2316]；转完 aim 已是 [-687,64,664]。
+  - round 2：yaw -75.775 pitch 66.774 → 命中（`ok=true, hit=true, rounds=2`）。
+- 经验：**关掉带 `openShowMouse` 的 UI（点 X）后游戏自动回到光标捕获态（captured=True, state=play）**，不用再按 `` ` ``；`play_cursor`（UI 开着）时 relmove 不会转视角，aim 前先确认 `mwctl info` 的 state=play。
+
+### 文档 / 版本 / 测试规范
+
+- `SKILL.md`：标题 v1.2、安装包名 1.2.0；§2 world 段改写 aim + 新增 click-block；§E mwctl 命令块加 `ocr-roi` / `snap`；**新增 §G「自动化测试规范（v1.2.0）：少看图——先日志断言，再固定 ROI OCR，最后才看整屏截图」**（① 关键分支自己 print → `modgen logs --grep` / `click-block --expect-log` / `lua_ugc.py` 查状态；② 固定 ROI OCR 断言 `ocr-roi` + 关键节点 `snap`；③ 瞄准/点击走坐标；④ 验收口径 0～2 张回归截图 + 全程日志断言）；文档索引 NOTES 行加 ㉕；frontmatter description 补 ocr-roi/snap、world aim/click-block、测试。
+- `references\mwctl-readme.md`：新增「v1.2 变更」节（ocr-roi / snap 参数、输出 JSON、退出码、实测例子 + aim/click-block 要点）。
+- `references\lua-api.md`：§8 `Actor:GetRotation` 行改指 §8.1；新增 **§8.1 相机/朝向/准星射线 API**（上面那张表 + 瞄准实操要点）。
+- `installer\build.ps1` 默认 `-Version 1.2.0`、`installer\mwce.iss` 默认 `MyAppVersion "1.2.0"`；README 标题/exe 名/㉕ 更新日志。
+- 同步：`.user_skills\miniworld-ce` 与 `.user_skills\mini-world-console`（SKILL.md 用各自的 frontmatter name；references\* 与 scripts\mwctl.py 直接覆盖）。
+- 已知未查：第一次进试玩时 `minigameapp.exe` 曾崩溃消失一次（重启 + 重新注入后正常；怀疑与编辑器态多次调 `Actor:SetFaceYaw/SetFacePitch` 或加载时序有关，未定论）。

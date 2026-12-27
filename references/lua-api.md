@@ -212,7 +212,7 @@ return Script
 | `Player:GetHostUin()` | ✅ 可用 | `local u = Player:GetHostUin()` → 玩家 uin（数字）。`Player:OpenUIView(u, "<uiid>")` / `HideUIView(u, "<uiid>")` 的第一个参数就是它 |
 | `Actor:GetPosition(u)` | ✅ 可用，**返回 3 个数字的多返回值，不是表** | `local x, y, z = Actor:GetPosition(u)`；写 `local p = Actor:GetPosition(u); p[1]` 会错（p 只是第一个数字） |
 | `Actor:SetPosition(u, x, y, z)` | ✅ 可用 | 四参：uin + 整数坐标。`modgen run --keep-pos` 就是靠它把玩家放回试玩前的位置（`modgen.py _set_ugc_player_pos`） |
-| `Actor:GetRotation` | ❌ 不存在 / 不可用 | 读不到玩家朝向角。要对准某坐标只能用 `modgen world aim`（minidive 玩家坐标算 yaw/pitch → `mwctl relmove` 转鼠标）或自己 `move`+`relmove` 手调 |
+| `Actor:GetRotation` | ❌ 不存在 / 不可用 | 读不到玩家朝向角。**v1.2.0 起改用 `Actor:GetFaceYaw(u)` / `Actor:GetFacePitch(u)`**（见 §8.1），配合 `Player:GetAimPos(u)` 用 `modgen world aim` 闭环对准，或自己 `relmove` |
 | `World:GetAllPlayers` | ❌ `mode=global` 里是 nil | 全局 `World` 没有这个方法；别在 `tools/lua.py`（global）里调 UGC 的 Player/Actor/CustomUI/Backpack，一律换 `mode=ugc` |
 | `Backpack:AddItem(u, item, num)` | ✅ 可用 | 三参：uin、物品 id/描述、数量 |
 
@@ -220,3 +220,28 @@ return Script
 - 脚本组件 `print(...)` 的日志消息前缀带 `[(HH:MM:SS.mmm)]`；`read_debug_log` 返回的脚本条目本身**没有** `timestamp` 字段（游戏按 `timestamp or 0` 排 → 组间乱序），要看时间顺序就用 `modgen logs`（客户端按消息里的时间戳排好再 `--tail N`）。
 - 触发器日志的 `message` 是模板（如 `输出%1%2`），实际值在 `param` 里；`--grep` 同时匹配 message 与 param。
 - `exec_lua` 两种模式参数不同：`global` 要带 `confirm: true`（`tools/lua.py` 已带）；**`ugc` 不带 confirm，带 `name`**（`tools/lua_ugc.py` 已封好）。
+
+### 8.1 相机 / 朝向 / 准星射线 API（2026-12-27 真机实测 · MWCE 1.2.0）
+
+> 环境：试玩态（`isEditorMode=false`）的 `exec_lua(mode=ugc)`；完整方法表快照见开发机的 `probe_cam_keys.txt`（Player 99 / Actor 91 / World 86 个方法）。`modgen world aim` / `click-block` 就建在这组 API 上。
+
+| API | 实测结果 | 说明 / 约定 |
+|---|---|---|
+| `Actor:GetFaceYaw(u)` | ✅ 度（float） | 玩家水平朝向角。实测约定：**forward.x = -sin(yaw)、forward.z = -cos(yaw)** → yaw = -180 朝 +Z，yaw = -90 朝 +X；`target_yaw = deg(atan2(-dx, -dz))`（d = 目标 − 眼位） |
+| `Actor:GetFacePitch(u)` | ✅ 度（float） | **pitch 正 = 低头**；forward.y = -sin(pitch)；`target_pitch = deg(atan2(-dy, hypot(dx, dz)))` |
+| `Actor:SetFaceYaw(u, deg)` / `Actor:SetFacePitch(u, deg)` | ⚠ 返回 true 且当场能读到新值，**但下一帧被相机覆盖回原值**（对玩家无效） | 别拿它瞄准 → 用 `mwctl relmove`（`modgen world aim` 已封装闭环） |
+| `Player:GetRayOriginPos(u)` | ✅ 返回 3 个数字（多返回值） | 射线起点≈眼位（脚位 +约1.42~1.5，实测有 ±0.03 浮动） |
+| `Player:GetAimDir(u)` | ✅ 返回表 `{x, y, z}` | 视线单位方向向量 |
+| `Player:GetAimPos(u)` | ✅ 返回 3 个**整数**（多返回值）= 准星命中的方块坐标；**仅试玩态有**，编辑器态返回空（nil） | 判定「准星是否对准目标方块」最可靠：`ax == tx and ay == ty and az == tz`。注意它给的是方块坐标，不是命中点浮点 |
+| `Block:GetBlockID(x, y, z)` | ✅ | 读任意方块 id；自定义方块返回字符串（如 `r0_7720874452435327911_9729`） |
+| `Player:RotateCamera(u)` / `Player:ResetCameraAttr(u)` / `Player:ChangeViewMode(u)` | ❌ 返回 true 但无实际效果 | 改不了玩家相机朝向 |
+| `Player:SetCameraRotTransformTo(u, {x=0,y=60,z=0})` | ❌ 返回 false | — |
+| `Player:SetCameraPosTransformBy(u, …)` | ❌ 报错（内部 Lua wrapper：`.../luascript/ugc/framework/services/Player.lua:2639`） | — |
+| `World:GetRayBlock` / `World:GetRayLength` / `World:GetDirRayDetection` / `World:CalcDirectionByYawAngle` | ❌ 各种参数组合都返回 nil/空 | 射线检测走 `Player:GetAimPos`；`World.CalcDirectionByCoord` 返回向量表（未深入） |
+
+**瞄准实操要点**（`modgen world aim` 的 `aim_to_block` 就是这么写的）：
+- 目标点取方块中心 `(x+0.5, y+0.5, z+0.5)`；用 `Player:GetRayOriginPos` 当眼位。
+- 鼠标灵敏度**不是常数**（Windows 鼠标加速：实测 0.16–0.36°/px 都有）→ 每轮 `relmove(px,py,--steps 8)` 后重读 yaw/pitch，用 `gx = Δyaw/px`、`gy = Δpitch/py` 更新增益（同号且 |px|≥6 才更新，clamp 0.05–0.8），并限幅 ~120–160px/轮。不要手算一次性转到位。
+- `mwctl relmove` 要用 `--steps 8`（实测 `--steps 1` 的大位移可能无效）。
+- 命中判据用 `Player:GetAimPos == 目标方块坐标`；命中时角度误差可以还很大（实测偏 13° 仍命中，因为方块有体积/视锥容差）。
+- 点击：准星捕获态（`mwctl info` 的 `captured=True`、state=`play`）下对屏幕中心设计坐标 **(648,391)**（= 客户区 1280×720 中心 + 边框 8,31）发 `mwctl click 648 391 --allow-captured` → 触发方块脚本的 `PlayerClickBlock`（`event.blockid / event.x,y,z / event.eventobjid`）。

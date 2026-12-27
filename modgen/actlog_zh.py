@@ -1058,6 +1058,41 @@ def _zh_world(args, out, sub, cat):
         bs = _kv_bullets(out, skip=("ok", "blocks"), maxn=5)
         return zh_make("扫区域方块分布", cat, bs)
 
+    if sub == "aim":
+        tgt = out.get("target") or []
+        tstr = "(%s)" % ",".join(str(v) for v in tgt[:3])
+        ok = out.get("ok") is True
+        aimp = out.get("aim_pos")
+        bs = ["目标方块：%s" % tstr,
+              "准星现在对着：%s%s" % (_val_zh(aimp) if aimp else "（空）",
+                                  (" 方块id=%s" % out.get("aim_block_id")) if out.get("aim_block_id") else ""),
+              "转了 %s 轮；yaw=%s pitch=%s；误差 yaw=%s° pitch=%s°；增益 %s°/px" % (
+                  out.get("rounds"), out.get("yaw"), out.get("pitch"), out.get("err_yaw"),
+                  out.get("err_pitch"), out.get("deg_per_px"))]
+        if out.get("dry_run"):
+            bs.append("dry-run：只读状态+试算，没动鼠标")
+        title = "瞄准方块 %s → %s" % (tstr, ("已命中" if ok else ("试算" if out.get("dry_run") else "没命中")))
+        return zh_make(title, cat, bs, why="" if ok else (out.get("error") or ""),
+                       hint="" if ok else (out.get("hint") or ""))
+
+    if sub == "click-block":
+        tgt = out.get("target") or []
+        tstr = "(%s)" % ",".join(str(v) for v in tgt[:3])
+        ok = out.get("ok") is True
+        aim = out.get("aim") or {}
+        bs = ["目标方块：%s；按钮：%s" % (tstr, out.get("button") or "left"),
+              "瞄准：%s（命中=%s，转了 %s 轮）" % ("命中" if aim.get("ok") else "没命中", aim.get("hit"), aim.get("rounds")),
+              "点击屏幕中心 %s → %s" % (out.get("click_design"), "已点" if out.get("clicked") else "没点上")]
+        if out.get("matched_logs"):
+            bs.append("日志断言通过：%s" % "；".join(m.get("sample", "")[:60] for m in out["matched_logs"][:3]))
+        if out.get("missing_logs"):
+            bs.append("日志里没找到：%s" % " | ".join(out["missing_logs"]))
+        if out.get("dry_run"):
+            bs.append("dry-run：只瞄准没点")
+        title = "点方块 %s → %s" % (tstr, ("成功" if ok else ("dry-run" if out.get("dry_run") else "失败")))
+        return zh_make(title, cat, bs, why="" if ok else (out.get("error") or ""),
+                       hint="" if ok else (out.get("hint") or ""))
+
     return zh_make("世界操作 %s" % (sub or ""), cat, _kv_bullets(out, skip=("ok",), maxn=4))
 
 
