@@ -1478,6 +1478,11 @@ def cmd_info(args):
         print("游戏窗口: hwnd=%s  rect=(%d,%d) %dx%d  client=%dx%d  边框=(%d,%d)" % (
             w["hwnd"], g["left"], g["top"], g["w"], g["h"], g["cw"], g["ch"], g["bx"], g["by"]))
         print("缩放系数 k=%.4f  最小化=%s" % (g["k"], g["iconic"]))
+        if g["w"] != REF_W or g["h"] != REF_H:
+            print("窗口尺寸: %dx%d ≠ 标准 %dx%d → 设计坐标按 k 自动换算；建议 `mwctl fixwin` 恢复标准尺寸" % (
+                g["w"], g["h"], REF_W, REF_H))
+        else:
+            print("窗口尺寸: 标准 %dx%d（k=1，坐标不用换算）" % (REF_W, REF_H))
     else:
         print("游戏窗口: 未找到（没运行？）")
     fg = user32.GetForegroundWindow()
@@ -1488,6 +1493,15 @@ def cmd_info(args):
     clip = clip_rect()
     captured = is_captured()
     print("光标: (%d,%d)  捕获(captured): %s  clip=%s" % (cx, cy, captured, clip))
+    if captured:
+        print("提示: 捕获态点击会被当成视角/攻击 → 先 `mwctl cursor release`（或 click 加 --ensure-cursor）")
+    try:
+        si = session_status()
+        print("会话: session=%s vdesk=%s vdesk_session=%s game_sessions=%s%s" % (
+            si["session"], si["vdesk"], si["vdesk_session"] or "-", si["game_sessions"] or [],
+            "  ⚠ 正在 Console 会话直接操作（未走 vdesk）" if si["downgraded"] else ""))
+    except Exception:
+        pass
     if w:
         print("光标窗口相对坐标: (%d,%d)" % (cx - w["left"], cy - w["top"]))
         if not g["iconic"]:
@@ -1515,6 +1529,55 @@ def cmd_focus(args):
     w = need_window()
     ok = focus_window(w["hwnd"])
     print("已切前台:", ok)
+
+
+def fix_window_to_ref(hwnd=None, w=REF_W, h=REF_H):
+    """把游戏窗口恢复成参考尺寸 1296x759（保持左上角；跑到屏幕外就拉回来）。返回 (before, after, moved)。"""
+    if hwnd is None:
+        hwnd = need_window()["hwnd"]
+    g0 = geom(hwnd)
+    before = (g0["left"], g0["top"], g0["w"], g0["h"])
+    moved = False
+    if g0["w"] != w or g0["h"] != h:
+        if g0["iconic"]:
+            ensure_awake()
+        sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        left, top = g0["left"], g0["top"]
+        if left < 0 or left + w > sw:
+            left = max(0, (sw - w) // 2)
+        if top < 0 or top + h > sh:
+            top = max(0, (sh - h) // 2)
+        # SWP_NOZORDER=0x0004 | SWP_NOACTIVATE=0x0010 → 不抢焦点不改 z 序
+        moved = bool(user32.SetWindowPos(hwnd, 0, int(left), int(top), int(w), int(h), 0x0004 | 0x0010))
+        time.sleep(0.35)
+    g1 = geom(hwnd)
+    return before, (g1["left"], g1["top"], g1["w"], g1["h"]), moved
+
+
+def cmd_fixwin(args):
+    """P2-13：窗口被莫名缩小（1296x759 → 664x542 …）会把设计坐标全弄歪 → 一键恢复标准尺寸。"""
+    w = need_window()
+    ww = getattr(args, "width", None) or REF_W
+    hh = getattr(args, "height", None) or REF_H
+    before, after, moved = fix_window_to_ref(w["hwnd"], ww, hh)
+    print("窗口尺寸: (%d,%d) %dx%d → (%d,%d) %dx%d%s" % (
+        before[0], before[1], before[2], before[3], after[0], after[1], after[2], after[3],
+        "" if moved else ("（本来就是标准尺寸）" if (before[2], before[3]) == (after[2], after[3]) else "（没改成功？）")))
+
+
+def cmd_cursor(args):
+    """P1-8：光标态管理。`mwctl cursor release` = 按 ` 把「捕获/准星」切回光标模式（UI 按钮才点得到）。"""
+    act = getattr(args, "action", None) or "status"
+    cap0 = is_captured()
+    if act == "release":
+        _to_cursor_mode()
+        cap1 = is_captured()
+        print("cursor release: captured=%s -> %s%s" % (
+            cap0, cap1, "" if not cap1 else "（没解除？试试 mwctl postkey ` 或手动按 ` 键）"))
+        if cap1:
+            sys.exit(3)
+    else:
+        print("captured=%s  (释放光标: mwctl cursor release)" % cap0)
 
 
 def cmd_shot(args):
@@ -1545,6 +1608,17 @@ def _resolve_xy(args):
 
 
 def cmd_click(args):
+    # P1-8/9：「捕获/准星」态下点击会被游戏当成视角/攻击 → 坐标点不到 UI，还静默把视角拖歪。
+    if is_captured() and not getattr(args, "allow_captured", False):
+        if getattr(args, "ensure_cursor", False):
+            _to_cursor_mode()
+            print("cursor released (captured was True)")
+        else:
+            sys.stderr.write(
+                "[mwctl] 拒绝点击：鼠标正处于「捕获/准星」态（captured=true）—— 此时点击会被游戏当成视角/攻击，\n"
+                "        点不到 UI。先释放光标：mwctl cursor release（等价于按 ` 键）再重试；\n"
+                "        或直接加 --ensure-cursor 自动释放；确实要在捕获态点（游戏内操作）加 --allow-captured。\n")
+            sys.exit(2)
     sx, sy = _resolve_xy(args)
     button = "right" if args.right else "left"
     if args.atomic:
@@ -2238,7 +2312,7 @@ PHRASES = {
     "状态": phrase_state, "state": phrase_state,
     "等到": phrase_wait_state, "等待状态": phrase_wait_state,
     # 光标
-    "切光标": phrase_cursor, "光标": phrase_cursor, "光标模式": phrase_cursor,
+    "切光标": phrase_cursor, "光标": phrase_cursor, "光标模式": phrase_cursor, "释放光标": phrase_cursor,
     # 脚本编辑器
     "打开脚本": phrase_open_script, "打开脚本框": phrase_open_script, "脚本": phrase_open_script, "脚本编辑器": phrase_open_script,
     "导入": phrase_import, "粘贴": phrase_import, "导入文件": phrase_import,
@@ -2463,7 +2537,20 @@ def build_parser():
     s.add_argument("--right", action="store_true")
     s.add_argument("--double", action="store_true")
     s.add_argument("--atomic", action="store_true", help="绝对移动+按下+抬起 一批发送（应对鼠标被捕获）")
+    s.add_argument("--ensure-cursor", dest="ensure_cursor", action="store_true",
+                   help="点击前若鼠标在捕获/准星态 → 先自动释放光标（= mwctl cursor release）")
+    s.add_argument("--allow-captured", dest="allow_captured", action="store_true",
+                   help="确实要在捕获态点击（游戏内操作）时加；默认捕获态直接拒绝并提示先释放光标")
     s.set_defaults(fn=cmd_click)
+
+    s = sub.add_parser("cursor", help="光标态：status（默认）/ release（= 按 ` 释放光标，回到能点 UI 的光标模式）")
+    s.add_argument("action", nargs="?", default="status", choices=["status", "release"])
+    s.set_defaults(fn=cmd_cursor)
+
+    s = sub.add_parser("fixwin", help="把游戏窗口恢复成标准 1296x759（窗口被莫名缩小导致坐标歪时用）")
+    s.add_argument("--width", type=int, default=None)
+    s.add_argument("--height", type=int, default=None)
+    s.set_defaults(fn=cmd_fixwin)
 
     s = sub.add_parser("move", help="移动鼠标（设计坐标）")
     s.add_argument("x", type=float); s.add_argument("y", type=float)
@@ -2564,6 +2651,63 @@ def build_parser():
     return p
 
 
+# ---------------- 会话 / vdesk 降级保护（P0-4 / P2-18） ----------------
+def _proc_session_id(pid=None):
+    try:
+        s = wintypes.DWORD(0)
+        if pid is None:
+            pid = kernel32.GetCurrentProcessId()
+        if kernel32.ProcessIdToSessionId(int(pid), ctypes.byref(s)):
+            return int(s.value)
+    except Exception:
+        pass
+    return None
+
+
+def _game_sessions():
+    """迷你世界进程所在 Windows 会话号集合（tasklist，不依赖 psutil）。"""
+    sids = set()
+    for nm in ("MicroMiniNew.exe", "minigameapp.exe"):
+        try:
+            r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % nm, "/FO", "CSV", "/NH"],
+                               capture_output=True, timeout=8)
+            txt = r.stdout.decode("mbcs", errors="replace") if r.stdout else ""
+            for line in txt.splitlines():
+                parts = [x.strip().strip('"') for x in line.split('","')]
+                if len(parts) >= 2 and nm.lower() in parts[0].lower():
+                    try:
+                        sid = _proc_session_id(int(parts[1]))
+                        if sid is not None:
+                            sids.add(sid)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return sorted(sids)
+
+
+def _vdesk_state_sid():
+    try:
+        import json
+        base = os.path.join(os.environ.get("TEMP") or tempfile.gettempdir(), "mwce_vdesk")
+        stf = os.path.join(base, "state.json")
+        if os.path.exists(stf):
+            with open(stf, "r", encoding="utf-8") as f:
+                return int(json.load(f).get("session_id") or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def session_status():
+    cur = _proc_session_id()
+    vsid = _vdesk_state_sid()
+    gs = _game_sessions()
+    in_vdesk = bool(vsid and cur == vsid)
+    return {"session": cur, "vdesk_session": vsid, "vdesk": in_vdesk,
+            "game_sessions": gs, "downgraded": (not in_vdesk) and bool(gs)}
+
+
 def _vdesk_forward(argv):
     """MWCE 虚拟桌面（child session）正在运行时：若当前进程不在那个子会话里，
     就把这次 mwctl 调用原样转给 tools/vdesk/vdesk.py 在子会话里执行。
@@ -2609,6 +2753,21 @@ def main(argv=None):
     if _fwd is not None:
         sys.exit(_fwd)
     args = build_parser().parse_args(argv)
+    # P0-4 / P2-18：不许静默在 Console 会话里抢鼠标/焦点
+    try:
+        si = session_status()
+    except Exception:
+        si = None
+    if si and si.get("downgraded"):
+        sys.stderr.write(
+            "⚠ [会话降级] 迷你世界在 Console 会话(session %s) 里跑，本命令也在 session %s 直接操作它 —— "
+            "没走 vdesk 虚拟桌面，会抢鼠标/键盘/焦点。vdesk state.json=%s\n"
+            % (",".join(str(x) for x in si["game_sessions"]) or "?", si["session"],
+               ("session %s" % si["vdesk_session"]) if si["vdesk_session"] else "无(未启动)"))
+        sys.stderr.flush()
+        if os.environ.get("MWCE_REQUIRE_VDESK") == "1":
+            print("[mwctl] MWCE_REQUIRE_VDESK=1：拒绝在 Console 会话直接操作游戏（先修好 vdesk：vdesk.py status → start）")
+            sys.exit(1)
     global _USER_CURSOR
     _USER_CURSOR = cursor_pos()      # v5：记下用户光标位置，命令收尾时还回去
     _set_auto_pos()

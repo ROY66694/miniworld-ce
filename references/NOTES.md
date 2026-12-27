@@ -1376,3 +1376,102 @@ python tools/vdesk/vdesk.py mwctl --timeout 120 <mwctl 参数…>   # 在子会�
 - 本机 `Start-Process powershell.exe` 实际起的是 `pwsh.exe`（PowerShellRedirect），看 `CommandLine` 别按进程名猜；ps1 仍保持 UTF-8 BOM 兼容 5.1。
 - 下拉框宽度 190px：选项文案别超 ~14 个汉字，第一版「标准：标题 + 要点 + 失败原因/建议」被截断 → 改成「标准（标题+要点+原因）」。
 - 启动 viewer 时旧 `pwsh-redirect` 包装进程不影响；重启前按 CommandLine 含 `actlog_viewer.ps1` 全 kill 再起。
+
+---
+
+## ⑳ 外部反馈清单修复（18 条 P0/P1/P2）+ vdesk 登录失败诊断（2026-12-27）
+
+> 来源：另一 AI 用 MWCE 工具链开发模组时提的 18 条问题（P0-1~5 / P1-6~12 / P2-13~18）+「vdesk 起不来」。本轮**全部一起修**：
+> `tools/vdesk/vdesk.py`、`modgen/modgen.py`、`scripts/mwctl.py`、`modgen/actlog_zh.py`、`references/lua-api.md`。
+
+### vdesk 起不来：诊断结论（先看这里）
+
+- 现象：`vdesk.py start` 卡在等子会话的 agent；`%TEMP%\mwce_vdesk\launcher.log` 反复
+  `WTSQueryUserToken ok=False err=1008`（ERROR_NO_TOKEN）→ 之后 `err=2`；`g25_host.log` 的 `Connected` 一直是 0。
+- 根因（Security 日志实锤）：子会话 host 用 `LogonUser`/loopback 自动登录该 Windows 账户时被拒 ——
+  事件 **4625**：`WORKGROUP\<用户> status=0xc000006d sub=0xc000006a logontype=2 proc=User32 ip=127.0.0.1 auth=Negotiate`
+  （`0xc000006a` = 用户名或密码错误）。前一天 12/26 12:21 之后有 13 条同型 `4624` 成功（含子会话 10/12/13），
+  说明「账户有密码且用**密码**登录 console」时子会话自动登录是通的。
+- 判断：这台机器原来没密码（空密码），后来用户手动设了密码；**若 console 是用 PIN / 其它方式登录的**，
+  子会话走 loopback 登录复用不了凭据 → 4625 → host 起不来。
+  处理建议：**注销 console → 用「密码」方式重新登录 → 再 `vdesk.py start`**（PIN 不行就输密码）。
+- 本轮在 `vdesk.py` 里能做的（都做了，见 P0-1/2/3/5/14）：
+  登录失败时不再傻等到超时 —— 立刻读 4625 给中文诊断（「用户名或密码错误（凭据不可用）」）、打印 launcher.log 尾巴、
+  提示「若用 PIN 登录请改用密码」，并**清理** state/agent.json、host 进程和残留子会话（都是可重复执行的）。
+- 环境备注：当时游戏 `MicroMiniNew.exe` 跑在 **Console 会话 (session 1)** 里（`qwinsta` 只有 0/1/65536/65537），
+  `WTSGetChildSessionId` 却返回旧的 id=2（子会话昨晚 0:13 关机已死）→ 就是 P0-1 的「stale child_session_id」。
+
+### 18 条修复对照
+
+| # | 问题 | 修法（落点） |
+|---|---|---|
+| P0-1 | `child_session_id()` 返回已死的旧子会话 id | `vdesk.py`：`WTSEnumerateSessionsW` 枚举校验；stale 视为 0；`cmd_status` 标「stale」并列出 WTS 所有会话 |
+| P0-2 | 登录失败没诊断 | `vdesk.py`：`_diag_logon_fail()` 读 Security 4625（wevtutil + 解析），映射成中文原因 + 建议；附带 launcher.log 尾巴 |
+| P0-3 | 失败后 host/state 残留 | `vdesk.py`：`_start_fail_cleanup()` 杀新起的 host 进程、删 state.json/agent.json/cmd/res、关子会话 |
+| P0-4 | 没走 vdesk 也能静默操作（抢键鼠） | `modgen.py` / `mwctl.py`：检测到「游戏与当前命令都在 Console 会话」→ **stderr 警告** + 结果 JSON 带 `session` / `vdesk` / `session_warning`；设 `MWCE_REQUIRE_VDESK=1` 直接拒绝执行 |
+| P0-5 | 等子会话时不检查会话是否已死 | `vdesk.py` `cmd_start` 等待循环：每轮看 WTS 会话状态 + 宿主进程是否还活着，死了立刻失败走诊断 |
+| P1-6 | UI 工程的「界面脚本」（ScriptDev 组件）读不到/改不了 | `modgen.py`：`modgen ui-script get/save`（= `modgen ui ui-script ...`）—— 自动找组件（`--script-id` → id 前缀 `c<uiid>` → 读候选源码里含 uiid → 唯一候选）；`ui list` 每个工程带 `script_components` + 全局 `ui_script_components` |
+| P1-7 | `Script:PushCustomEvent(...)` 静默失败（踩坑） | `modgen.py`：`static_check_lua()` 静态检查（error：对 `Script` 调未定义方法；warning：用自定义事件却没 `live = self`），`check` / `run` / `ui-script save` 全接；`references/lua-api.md` §2.1 红字 + `live = self` + pcall helper |
+| P1-8 | `openShowMouse=true` 对脚本 `Player:OpenUIView` 打开的 UI 不生效 | `mwctl.py`：`mwctl cursor release`（按 ` 切光标态）；`modgen run` 进试玩后自动 release（`--no-release-cursor` 可关） |
+| P1-9 | 捕获态下 `mwctl click` 静默失效 | `mwctl.py`：`cmd_click` 检测 captured → 默认**拒绝点击**（exit 2，教先 release）；`--ensure-cursor` 自动 release 再点；`--allow-captured` 才放行 |
+| P1-10 | `--expect print` 必须带 displayName 才抓得到 | `modgen.py`：`poll_logs` 改拉**全量**日志后按 组件 id / displayName / 消息含 displayName 过滤 → print 不用再带名字；诊断提示也改写了 |
+| P1-11 | 试玩里没法开 UI / 发聊天触发 OnChat | `modgen.py`：`run --open-ui <uiid>`（exec_lua ugc → `Player:OpenUIView`）、`run --send-chat <text>`（mwctl 真按键 Enter→type→Enter）、`ui test-open --uiid [--close]` |
+| P1-12 | 只能看到自己组件的日志；看不到别的脚本（含界面脚本）报错；nil 尾巴噪声 | `modgen.py`：`clean_log_msg` 去尾部 `,nil`；`run` 结果新增 `all_errors` / `other_component_errors` / `recent_logs`（最后 N 条，默认 15）/ `total_log_entries`；其他组件有错且主诊断空 → `diagnosis.phase="other_component_error"`（`--ignore-other-errors` 可关） |
+| P2-13 | 窗口被莫名缩小，设计坐标全歪 | `mwctl.py`：`mwctl fixwin`（SetWindowPos 恢复 1296×759、拉回屏内）；`mwctl info` 标「标准 / ≠标准」；`modgen run` 进试玩前自动 fixwin |
+| P2-14 | `vdesk.py status` 显示旧子会话 | 同 P0-1（status 带 stale 标注 + WTS 会话列表 + 诊断提示） |
+| P2-15 | `ui opt` 看不出改没改、何时生效 | `modgen.py`：`ui opt` 返回 `before/after/changed/saved`；新增 `ui getopt --uiid` 只读全部开关；文案写明「重进试玩或重新 OpenUIView 才生效」 |
+| P2-16 | MCP facade 工具名对不上 | 文档写明：组件代码读写 = **`component_code`**（`action: "get" / "save"`，save 可带 `check: true`）；没有 `get_component_code` 这个工具（会报 Unknown tool） |
+| P2-17 | 调试命令规范（主控脚本里塞 `ice open` 聊天命令） | 规范：**别在主控脚本里写 `ice open` 之类调试聊天命令**；调试用 `modgen run --open-ui <uiid>` / `--send-chat <text>` / `ui test-open --uiid`；非要用聊天命令就 `--send-chat`，别改主控脚本 |
+| P2-18 | 走 session 1 的操作没标注 | 同 P0-4：所有 modgen / mwctl 结果 JSON 带 `session` / `vdesk`（mwctl `info` 另有 `会话:` 行） |
+
+### 新/改命令速查
+
+```text
+# UI 界面脚本（ScriptDev 组件）
+modgen ui-script get  --uiid <UI工程uiid> [--script-id c...] [--file out.lua]
+modgen ui-script save --uiid <UI工程uiid> --file in.lua [--no-check] [--allow-static]
+modgen ui list         # 每个工程多了 script_components；顶层 ui_script_components
+modgen ui getopt --uiid <uiid>
+modgen ui opt    --uiid <uiid> --open-show-mouse true|false --mask-touch ... --level N
+                              # 返回 before/after/changed/saved
+modgen ui test-open --uiid <uiid> [--close] [--no-shot]     # 试玩里直接开/关 UI
+
+# 试玩
+modgen run --script x.lua --name N --display-name DN --expect "OK" \
+           [--open-ui <uiid>] [--send-chat "ice"] [--recent-logs 15] \
+           [--no-release-cursor] [--allow-static] [--ignore-other-errors] [--keep-playing]
+
+# 窗口 / 光标
+mwctl info                 # 窗口尺寸是否标准 + 缩放系数 k + captured + 会话
+mwctl fixwin               # 恢复 1296x759（越界也拉回来）
+mwctl cursor [status|release]
+mwctl click x y [--ensure-cursor] [--allow-captured]
+mwctl key `                # 手动切光标态（同 cursor release 的效果）
+```
+
+### 实测记录（2026-12-27，活游戏 = Console session 1，编辑器/试玩都跑过）
+
+- `vdesk.py status`：WTS 会话 0=Disconnected / 1=Active / 65536,65537=Listen；raw=2 标 stale、occupied=0。
+- `vdesk.py start --verbose`：stale 提示 → 起 host → 新 session 出现 → agent 等不到 → 立刻 4625 诊断 + launcher.log 尾巴 → 清理干净（`%TEMP%\mwce_vdesk` 无残留、无 child_session_host 进程、qwinsta 无 session 2）。
+- `mwctl cursor status` → `captured=False`；`mwctl info` → 1296x759 标准 k=1.0、会话行 `session=1 vdesk=False game_sessions=[1] ⚠`；stderr 打「会话降级」警告。
+- 离线单测 `cmd_click`（monkeypatch `is_captured→True`）：默认 exit 2 拒绝；`--ensure-cursor` → 先 `_to_cursor_mode()` 再点。
+- `modgen list` → 4 个组件（世界组件/世界组件1 attached=true；界面组件1/界面组件2 attached=false, scope=ui）。
+- `modgen ui list` → 3 个工程 + `ui_script_components=[界面组件1 c<界面脚本组件id>]`。
+- `modgen ui-script get --uiid <UI工程uiid> --file %TEMP%\uis_get.lua` → matched_by=code-ref，320 行 / 11574 B，static_issues=[]。
+- `modgen ui-script save`：坏样例（`Script:PushCustomEvent`）被静态检查拦下（ok=false，error+warning）；同内容 save 回真组件 → `saved=true checked=true`。
+- `modgen ui getopt` → `getOpenShowMouse=true getOpenOtherCloseMe=false getMaskSwitch=false getMaskTouchSwitch=true getLayerLevel=1 GetSystemLayerDefine=0`。
+- `modgen ui opt --open-show-mouse true` → before/after/changed={} / saved=true（同值不误报）。
+- `modgen ui test-open --uiid ... --no-shot` → `OPEN ok=true r=nil uin=…`（试玩中）。
+- `modgen check`：坏脚本 ok=false 且 message 拼上静态错误；真实 61 KB 世界脚本 0 issue。
+- `modgen run`（真世界脚本、同内容幂等保存）：steps 里 `fixwin -> 本来就是标准尺寸`、`cursor release: captured=True -> False`、`open-ui ok=True`、`send-chat 'ice' ok=True type=ok | typed 3 chars`；`log_messages` 只含该组件日志，`recent_logs` 5 条（含界面脚本的 3 条 `[我的界面/组件]…`），`all_errors/other_component_errors=[]`。
+- `actlog_zh` 新映射单测：ui-script get/save、opt、getopt、test-open、run(other_component_error)、5 条新 step 译文全出中文。
+
+### 坑（本轮踩到的）
+
+- **`Bridge.call` 会拆 `structuredContent["result"]`**：`component_code` get 返回的 result 是**代码字符串**本身 → `b.call(...)` 拿到的就是 `str`，不是 dict（别写 `r.get("result")`，会 AttributeError）。`component_code save` 的 result 是 JSON 字符串。
+- **`_mwctl_path()` 要兼容两种布局**：仓库 `scripts/mwctl.py`、开发机工作副本 `mwctl.py`（和 `modgen/` 同级）→ 6 个候选位置都试。
+- **`ui-script` 同时有顶层别名和 `ui ui-script` 子命令**（共用 `_add_ui_script_parsers`）。
+- **`_parse_opt_txt` 要跳过 setter 回显**（`setOpenShowMouse(True)=true` 这种带 `(` 的键不是选项值）。
+- **mwctl 的 stderr 有会话降级警告**：`_mwctl()` 在 rc==0 时只取 stdout，否则步骤说明里全是警告噪声。
+- **`modgen ui list` 里「新建UI2」有 36 节点**：说明 ui_project 索引在 playtest 后恢复正常；但 `ui list` 的 `script_components` 按 id 前缀配（`c<uiid 数字段>`）配不上时走 `ui-script get` 的 code-ref 匹配兜底。
+- **vdesk 子会话登录失败后 4625 只有 `proc=User32 logontype=2 ip=127.0.0.1`**：读事件要 namespace-agnostic（`tag.rsplit("}",1)[-1]`），不同系统 Event XML 带不带 ns 不一样。

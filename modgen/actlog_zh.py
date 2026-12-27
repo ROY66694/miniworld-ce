@@ -163,6 +163,20 @@ def step_zh(s):
         return ""
     if t.startswith("CheckCmpCode"):
         return "语法检查：不通过" if "FAIL" in t else "语法检查：通过"
+    if t.startswith("static_check -> FAIL"):
+        return "Python 静态检查没通过（%s）" % t.split("(", 1)[-1].rstrip(")")
+    m = re.match(r"mwctl fixwin ->\s*(.*)", t)
+    if m:
+        return "窗口归位（恢复 1296x759）：%s" % _s(m.group(1), 60)
+    m = re.match(r"mwctl cursor release ->\s*(.*)", t)
+    if m:
+        return "释放光标（切到光标态）：%s" % _s(m.group(1), 50)
+    m = re.match(r"open-ui (\S+) ->\s*(.*)", t)
+    if m:
+        return "打开 UI %s：%s" % (m.group(1), _s(m.group(2), 50))
+    m = re.match(r"send-chat '(.*)' ->\s*(.*)", t)
+    if m:
+        return "发聊天消息「%s」：%s" % (m.group(1), _s(m.group(2), 40))
     m = re.match(r"updated code via component_code save \((.+)\)", t)
     if m:
         return "更新已有组件的代码（组件 %s）" % m.group(1)
@@ -286,7 +300,7 @@ CAT_BY_CMD = {
     "run": "脚本", "closed-loop": "脚本", "heal": "脚本", "delete": "脚本",
     "attach": "脚本", "cleanup": "脚本", "trigger": "触发器", "blueprint": "蓝图",
     "prefab": "方块/道具", "texture": "贴图", "modpack": "模组包",
-    "world": "世界", "ui": "UI",
+    "world": "世界", "ui": "UI", "ui-script": "UI",
 }
 
 ACTION_BY_CMD = {
@@ -295,17 +309,19 @@ ACTION_BY_CMD = {
     "delete": "删脚本组件", "attach": "挂脚本组件", "cleanup": "批量清理组件",
     "trigger": "触发器验证", "blueprint": "官方蓝图操作", "prefab": "prefab（方块/道具）操作",
     "texture": "贴图→方块", "modpack": "模组包操作", "world": "世界方块操作",
-    "ui": "UI 工程操作",
+    "ui": "UI 工程操作", "ui-script": "UI 界面脚本读写",
 }
 
 PHASE_ZH = {
     "syntax": "脚本语法 / 静态检查没通过",
+    "static": "Python 静态检查没通过（专抓 Script:xxx 这类静默陷阱）",
     "runtime": "脚本运行时报错",
     "no_output": "试玩里没等到这个组件的任何日志（OnStart 可能没跑）",
     "not_in_editor": "回不到编辑模式",
     "create_failed": "创建组件失败",
     "ui": "找不到「试玩」按钮（runModel）",
     "playtest_not_started": "点了试玩但 30 秒内没进到试玩里",
+    "other_component_error": "其他脚本组件（如界面脚本）有报错",
 }
 
 ITEM_KIND_ZH = {
@@ -318,6 +334,8 @@ def _sub_of(args):
     c = getattr(args, "cmd", "") or ""
     if c == "ui":
         return getattr(args, "ui_cmd", None) or ""
+    if c == "ui-script":
+        return "ui-script"
     if c == "world":
         return getattr(args, "world_cmd", None) or ""
     if c == "modpack":
@@ -390,7 +408,7 @@ def zh_for_modgen(args, out):
         why, hint = err_zh(str(err))
         if not str(err).strip():
             why = "命令返回了失败，但没给原因"
-        act = ("UI %s" % (sub or "操作")) if c == "ui" else action
+        act = ("UI %s" % (sub or "操作")) if c in ("ui", "ui-script") else action
         title = "%s失败：%s" % (act, why)
         bs = []
         if out.get("stage"):
@@ -458,6 +476,8 @@ def zh_for_modgen(args, out):
 
     if c == "ui":
         return _zh_ui(args, out, sub, cat)
+    if c == "ui-script":
+        return _zh_ui(args, out, "ui-script", cat)
     if c == "prefab":
         return _zh_prefab(args, out, sub, cat)
     if c == "texture":
@@ -512,6 +532,17 @@ def _zh_run(args, out, cat):
             bs.append("期望日志：命中 %d/%d，还缺：%s" % (len(hit), len(expects), _s("、".join(str(x) for x in miss[:3]), 80)))
     elif logs:
         bs.append("脚本日志：抓到 %d 条" % len(logs))
+    oe = out.get("other_component_errors") or []
+    if oe:
+        cn = []
+        for x in oe[:4]:
+            if isinstance(x, dict) and x.get("cmp_name") and x.get("cmp_name") not in cn:
+                cn.append(x.get("cmp_name"))
+        bs.append("其他组件报错：%d 条%s" % (len(oe), ("（来自：%s）" % "、".join(str(z) for z in cn[:3])) if cn else ""))
+    if not logs and out.get("recent_logs"):
+        rl = [str(x.get("message")) for x in out.get("recent_logs")[:3] if isinstance(x, dict)]
+        if rl:
+            bs.append("最后日志摘录：" + _s(" | ".join(rl), 110))
     if out.get("back_to_editor") is not None:
         bs.append("试玩完回编辑器：" + ("成功" if out.get("back_to_editor") else "没回去"))
     if out.get("duration_s") is not None:
@@ -751,8 +782,53 @@ def _zh_ui(args, out, sub, cat):
                        ["工程 ID：%s" % uiid, "节点：%s" % node, "应用结果：%s" % _s(ap, 110)])
 
     if sub == "opt":
-        return zh_make("改 UI 工程开关 → 已应用", cat,
-                       ["工程 ID：%s" % uiid, "改动：%s" % _s(out.get("applied"), 110), "已保存：%s" % _yn(out.get("saved"))])
+        before = out.get("before") or {}
+        after = out.get("after") or {}
+        changed = out.get("changed") or {}
+        if changed:
+            ch = "；".join("%s：%s → %s" % (k, v[0], v[1]) for k, v in list(changed.items())[:6])
+        else:
+            ch = "值没变（" + _s("，".join("%s=%s" % (k, v) for k, v in list(after.items())[:6]), 90) + "）"
+        return zh_make("改 UI 工程开关 → %s" % ("改了 %d 项" % len(changed) if changed else "前后一样"),
+                       cat, ["工程 ID：%s" % uiid, "改前 → 改后：%s" % ch, "已保存：%s" % _yn(out.get("saved")),
+                             "生效时机：重进试玩或重新 OpenUIView 这个 UI 才生效"])
+
+    if sub == "getopt":
+        opts = out.get("options") or {}
+        return zh_make("读 UI 工程开关：%d 项" % len(opts), cat,
+                       ["工程 ID：%s" % uiid,
+                        "开关：" + _s("；".join("%s=%s" % (k, v) for k, v in list(opts.items())[:8]), 110)])
+
+    if sub == "test-open":
+        o = out.get("open") or {}
+        return zh_make("试玩中直接打开 UI %s → %s" % (uiid, "成功" if o.get("ok") else "失败"), cat,
+                       ["工程 ID：%s" % uiid,
+                        "返回：%s" % _s(o.get("detail") or out.get("error") or "", 100),
+                        "提示：脚本 OpenUIView 开的 UI 要先 mwctl cursor release 才点得到按钮"])
+
+    if sub == "ui-script":
+        uss = out.get("ui_script_cmd") or getattr(args, "ui_script_cmd", None) or "get"
+        cid = out.get("component_id") or ""
+        dn = out.get("display_name") or ""
+        si = out.get("static_issues") or []
+        if uss == "get":
+            bs = ["组件：%s（%s）" % (dn or "?", cid), "匹配方式：%s" % (out.get("matched_by") or "?"),
+                  "大小：%s 行 / %s" % (out.get("lines"), _kb(out.get("bytes")))]
+            if out.get("file"):
+                bs.append("已写到：%s" % _s(out.get("file"), 110))
+            if si:
+                bs.append("静态检查：%d 条提示" % len(si))
+            return zh_make("读界面脚本 %s → %s 行" % (dn or cid, out.get("lines")), cat, bs)
+        ok = out.get("ok") is not False
+        bs = ["组件：%s（%s）" % (dn or "?", cid), "文件：%s" % _s(out.get("file"), 110),
+              "大小：%s" % _kb(out.get("bytes"))]
+        if out.get("saved") is not None:
+            bs.append("已保存：%s" % _yn(out.get("saved")))
+        if si:
+            bs.append("静态检查：%d 条（%s）" % (len(si), _s(si[0].get("message"), 80)))
+        return zh_make("写界面脚本 %s → %s" % (dn or cid, "成功" if ok else "没写成"), cat, bs,
+                       why="" if ok else _s(out.get("error"), 110),
+                       hint="" if ok else "看 static_issues 里的 hint；改完再写一次")
 
     if sub == "img-list":
         rows = out.get("images") or []
@@ -1016,7 +1092,7 @@ def zh_for_exception(args, exc):
     raw = " | ".join(str(x) for x in leaves)
     why, hint = err_zh(raw)
     sub = _sub_of(args)
-    act = ("UI %s" % (sub or "操作")) if c == "ui" else action
+    act = ("UI %s" % (sub or "操作")) if c in ("ui", "ui-script") else action
     title = "%s失败：%s" % (act, why)
     bs = ["原始报错：%s" % _s(leaves[0] if leaves else raw, 130)]
     if len(leaves) > 1:

@@ -3,7 +3,7 @@
 > MiniWorld Creation Engine · GitHub: https://github.com/ROY66694/miniworld-ce · License: MIT
 
 《迷你世界》PC 1.61（开发 3.0）的 **AI 模组生成工具链** —— 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 道具 prefab / 模组包（.mod）/ 触发器 / 自定义 UI 界面 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（**正式发布由用户在游戏里手工完成**）。
-2026-12-26 打包。
+2026-12-26 打包（2026-12-27 更新：⑳ 外部反馈 18 条修复 + vdesk 诊断）。
 
 ---
 
@@ -151,6 +151,19 @@ $mg = '<PKG>\modgen\modgen.py'
 2. 干活时按需查 `references/*.md`（`NOTES.md` 只在遇到怪事时搜）
 3. 开工前先跑 `mwrc\start.ps1` → `mw.ps1 ping` → `modgen.py state` 三连确认链路
 4. **发布交给用户**：AI 只做到「成品 + 试玩验证 + 打包」，最后把成品位置（`.mod` 路径 / prefab uuid / UI 工程名 / 模组名）告诉你；正式发布由你自己在游戏里走「发布」UI + 审核（AI 不自动发布）
+
+## 2026-12-27 更新（⑳：外部反馈 18 条 P0/P1/P2 全修 + vdesk 诊断）
+
+- **vdesk 起不来诊断**：`vdesk.py status` 枚举 WTS 所有会话并标 `stale`（旧的 child_session_id 不作数）；`start` 失败立刻读 Security **4625** 给中文原因 + `launcher.log` 尾巴 + 自动清理残留（state/agent.json/host 进程/子会话）。实锤：若 console 用 **PIN** 登录，子会话 loopback 自动登录会 4625（`0xc000006a`）→ 注销后改用**密码**登录再 start。
+- **会话保护**：没走 vdesk（游戏在 Console 会话 1）时，modgen/mwctl 会在 stderr 打「会话降级」警告，结果 JSON 带 `session`/`vdesk`/`session_warning`；`MWCE_REQUIRE_VDESK=1` 直接拒绝执行。
+- **UI 界面脚本（ScriptDev 组件）**：`modgen ui-script get/save --uiid <UI工程uiid> [--script-id c...] [--file x.lua]`（等价 `ui ui-script …`）；`ui list` 增加 `script_components` / `ui_script_components`。
+- **`Script:PushCustomEvent(...)` 静默陷阱**：`check` / `run` / `ui-script save` 加 Python 静态检查直接拦（error）；`references/lua-api.md` §2.1 给出 `live = self` + pcall helper 正确写法。
+- **光标/窗口**：`mwctl cursor release`（按 ` 切光标态）、`mwctl click` 捕获态默认拒绝（`--ensure-cursor` / `--allow-captured`）、`mwctl fixwin`（恢复 1296×759）；`modgen run` 进试玩后自动 release 光标、进试玩前自动 fixwin。
+- **试玩调试**：`run --open-ui <uiid>` / `--send-chat <text>` / `--recent-logs N` / `--no-release-cursor` / `--allow-static` / `--ignore-other-errors`；`ui test-open --uiid`。
+- **日志**：`run` 改为拉全量日志后按组件 id/displayName 过滤（print 不用再带名字），新增 `all_errors` / `other_component_errors` / `recent_logs` / `total_log_entries`，nil 尾巴自动清；别的组件（含界面脚本）报错会进诊断 `other_component_error`。
+- **UI 开关**：`ui opt` 返回 `before/after/changed/saved`；新增 `ui getopt --uiid`；注明「重进试玩或重新 OpenUIView 才生效」。
+- **工具名事实**：组件代码读写是 `component_code`（`action: get|save`），没有 `get_component_code`；`read_debug_log` 没有按组件过滤参数（modgen 客户端做）。
+- 详见 `SKILL.md` §2/§3/§E/§F 与 `references/NOTES.md` ⑳ 节。
 
 ## 已知限制 / 注意
 

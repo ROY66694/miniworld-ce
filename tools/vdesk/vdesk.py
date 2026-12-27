@@ -55,6 +55,25 @@ _wts.WTSGetChildSessionId.restype = ctypes.c_int
 _wts.WTSLogoffSession.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
 _wts.WTSLogoffSession.restype = ctypes.c_int
 
+
+class _WTS_SESSION_INFOW(ctypes.Structure):
+    _fields_ = [("SessionId", ctypes.c_ulong), ("pWinStationName", ctypes.c_wchar_p), ("State", ctypes.c_int)]
+
+
+_wts.WTSEnumerateSessionsW.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                                        ctypes.POINTER(ctypes.POINTER(_WTS_SESSION_INFOW)),
+                                        ctypes.POINTER(ctypes.c_ulong)]
+_wts.WTSEnumerateSessionsW.restype = ctypes.c_int
+_wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+_wts.WTSFreeMemory.restype = None
+
+WTS_STATE_NAMES = {0: "Active", 1: "Connected", 2: "ConnectQuery", 3: "Shadow", 4: "Disconnected",
+                   5: "Idle", 6: "Listen", 7: "Reset", 8: "Down", 9: "Init"}
+# 算「真实存在、还占着槽位」的子会话状态（Listen=6 / Reset=7 / Down=8 不算）
+_CHILD_ALIVE_STATES = (0, 1, 2, 3, 4, 5, 9)
+# 算「已被别的虚拟桌面登录占用」的状态（Idle/Init 还没登录，不算占用）
+_CHILD_OCCUPIED_STATES = (0, 1, 2, 3, 4)
+
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _k32.OpenProcess.restype = ctypes.c_void_p
 _k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
@@ -71,11 +90,128 @@ VK_NAMES = {
 }
 
 
-def child_session_id() -> int:
+def wts_sessions() -> dict:
+    """WTSEnumerateSessionsW → {sid: (state:int, state_name:str, name:str)}；枚举失败返回 {}。"""
+    pp = ctypes.POINTER(_WTS_SESSION_INFOW)()
+    cnt = ctypes.c_ulong(0)
+    if not _wts.WTSEnumerateSessionsW(None, 0, 1, ctypes.byref(pp), ctypes.byref(cnt)):
+        return {}
+    out = {}
+    try:
+        for i in range(cnt.value):
+            try:
+                s = pp[i]  # ctypes 的 POINTER(SI)[i] 直接返回 SI 实例（不是指针）
+                st = int(s.State)
+                out[int(s.SessionId)] = (st, WTS_STATE_NAMES.get(st, str(st)), s.pWinStationName or "")
+            except (ValueError, AttributeError, OSError):
+                continue
+    finally:
+        try:
+            _wts.WTSFreeMemory(ctypes.cast(pp, ctypes.c_void_p))
+        except Exception:
+            pass
+    return out
+
+
+def raw_child_session_id() -> int:
+    """WTSGetChildSessionId 的原值——可能 stale（API 说有、实际会话不存在）。"""
     x = ctypes.c_ulong(0)
     if _wts.WTSGetChildSessionId(ctypes.byref(x)):
         return int(x.value)
     return 0
+
+
+def child_session_id() -> int:
+    """真实存在的子会话 id；stale 的返回 0。
+
+    坑（2026-12-27 实测）：子会话被系统断开后 WTSGetChildSessionId 仍返回旧 id（如 2），
+    但 WTSEnumerateSessionsW 里根本没有这个会话 → 旧代码误判「被占用」，start 被卡死、
+    kill-session 也清不掉。这里用枚举校验：必须出现在枚举里且不是 Listen/Reset/Down。
+    """
+    sid = raw_child_session_id()
+    if sid <= 1:
+        return 0
+    ss = wts_sessions()
+    if not ss:  # 枚举本身失败：退回 API 原值，别把能用的环境判死
+        return sid
+    st = ss.get(sid)
+    if st is None or st[0] not in _CHILD_ALIVE_STATES:
+        return 0
+    return sid
+
+
+def child_session_occupied() -> int:
+    """真被占用（有登录用户/正在连）的子会话 id；只用来决定要不要拒绝 start。"""
+    sid = child_session_id()
+    if not sid:
+        return 0
+    ss = wts_sessions()
+    if ss and ss.get(sid) and ss[sid][0] not in _CHILD_OCCUPIED_STATES:
+        return 0
+    return sid
+
+
+def _active_cs(st=None) -> int:
+    """state.json 里记的 / API 拿的 session id，必须仍在 WTS 枚举里活着，否则 0。"""
+    if st is None:
+        st = load_json(STATE) or {}
+    sid = st.get("session_id") or child_session_id()
+    if not sid:
+        return 0
+    ss = wts_sessions()
+    if ss and (sid not in ss or ss[sid][0] not in _CHILD_ALIVE_STATES):
+        return 0
+    return int(sid)
+
+
+def _launcher_tail(n=6):
+    try:
+        with open(os.path.join(BASE, "launcher.log"), "r", encoding="utf-8", errors="replace") as f:
+            lines = [l.rstrip() for l in f if l.strip()]
+        return lines[-n:]
+    except Exception:
+        return []
+
+
+def _diag_logon_fail() -> str:
+    """失败诊断：翻最近 15 分钟的 Security 4625 → 一句中文原因。取不到返回空串。"""
+    try:
+        import xml.etree.ElementTree as ET
+        q = "*[System[(EventID=4625) and TimeCreated[timediff(@SystemTime) <= 900000]]]"
+        r = run(["wevtutil", "qe", "Security", "/q:" + q, "/c:1", "/rd:true", "/f:xml"], timeout=20)
+        if r.returncode != 0 or "<Event" not in (r.stdout or ""):
+            return ""
+        root = ET.fromstring(r.stdout.strip())
+        ev = root if root.tag.endswith("Event") else None
+        if ev is None:
+            for ch in list(root):
+                if ch.tag.endswith("Event"):
+                    ev = ch
+                    break
+        if ev is None:
+            return ""
+        d = {}
+        t_raw = ""
+        for it in ev.iter():
+            tag = it.tag.rsplit("}", 1)[-1]
+            if tag == "Data" and it.get("Name"):
+                d[it.get("Name")] = it.text or ""
+            elif tag == "TimeCreated":
+                t_raw = it.get("SystemTime") or ""
+        t = t_raw[:19].replace("T", " ")
+        try:
+            from datetime import datetime, timezone
+            t = datetime.fromisoformat(t_raw.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            pass
+        sub = (d.get("SubStatus") or "").strip().lower()
+        mp = {"0xc000006a": "用户名或密码错误（凭据不可用）", "0xc000006d": "用户名或密码错误（凭据不可用）",
+              "0xc0000234": "账户被锁定", "0xc0000072": "账户被禁用", "0xc000006f": "不在允许登录的时间段"}
+        return ("安全日志 4625：%s 账户 %s 登录被拒【%s】（status=%s sub=%s logonType=%s ip=%s）"
+                % (t, d.get("TargetUserName", "?"), mp.get(sub, "未知原因"),
+                   d.get("Status", "?"), d.get("SubStatus", "?"), d.get("LogonType", "?"), d.get("IpAddress", "?")))
+    except Exception:
+        return ""
 
 
 def logoff(sid: int) -> bool:
@@ -224,61 +360,143 @@ def send(cmd: str, timeout: float = 10.0) -> str:
 
 # ---- 子命令 ----
 
+def _kill_pid(pid):
+    try:
+        pid = int(pid)
+    except Exception:
+        return
+    if pid > 0 and proc_alive(pid):
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+        time.sleep(0.2)
+
+
+def _rm(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def _start_fail_cleanup(st, sid):
+    """start 失败后的收尾：杀宿主 → 注销残余子会话 → 清 state/agent。返回中文清理说明列表。"""
+    notes = []
+    hp = (st or {}).get("host_pid")
+    if hp and proc_alive(hp):
+        _kill_pid(hp)
+        notes.append("已杀宿主 pid=%s" % hp)
+    if sid:
+        try:
+            if logoff(sid):
+                notes.append("已注销子会话 %d" % sid)
+        except Exception:
+            pass
+    save_state(None)
+    _rm(AGENT_JSON)
+    notes.append("已清 state.json / agent.json")
+    return notes
+
+
 def cmd_start(a):
     os.makedirs(BASE, exist_ok=True)
     ensure_built(a.verbose)
     ensure_task(a.verbose)
     st = load_json(STATE) or {}
-    cs = child_session_id()
+    raw = raw_child_session_id()
+    cs = child_session_occupied()
+    if raw and not cs:
+        ss = wts_sessions()
+        stt = ss.get(raw)
+        print("注意：WTSGetChildSessionId 残留返回 %d，但 WTSEnumerateSessions 里%s → 当作无子会话（stale 已忽略）"
+              % (raw, ("状态是 %s，不算占用" % stt[1]) if stt else "没有这个会话"))
+    if st and not proc_alive(st.get("host_pid")):
+        print("清掉上次残留的 state.json（host pid=%s 已不在）" % st.get("host_pid"))
+        save_state(None)
+        _rm(AGENT_JSON)
+        st = {}
     if cs and st.get("session_id") == cs and proc_alive(st.get("host_pid")):
         print("已在运行: session=%d host_pid=%d" % (cs, st["host_pid"]))
     else:
         if cs:
             raise SystemExit("已有子会话 %d 被占用（可能是豆包等别的虚拟桌面）。先执行: python vdesk.py kill-session" % cs)
+        baseline = set(wts_sessions().keys())
         flags = [] if a.visible else ["-hidden"]
         p = subprocess.Popen([HOST_EXE] + flags, cwd=BIN)
         t0 = time.time()
         cs = 0
         while time.time() - t0 < 30:
             if p.poll() is not None:
+                _rm(AGENT_JSON)
                 raise RuntimeError("host 提前退出 code=%s（看 %%TEMP%%\\g25_host.log）" % p.returncode)
             cs = child_session_id()
+            if not cs:
+                # 兜底：WTSGetChildSessionId 可能还卡在旧 id 上 → 直接找枚举里新冒出来的会话
+                for sid, v in wts_sessions().items():
+                    if sid not in baseline and 1 < sid < 65536 and v[0] != 6:
+                        cs = sid
+                        break
             if cs:
                 break
             time.sleep(0.3)
         if not cs:
-            raise RuntimeError("等不到 child session（host 可能卡在 Connecting）")
+            _kill_pid(p.pid)
+            raise RuntimeError("等不到 child session（host 可能卡在 Connecting；看 %%TEMP%%\\g25_host.log）")
         st = {"host_pid": p.pid, "session_id": cs, "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
         save_state(st)
         print("host up: session=%d host_pid=%d" % (cs, p.pid))
     # 起 agent（若已在）
     aj = agent_info()
     if not (aj and proc_alive(aj.get("pid")) and aj.get("session") == cs):
-        try:
-            os.remove(AGENT_JSON)
-        except FileNotFoundError:
-            pass
+        _rm(AGENT_JSON)
         # 坑：child session 刚出现时 WTSQueryUserToken 会报 err=1008（token 还没就绪，要等约 25s）→ 重试投递
         t0 = time.time()
         last_try = 0.0
+        fail_why = ""
         while time.time() - t0 < 75:
             aj = agent_info()
             if aj and proc_alive(aj.get("pid")):
+                break
+            # 会话已经死了/被系统踢掉 → 立即失败，别空等 75 秒
+            cur = wts_sessions().get(cs)
+            if cur is None or cur[0] in (6, 7, 8):
+                fail_why = ("子会话 %d 已消失/被系统断开（WTS 状态：%s）→ 多半是自动登录失败后被踢掉"
+                            % (cs, cur[1] if cur else "不存在"))
+                break
+            if not proc_alive(st.get("host_pid")):
+                fail_why = "宿主进程 host_pid=%s 已退出（RDP 连接断开）" % st.get("host_pid")
                 break
             if time.time() - last_try > 4:
                 run_in_session(cs, '"%s" "%s"' % (AGENT_EXE, BASE))
                 last_try = time.time()
             time.sleep(0.3)
         if not (aj and proc_alive(aj.get("pid"))):
-            raise RuntimeError("agent 没起来（看 %TEMP%\\mwce_vdesk\\launcher.log）")
+            diag = _diag_logon_fail()
+            notes = _start_fail_cleanup(st, cs)
+            msg = ["vdesk 启动失败：子会话 %d 里的 agent 没起来。" % cs]
+            if fail_why:
+                msg.append("原因：" + fail_why)
+            if diag:
+                msg.append("诊断：" + diag)
+            tail = _launcher_tail()
+            if tail:
+                msg.append("launcher.log 末尾：\n  " + "\n  ".join(tail))
+            msg.append("提示：子会话自动登录复用你当前登录会话的凭据 —— 如果这次开机是用 PIN/Windows Hello 登录的 console，"
+                       "请改成用账户密码登录（锁屏界面选「密码」/ 注销重登）后再试。")
+            msg.append("已清理：" + "；".join(notes))
+            raise RuntimeError("\n".join(msg))
     print("vdesk ready: session=%d host_pid=%s agent_pid=%s" % (cs, st.get("host_pid"), aj.get("pid")))
 
 
 def cmd_status(a):
     st = load_json(STATE) or {}
+    raw = raw_child_session_id()
     cs = child_session_id()
+    ss = wts_sessions()
     aj = agent_info()
-    print("api.child_session_id : %s" % (cs or "-"))
+    if raw and not cs:
+        print("api.child_session_id : %s [stale：WTSEnumerateSessions 里没有这个会话/不算活跃，已忽略]" % raw)
+    else:
+        print("api.child_session_id : %s%s" % (cs or "-", (" [%s]" % ss[cs][1]) if cs and cs in ss else ""))
+    print("WTS 会话             : " + ", ".join("%d=%s" % (k, v[1]) for k, v in sorted(ss.items())))
     print("state.json           : %s" % (st or "-"))
     if st:
         print("host alive           : %s (pid=%s)" % (proc_alive(st.get("host_pid")), st.get("host_pid")))
@@ -321,7 +539,14 @@ def cmd_stop(a):
 def cmd_kill_session(a):
     cs = a.sid or child_session_id()
     if not cs:
-        print("当前没有子会话")
+        raw = raw_child_session_id()
+        if raw:
+            print("没有可注销的子会话：WTSGetChildSessionId 残留 %d，但 WTSEnumerateSessions 里不存在/不算活跃（stale，可忽略；重启会消失）" % raw)
+        else:
+            print("当前没有子会话")
+        return
+    if cs not in wts_sessions():
+        print("会话 %d 不存在（WTSEnumerateSessions 里没有）→ 无法注销" % cs)
         return
     print("logoff %d -> %s" % (cs, logoff(cs)))
 
@@ -426,7 +651,7 @@ def _child_python():
 def cmd_mwctl(a):
     """在子会话里跑 mwctl.py <args...>，把它的 stdout/stderr/退出码带回来。"""
     st = load_json(STATE) or {}
-    cs = st.get("session_id") or child_session_id()
+    cs = _active_cs(st)
     if not cs:
         raise SystemExit("没有子会话，先 vdesk.py start")
     mwctl = _mwctl_path()
@@ -467,7 +692,7 @@ def cmd_mwctl(a):
 
 def cmd_exec(a):
     st = load_json(STATE) or {}
-    cs = st.get("session_id") or child_session_id()
+    cs = _active_cs(st)
     if not cs:
         raise SystemExit("没有子会话，先 vdesk.py start")
     ensure_task()
@@ -483,7 +708,7 @@ def cmd_run(a):
     脚本里设 MWCE_VDESK_INNER=1（给会自我转发的脚本做防递归标记）。
     """
     st = load_json(STATE) or {}
-    cs = st.get("session_id") or child_session_id()
+    cs = _active_cs(st)
     if not cs:
         raise SystemExit("没有子会话，先 vdesk.py start")
     argv = list(a.argv or [])

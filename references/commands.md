@@ -21,7 +21,9 @@ python <MWCTL> <命令> ...
 | `launch` | 游戏没跑时启动迷你世界（`<游戏目录>\MicroMiniNew.exe`） |
 | `focus` | 把游戏窗口切到前台（不还原前台窗口） |
 | `shot [文件] [--screen] [--full] [--crop X1 Y1 X2 Y2]` | 截游戏窗口存 PNG（默认 PrintWindow，被遮挡也能截；`--screen` 屏幕抓；`--full` 整屏；最小化自动唤醒截完缩回） |
-| `click X Y [--anchor lt] [--norm] [--right] [--double] [--atomic]` | 按设计坐标点击（`--anchor` 用 `lt/lc/lb/ct/cc/cb/rt/rc/rb/px`；`--atomic` = 移动+按下+抬起 同一批 SendInput，捕获态用） |
+| `click X Y [--anchor lt] [--norm] [--right] [--double] [--atomic] [--ensure-cursor] [--allow-captured]` | 按设计坐标点击（`--anchor` 用 `lt/lc/lb/ct/cc/cb/rt/rc/rb/px`；`--atomic` = 移动+按下+抬起 同一批 SendInput，捕获态用）。**捕获态默认拒绝（exit 2）**：先 `cursor release`、加 `--ensure-cursor` 自动 release，或 `--allow-captured` 硬点 |
+| `cursor [status\|release]` | 光标态：`status` 打印 captured；`release` 按 ` 切到「光标态」（同游戏里按 ` 键；脚本 `OpenUIView` 开的 UI 要光标态才点得到按钮），仍捕获则 exit 3 |
+| `fixwin [--width 1296 --height 759]` | 窗口被缩小/移出屏 → 用 SetWindowPos 恢复到标准 1296×759 并拉回屏内（设计坐标才不歪） |
 | `move X Y [--anchor lt]` | 移动光标（不还原位置，故意的） |
 | `drag X1 Y1 X2 Y2 [--dur 0.35] [--anchor lt]` | 按住拖动 |
 | `scroll X Y NOTCHES` | 滚轮（正=上） |

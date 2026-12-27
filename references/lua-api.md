@@ -76,6 +76,45 @@ end
 
 已确认存在的枚举/全局名（来自模板）：`TriggerEvent.PlayerClickBlock`、`TriggerEvent.PlayerInputKeyDown`、`KeyCode.W`、`Mini.Number`、`ObjType.Mob`、`RoleAttr.CurHp`、`GameObject`、`Actor`。
 
+### 2.1 ⚠ 跨组件自定义事件：`Script:PushCustomEvent(...)` 是**静默失败**
+
+真机上踩过的坑（P1-7）：
+
+- `Script` 只是本文件里 `local Script = {}` 定义出来的**表**，不是运行时实例。对 `Script` 调实例方法
+  （`Script:PushCustomEvent(...)`、`Script:AddCustomEvent(...)`、`Script:DoTaskInTime(...)` 等）**不会报错、也不会生效**，
+  外面套 `pcall` 同样抓不到（失败是静默的，连错误信息都没有）。
+- 只有 `OnStart` / 各回调里拿到的 **`self`** 才是运行实例。
+
+正确写法：
+
+```lua
+local Script = {}
+local live = nil                       -- 把运行实例存下来
+
+function Script:OnStart()
+    live = self                        -- ← 关键
+    self:AddCustomEvent("my_event", self.OnMyEvent)   -- 监听用 self（此刻就有）
+end
+
+function Script:OnMyEvent(event, a, b)
+    print("收到 my_event", a, b)
+end
+
+-- 在别的函数 / 回调 / 延迟任务里发事件：一律 live:PushCustomEvent(...)
+function Script:FireSomething(v)
+    local ok, err = pcall(function() live:PushCustomEvent("my_event", v, 0) end)
+    if not ok then print("[事件发送失败]", tostring(err)) end   -- 别把错吞了
+end
+
+return Script
+```
+
+- **静态拦截**：`modgen check`、`modgen run`、`modgen ui-script save` 都在 Python 侧做静态检查（`static_check_lua`），
+  遇到 `Script:某方法(...)` 且该方法不是本文件用 `function Script:某方法` / `Script.某方法 =` 定义的 → 直接报 error 拦下
+  （`modgen run` 甚至不碰游戏就返回 `diagnosis.phase="static"`）；只是用了自定义事件却没存 `live = self` → 给 warning。
+- **运行时 helper**：写事件发送一律包一层 `pcall` + `print("[事件发送失败]", tostring(err))`，别让错误沉底。
+- 从**界面脚本**（UI 的 ScriptDev 组件）发事件给世界脚本、或反过来，都遵守同一条：`live = self` + `live:PushCustomEvent(...)`。
+
 ---
 
 ## 3. 定时器
@@ -128,6 +167,9 @@ end
 - 多个参数用逗号/空格分隔，日志里拼成一行。
 - **实测**：`OnStart()` 里 `print("MWCTL-PHRASE-OK")` 或 `print("MWCTL-V3-OK")`，用 `跑脚本 xxx.lua MWCTL-OK` 就能在面板日志里 OCR 命中并校验通过。
 - 建议调试标记用**纯 ASCII 大写+连字符**（如 `MYMOD-OK`、`STEP1-OK`），OCR 抗噪最好；中文日志也能认但有噪声。
+- **`modgen run` 的日志过滤（P1-10/12 之后）**：工具改成先拉全量 `read_debug_log`，再按「组件 id / 组件 displayName / 消息里含 displayName」过滤，
+  所以 `print("OK")` 不用再硬塞组件名；不过日志面板里每条都是 `Log: 内容`，**建议还是带上简短前缀**（如 `print("[我的界面/组件] 状态事件注册", ok)`）方便人看。
+- 日志里的 `nil` 尾巴（`print("A", a)` 里 a 是 nil → 末尾多出 `,nil`）会被工具自动清掉；`run` 结果里另有 `all_errors` / `recent_logs`（最后 N 条）给出其他组件（含界面脚本）的报错。
 
 ---
 

@@ -114,6 +114,10 @@ class Bridge:
         returns = r.get("returns") or []
         return "\n".join("" if x is None else str(x) for x in returns)
 
+    async def ugc(self, code, name="modgen"):
+        """exec_lua mode=ugc → UGC 脚本沙箱（Player:OpenUIView 之类 UGC API 要在这一层调）"""
+        return await self.call("exec_lua", {"mode": "ugc", "code": code, "name": name})
+
 
 def lua_str(s):
     """把 python 字符串编成 Lua 5.1 双引号字面量。"""
@@ -168,22 +172,27 @@ if not ok then return "err:" .. tostring(v) end
 return tostring(v)
 '''
 
+# 列「所有用户脚本/触发器组件」= ComponentsMgr.scriptInfo 里 isCanRemove==true（或 id 是 c/s+长数字）的条目。
+# 第 6 列 attached：1=挂在世界对象上（世界组件）；0=不挂世界（界面脚本/ScriptDev 组件，例如 UI 工程侧「界面组件1」）。
+# 坑（2026-12-27）：旧版只遍历 w.objects[1].components → UI 侧脚本组件（界面脚本）根本列不出来。
 LUA_LIST = r'''
 local w = UGCGetInst("WorldRuleMgr")
-if not w or not w.objects or not w.objects[1] then return "" end
-local o = w.objects[1]
 local cm = UGCGetInst("ComponentsMgr")
+local o = w and w.objects and w.objects[1]
+local att = (o and o.components) or {}
 local rows = {}
-for k in pairs(o.components or {}) do
-  if type(k) == "string" and k:match("^[cs]%d+") then
-    local info = cm and cm.scriptInfo and cm.scriptInfo[k]
-    if info then
+for k, info in pairs((cm and cm.scriptInfo) or {}) do
+  if type(info) == "table" then
+    local id = tostring(k)
+    local st = tostring(info.sourceType or "")
+    if (st == "101" or st == "102") and (info.isCanRemove == true or id:match("^[cs]%d%d%d%d%d%d%d%d")) then
       rows[#rows + 1] = table.concat({
-        tostring(k),
+        id,
         tostring(info.displayName or ""),
         tostring(info.runEnv or ""),
-        tostring(info.sourceType or ""),
+        st,
         tostring(info.isCanRemove),
+        (att[id] ~= nil or att[k] ~= nil) and "1" or "0",
       }, "\t")
     end
   end
@@ -402,6 +411,7 @@ async def list_components(b):
         parts = line.split("\t")
         if len(parts) >= 5 and parts[0][:1] in ("c", "s") and parts[0][1:].isdigit():
             st = parts[3]
+            attached = (len(parts) > 5 and parts[5] == "1")
             rows.append({
                 "uiid": parts[0],
                 "display_name": parts[1],
@@ -409,7 +419,11 @@ async def list_components(b):
                 "source_type": st,
                 "kind": "trigger" if st == "102" else "script",
                 "can_remove": parts[4],
+                "attached": attached,
+                "scope": "world" if attached else "ui",
             })
+    # 挂世界的排前面（cmd_trigger / heal 之类按顺序取第一个时优先世界组件）
+    rows.sort(key=lambda r: (0 if r.get("attached") else 1, r["uiid"]))
     return rows
 
 
@@ -422,6 +436,119 @@ async def check_code(b, code):
     if out.startswith("ERR"):
         return {"ok": False, "message": out[3:].strip()}
     return {"ok": False, "message": out or "(empty CheckCmpCode response)"}
+
+
+# --------------------------------------------------------------------------- #
+# 静态检查（Python 侧，不碰游戏）：专抓「不报语法错、但运行时静默失败」的写法
+# --------------------------------------------------------------------------- #
+def _lua_blank_comments_strings(code):
+    """把 Lua 源码里的注释/字符串替换成等长空白（保留换行），方便按正则扫「代码」而不是注释里的示例。"""
+    out = list(code)
+    n = len(code)
+    i = 0
+
+    def blank(a, b):
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        c = code[i]
+        # 长注释/长字符串 --[[ ... ]] / [[ ... ]] / [==[ ... ]==]
+        if c == "-" and code.startswith("--", i):
+            m = re.match(r"--\[(=*)\[", code[i:])
+            if m:
+                eq = m.group(1)
+                end = code.find("]" + eq + "]", i + len(m.group(0)))
+                end = n if end < 0 else end + len(eq) + 2
+                blank(i, end)
+                i = end
+                continue
+            j = code.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+            continue
+        m = re.match(r"\[(=*)\[", code[i:])
+        if m:
+            eq = m.group(1)
+            end = code.find("]" + eq + "]", i + len(m.group(0)))
+            end = n if end < 0 else end + len(eq) + 2
+            blank(i, end)
+            i = end
+            continue
+        if c in ("'", '"'):
+            q = c
+            j = i + 1
+            while j < n:
+                if code[j] == "\\":
+                    j += 2
+                    continue
+                if code[j] == q or code[j] == "\n":
+                    j += 1
+                    break
+                j += 1
+            blank(i, j)
+            i = j
+            continue
+        i += 1
+    return "".join(out)
+
+
+_SCRIPT_METHOD_DEF_RE = re.compile(r"\bfunction\s+Script\s*[:.]\s*([A-Za-z_]\w*)\s*\(")
+_SCRIPT_FIELD_DEF_RE = re.compile(r"\bScript\s*\.\s*([A-Za-z_]\w*)\s*=(?!=)")
+_SCRIPT_CALL_RE = re.compile(r"(?<![\w.:])Script\s*:\s*([A-Za-z_]\w*)\s*\(")
+_COMPONENT_API = {
+    "PushCustomEvent", "AddCustomEvent", "AddTriggerEvent", "RemoveTriggerEvent",
+    "DoTaskInTime", "DoPeriodicTask", "OpenUIView", "HideUIView",
+}
+
+
+def static_check_lua(code):
+    """Lua 源码静态检查（返回 issues 列表，每条 {severity, line, rule, message, hint}）。
+
+    规则（来自 2026-12-27 真实踩坑）：
+      * script-method-on-Script：`Script:Foo(...)` —— Script 是组件「定义表」，不是运行实例；
+        在它身上调 PushCustomEvent / AddCustomEvent 等组件方法不报错但**静默无效**（外面套 pcall 更是一点提示都没有）。
+        正确写法：OnStart 里 `live = self`（self 才是运行实例），之后 `live:Foo(...)` / `self:Foo(...)`。
+      * pcall-swallow：把 `Script:Foo()` 包在 pcall 里 → 额外提醒「pcall 会吞错」。
+      * custom-event-no-live：用了 PushCustomEvent/AddCustomEvent 却没有 `live = self` 保存实例 → 提醒。
+    """
+    issues = []
+    if not code:
+        return issues
+    masked = _lua_blank_comments_strings(code)
+    lines = code.splitlines()
+
+    def line_of(pos):
+        return code.count("\n", 0, pos) + 1
+
+    defined = set(_SCRIPT_METHOD_DEF_RE.findall(masked)) | set(_SCRIPT_FIELD_DEF_RE.findall(masked))
+    for m in _SCRIPT_CALL_RE.finditer(masked):
+        name = m.group(1)
+        if name in defined:
+            continue      # 文件里自己定义的 Script:Name 方法，正常调用
+        ln = line_of(m.start())
+        src_line = lines[ln - 1].strip() if 0 < ln <= len(lines) else ""
+        in_pcall = "pcall" in src_line or ("pcall" in (lines[ln - 2] if ln >= 2 else ""))
+        hint = ("改法：`local live = nil` → `function Script:OnStart() live = self ... end` → "
+                "之后一律 `live:%s(...)`（self 才是运行实例；Script 表只是定义）。" % name)
+        if name in _COMPONENT_API:
+            hint += " 外面套 pcall 也救不了：失败是静默的，连错误都收不到。"
+        issues.append({
+            "severity": "error", "line": ln, "rule": "script-method-on-Script",
+            "message": "第 %d 行：`Script:%s(...)` —— 不能对 Script 表调用组件方法（静默失败）" % (ln, name),
+            "hint": hint, "code": src_line[:200],
+            "in_pcall": bool(in_pcall),
+        })
+    if re.search(r"\bPushCustomEvent\b|\bAddCustomEvent\b", masked):
+        if not re.search(r"\b\w+\s*=\s*self\b", masked) and "Script:OnStart" in masked:
+            issues.append({
+                "severity": "warning", "line": 0, "rule": "custom-event-no-live",
+                "message": "代码里用了跨组件自定义事件，但没有在 OnStart 里把 self 存起来（如 `live = self`）",
+                "hint": "OnStart 外/普通函数里发事件只能拿到定义表 Script，必须 `live = self` 再用 `live:PushCustomEvent(...)`。",
+            })
+    return issues
 
 
 # --------------------------------------------------------------------------- #
@@ -495,6 +622,14 @@ async def ensure_editor(b, timeout=60.0):
 ERR_RE = re.compile(r'\[string "(?P<chunk>[^"]*)"\]:(?P<line>\d+):\s*(?P<msg>[^\n]*)')
 
 
+# Lua print/log 多参时尾巴常挂 ",nil,nil"（log("[我的界面/组件]...") 就变成 "[我的界面/组件]...,nil,nil"）→ 只去尾部的 nil 噪声
+_NIL_TAIL_RE = re.compile(r"(?:\s*[,\t]\s*nil)+\s*$")
+
+
+def clean_log_msg(msg):
+    return _NIL_TAIL_RE.sub("", msg or "")
+
+
 def flatten_log(lg):
     flat = []
     for g in (lg.get("entries") or []):
@@ -502,13 +637,26 @@ def flatten_log(lg):
             flat.append({
                 "level": e.get("level"),
                 "level_name": e.get("level_name") or "",
-                "message": e.get("message") or "",
+                "message": clean_log_msg(e.get("message") or ""),
+                "raw_message": e.get("message") or "",
                 "param": e.get("param"),
                 "defid": e.get("defid"),
                 "cmp_name": g.get("cmp_name"),
                 "cmpid": g.get("cmpid"),
+                "script_type": g.get("script_type"),
             })
     return flat
+
+
+def entry_matches_component(e, display_names=(), cmp_ids=()):
+    """日志条目是否属于指定组件：cmpid 命中 或 cmp_name 命中。"""
+    cid = str(e.get("cmpid") or "")
+    if cid and cid in cmp_ids:
+        return True
+    nm = (e.get("cmp_name") or "")
+    if nm and nm in display_names:
+        return True
+    return False
 
 
 def entry_text(e):
@@ -573,7 +721,8 @@ def build_diagnosis(entries, expects, last_timeout):
             "hints": [
                 "确认 openFnArgs 有 OnStart = true；",
                 "确认 runEnv == 1 (only_run)；",
-                "确认 print 的内容里带 display_name（read_debug_log 的 grep 靠它命中）。",
+                "抓日志已改为「读全量日志再按组件 id/displayName 过滤」，print 不必再带 displayName；"
+                "但别处若还用 read_debug_log(grep=...) 就仍要每条 print 带 displayName（如 print(\"世界组件 BF_START_OK\")）。",
             ],
         }
     joined = "\n".join(e["message"] for e in entries)
@@ -585,21 +734,37 @@ def build_diagnosis(entries, expects, last_timeout):
                 "message": "期望的子串没有出现在日志里",
                 "missing": missing,
                 "got": [e["message"][:300] for e in entries[:30]],
+                "hints": [
+                    "--expect 比对的是该组件日志 message 的原文（尾部 ,nil 噪声已自动去掉）；注意全角/半角、空格、大小写。",
+                    "建议 print 里带上 displayName 或固定标记（如 print(\"世界组件 BF_MAIN_START_OK\")）："
+                    "既方便 --expect，也方便用 read_debug_log(grep=displayName) 单独看某个组件的日志。",
+                ],
             }
     return None
 
 
-async def poll_logs(b, grep, expects, timeout, settle=0.7):
+async def poll_logs(b, display_name, expects, timeout, cmp_ids=None, settle=0.7):
+    """读「全量」调试日志 → 按组件过滤（cmpid 命中 或 cmp_name==display_name）。
+
+    为什么不再用 read_debug_log(grep=display_name)：grep 打的是 print 文本，
+    print 里没带 displayName 就一条都抓不到（P1-10/P1-12 的坑）。
+    返回 (mine, all_entries)。
+    """
+    cmp_ids = set(str(x) for x in (cmp_ids or []) if x)
     deadline = time.time() + timeout
-    entries = []
+    mine, all_entries = [], []
     satisfied = False
     first_hit = None
     while True:
-        lg = await b.call("read_debug_log", {"limit": 200, "grep": grep})
-        entries = flatten_log(lg)
-        errors = [e for e in entries if is_error_entry(e)]
-        joined = "\n".join(e["message"] for e in entries)
-        satisfied = all(x in joined for x in expects) if expects else bool(entries)
+        lg = await b.call("read_debug_log", {"limit": 500})
+        all_entries = flatten_log(lg)
+        mine = [e for e in all_entries if entry_matches_component(e, (display_name,), cmp_ids)]
+        if not mine and display_name:
+            # 兜底：个别版本 cmp_name 与 displayName 对不上 → 退回老的「message 里含 displayName」判定
+            mine = [e for e in all_entries if display_name in (e.get("message") or "")]
+        errors = [e for e in mine if is_error_entry(e)]
+        joined = "\n".join(e["message"] for e in mine)
+        satisfied = all(x in joined for x in expects) if expects else bool(mine)
         if errors:
             break
         if satisfied:
@@ -610,16 +775,122 @@ async def poll_logs(b, grep, expects, timeout, settle=0.7):
         if time.time() >= deadline:
             break
         await asyncio.sleep(0.5)
-    return entries
+    return mine, all_entries
+
+
+# --------------------------------------------------------------------------- #
+# 调 mwctl（窗口/光标/键盘）+ 打开 UI 的小工具（P1-8/9/11、P2-13 用）
+# --------------------------------------------------------------------------- #
+def _mwctl_path():
+    """找 mwctl.py：仓库布局 <root>/scripts/mwctl.py、开发机布局 <root>/mwctl.py（modgen 的上一级），以及 cwd 下。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    cwd = os.getcwd()
+    for c in (os.path.join(here, "..", "scripts", "mwctl.py"),
+              os.path.join(here, "..", "mwctl.py"),
+              os.path.join(here, "mwctl.py"),
+              os.path.join(here, "scripts", "mwctl.py"),
+              os.path.join(cwd, "mwctl.py"),
+              os.path.join(cwd, "scripts", "mwctl.py")):
+        c = os.path.normpath(c)
+        if os.path.exists(c):
+            return c
+    return None
+
+
+_MWCTL_PY = None
+
+
+def _mwctl_python():
+    """mwctl 需要 PIL：优先用 PATH 里带 PIL 的 python（mwrc 的 venv 里没有 PIL），退回 sys.executable。"""
+    global _MWCTL_PY
+    if _MWCTL_PY:
+        return _MWCTL_PY
+    cands = []
+    for nm in ("python", "python3"):
+        p = shutil.which(nm)
+        if p and p not in cands:
+            cands.append(p)
+    if sys.executable not in cands:
+        cands.append(sys.executable)
+    for c in cands:
+        try:
+            r = subprocess.run([c, "-c", "import PIL"], capture_output=True, timeout=12)
+            if r.returncode == 0:
+                _MWCTL_PY = c
+                return c
+        except Exception:
+            continue
+    _MWCTL_PY = sys.executable
+    return _MWCTL_PY
+
+
+def _mwctl(*argv, quiet=False, timeout=40):
+    """跑一次 scripts/mwctl.py 子命令，返回 (ok, stdout 文本)。vdesk 在跑时 mwctl 会自己转发进子会话。"""
+    exe = _mwctl_path()
+    if not exe:
+        return False, "mwctl.py not found"
+    try:
+        r = subprocess.run([_mwctl_python(), "-X", "utf8", exe] + [str(a) for a in argv],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout)
+        out = (r.stdout or "").strip()
+        err = (r.stderr or "").strip()
+        # rc==0 时只要 stdout（stderr 是会话降级警告之类的噪声）；失败才把 stderr 拼上
+        blob = (out if (r.returncode == 0 and out) else (out + ("\n" + err if err else "")).strip()).strip()
+        if r.returncode != 0 and not quiet:
+            log("[mwctl %s] rc=%s %s" % (" ".join(map(str, argv)), r.returncode, blob[:300]))
+        return r.returncode == 0, (blob[-200:] if blob else "")
+    except Exception as exc:
+        if not quiet:
+            log("[mwctl %s] 异常: %s" % (" ".join(map(str, argv)), exc))
+        return False, "mwctl error: %s" % str(exc)[:120]
+
+
+async def open_ui_view(b, uiid, uin=None):
+    """试玩中直接给玩家开 UI 工程（exec_lua mode=ugc → Player:OpenUIView）。"""
+    code = (
+        'local P = Player\n'
+        'if not P then return "ERR: Player nil" end\n'
+        'local u = %s\n'
+        'if u == nil then u = P:GetHostUin() end\n'
+        'local ok, r = P:OpenUIView(u, %s)\n'
+        'return "OPEN ok=" .. tostring(ok) .. " r=" .. tostring(r) .. " uin=" .. tostring(u)\n'
+    ) % (lua_lit(uin) if uin is not None else "nil", lua_str(uiid))
+    try:
+        res = await b.ugc(code, name="modgen_open_ui")
+    except ToolError as e:
+        return {"ok": False, "uiid": uiid, "error": e.message[:300]}
+    rv = res.get("returns") if isinstance(res, dict) else None
+    detail = ""
+    if isinstance(rv, list) and rv:
+        detail = str(rv[0])
+    elif isinstance(rv, str):
+        detail = rv
+    ok = ("ok=false" not in detail.lower()) and ("ERR" not in detail)
+    return {"ok": ok, "uiid": uiid, "detail": detail or json.dumps(res, ensure_ascii=False)[:200]}
+
+
+def send_chat_text(text, gap=0.35):
+    """试玩里用 mwctl 真按键发一条聊天：Enter → 输入 → Enter。返回 (ok, 说明)。"""
+    ok1, o1 = _mwctl("key", "enter", quiet=True)
+    time.sleep(gap)
+    ok2, o2 = _mwctl("type", text, quiet=True)
+    time.sleep(gap * 0.7)
+    ok3, o3 = _mwctl("key", "enter", quiet=True)
+    ok = bool(ok2)
+    return ok, ("type=%s | %s" % ("ok" if ok2 else "FAIL", (o2 or o3 or o1 or "")[:120]))
 
 
 # --------------------------------------------------------------------------- #
 # do_run: create-or-update → attach → playtest → read logs → diagnose → back
 # --------------------------------------------------------------------------- #
 async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects=None,
-                 timeout=20.0, keep_playing=False, force_new=False):
+                 timeout=20.0, keep_playing=False, force_new=False,
+                 release_cursor=True, open_ui=None, send_chat=None, recent_logs=15,
+                 allow_static=False, ignore_other_errors=False):
     display_name = display_name or name
     expects = list(expects or [])
+    send_chat = list(send_chat or [])
     rep = {
         "name": name, "display_name": display_name, "uiid": None, "created": None,
         "ok": False, "steps": [], "diagnosis": None,
@@ -628,7 +899,21 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
     t0 = time.time()
 
     try:
-        # 1) 静态检查（语法 + 必须 return table）——不碰世界，最快
+        # 1a) Python 侧静态检查（专抓 Script:xxx 静默陷阱；不碰世界，最快）
+        s_issues = static_check_lua(code)
+        rep["static_issues"] = s_issues
+        s_errs = [x for x in s_issues if x.get("severity") == "error"]
+        if s_errs and not allow_static:
+            rep["diagnosis"] = {
+                "phase": "static",
+                "message": s_errs[0]["message"],
+                "issues": s_errs,
+                "hints": [x.get("hint") for x in s_errs if x.get("hint")],
+            }
+            rep["steps"].append("static_check -> FAIL (%d issue)" % len(s_errs))
+            return _finish(rep, t0)
+
+        # 1b) 游戏侧语法检查（语法 + 必须 return table）
         chk = await check_code(b, code)
         if not chk["ok"]:
             rep["diagnosis"] = {"phase": "syntax", "message": chk["message"],
@@ -647,9 +932,9 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
                                     "message": "回不到编辑器状态 (isEditorMode=%s)" % st}
                 return _finish(rep, t0)
 
-        # 3) 建 or 更新（幂等：按 displayName 找已有组件）
+        # 3) 建 or 更新（幂等：按 displayName 找已有组件；只认挂世界的，别误改 UI 脚本）
         comps = await list_components(b)
-        match = [c for c in comps if c["display_name"] == display_name]
+        match = [c for c in comps if c["display_name"] == display_name and c.get("attached", True)]
         base = {"kind": "script", "owid": owid, "name": name, "display_name": display_name,
                 "component_scope": "world", "run_env": "only_run", "code": code}
 
@@ -698,7 +983,9 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
             rep["steps"].append("attach uiid -> attached=%s saved=%s"
                                 % (rep["attached"], rep["world_saved"]))
 
-        # 4) 清日志缓存 → 进试玩
+        # 4) 窗口归位（P2-13：窗口被莫名缩小 → 设计坐标全歪）+ 清日志缓存 → 进试玩
+        okw, ow = _mwctl("fixwin", quiet=True)
+        rep["steps"].append("mwctl fixwin -> %s" % (ow or "skip"))
         try:
             await b.call("read_debug_log", {"limit": 1, "clear": True})
         except ToolError as e:
@@ -729,8 +1016,22 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
                                 "message": "点了 runModel 但 30s 内 isEditorMode 没变 false"}
             return _finish(rep, t0)
 
-        # 5) 轮询日志
-        entries = await poll_logs(b, display_name, expects, timeout)
+        # 4.5) 进试玩后：先让窗口归位（缩放归零）→ 释放光标（P1-8/9：openShowMouse 对脚本开的 UI 不生效，
+        #      必须按 ` 切到「光标态」才点得到按钮；不释放的话 mwctl 坐标点下去会被当成视角移动）
+        if release_cursor:
+            okc, oc = _mwctl("cursor", "release", quiet=True)
+            rep["steps"].append("mwctl cursor release -> %s" % (oc or ("ok" if okc else "skip")))
+        if open_ui:
+            rep["open_ui"] = await open_ui_view(b, open_ui)
+            rep["steps"].append("open-ui %s -> ok=%s %s"
+                                % (open_ui, rep["open_ui"].get("ok"),
+                                   (rep["open_ui"].get("detail") or rep["open_ui"].get("error") or "")[:120]))
+        for msg in send_chat:
+            okm, om = send_chat_text(msg)
+            rep["steps"].append("send-chat %r -> ok=%s %s" % (msg, okm, om))
+
+        # 5) 轮询日志：全量日志 → 按 组件 id / displayName 过滤（print 不用再带 displayName）
+        entries, all_entries = await poll_logs(b, display_name, expects, timeout, cmp_ids=[uiid])
         rep["log_messages"] = [e["message"] for e in entries]
         rep["errors"] = [parse_error_msg(e["message"]) for e in entries if is_error_entry(e)]
         joined = "\n".join(rep["log_messages"])
@@ -738,7 +1039,34 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
         rep["expects"] = expects
         rep["expects_ok"] = satisfied
 
+        # 5.1) P1-12：所有脚本组件（含界面脚本）的错误 + 最后 N 条日志一起带回来
+        all_errors = [
+            dict(parse_error_msg(e["message"]), cmp_name=e.get("cmp_name"), cmpid=e.get("cmpid"),
+                 raw=(e.get("raw_message") or "")[:300])
+            for e in all_entries if is_error_entry(e)
+        ]
+        rep["all_errors"] = all_errors
+        other_errors = [x for x in all_errors if str(x.get("cmpid")) != str(uiid)]
+        rep["other_component_errors"] = other_errors
+        rn = max(0, int(recent_logs or 0))
+        rep["recent_logs"] = [
+            {"cmp_name": e.get("cmp_name"), "cmpid": e.get("cmpid"), "level": e.get("level_name"),
+             "message": (e.get("message") or "")[:300], "param": e.get("param")}
+            for e in all_entries[:rn]
+        ]
+        rep["total_log_entries"] = len(all_entries)
+
         diag = build_diagnosis(entries, expects, timeout)
+        if diag is None and other_errors and not ignore_other_errors:
+            diag = {
+                "phase": "other_component_error",
+                "message": "主组件没报错/expect 也满足，但其他脚本组件（如界面脚本）有报错 %d 条" % len(other_errors),
+                "errors": other_errors[:10],
+                "hints": [
+                    "看 all_errors / recent_logs 里的 cmp_name（如「界面组件1」= UI 脚本）定位；",
+                    "只关心主组件时加 --ignore-other-errors。",
+                ],
+            }
         rep["diagnosis"] = diag
         rep["ok"] = diag is None
 
@@ -773,14 +1101,28 @@ async def cmd_list(b, args):
 
 async def cmd_check(b, args):
     code = read_text(args.script)
-    return await check_code(b, code)
+    res = dict(await check_code(b, code))
+    issues = static_check_lua(code)
+    res["static_errors"] = [x for x in issues if x.get("severity") == "error"]
+    res["static_warnings"] = [x for x in issues if x.get("severity") == "warning"]
+    if res["static_errors"]:
+        res["ok"] = False
+        extra = "; ".join(x["message"] for x in res["static_errors"][:3])
+        res["message"] = ((res.get("message") or "") + " | " + extra).strip(" |")
+    return res
 
 
 async def cmd_run(b, args):
     code = read_text(args.script)
     rep = await do_run(b, code, name=args.name, display_name=args.display_name,
                        owid=args.owid, expects=args.expect, timeout=args.timeout,
-                       keep_playing=args.keep_playing, force_new=args.new)
+                       keep_playing=args.keep_playing, force_new=args.new,
+                       release_cursor=(not getattr(args, "no_release_cursor", False)),
+                       open_ui=getattr(args, "open_ui", None),
+                       send_chat=getattr(args, "send_chat", None),
+                       recent_logs=getattr(args, "recent_logs", 15),
+                       allow_static=getattr(args, "allow_static", False),
+                       ignore_other_errors=getattr(args, "ignore_other_errors", False))
     return rep
 
 
@@ -1567,6 +1909,57 @@ def _game_home_dir(owid=None):
 # =========================================================================== #
 # cmd_ui：UI 编辑器（开发3.0 CustomUI）的工程 / 节点 / 交互 / 贴图操作
 # =========================================================================== #
+def _ui_script_candidates(comps):
+    """UI 侧脚本组件 = 不挂世界对象的 script（kind==script 且 attached==False）。"""
+    return [c for c in comps if c.get("kind") == "script" and not c.get("attached", True)]
+
+
+async def _find_ui_script_component(b, comps, uiid=None, script_id=None):
+    """找 UI 工程对应的「界面脚本」（ScriptDev 组件）。返回 (comp_or_None, matched_by)。
+
+    匹配顺序：--script-id 直接用 → id 前缀 c<uiid 的 uid 段> → 读候选组件源码找里面出现的 uiid 字符串
+    → 只有一个候选用它。
+    """
+    if script_id:
+        c = next((x for x in comps if x["uiid"] == script_id), None)
+        return (c or {"uiid": script_id, "display_name": "?", "kind": "script", "attached": False}), "script-id"
+    if not uiid:
+        return None, "no-uiid"
+    cands = _ui_script_candidates(comps)
+    base = str(uiid).split("-")[0]
+    hit = [c for c in cands if base and c["uiid"].startswith("c" + base)]
+    if hit:
+        return hit[0], ("id-prefix" if len(hit) == 1 else "id-prefix(multi)")
+    for c in cands:
+        try:
+            r = await b.call("component_code", {"action": "get", "component_id": c["uiid"]})
+        except ToolError:
+            continue
+        # 注意：Bridge.call 对 structuredContent{"result": "<代码>"} 会直接拆出字符串
+        code = r if isinstance(r, str) else ((r or {}).get("result") or "")
+        if isinstance(code, str) and uiid in code:
+            return c, "code-ref"
+    if len(cands) == 1:
+        return cands[0], "only-one"
+    return None, "unknown"
+
+
+def _parse_opt_txt(txt):
+    """把 'label=value | label2=value2' 解析成 dict。"""
+    d = {}
+    if not isinstance(txt, str):
+        return d
+    for part in txt.split("|"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if "(" in k:
+            continue    # `setOpenShowMouse(True)=true` 这种 setter 回显，不是选项值
+        d[k.strip()] = v.strip()
+    return d
+
+
 async def cmd_ui(b, args):
     act = args.ui_cmd or "list"
 
@@ -1588,8 +1981,26 @@ async def cmd_ui(b, args):
 
     if act == "list":
         r = await b.call("ui_project", {"action": "list", "include_templates": bool(args.include_templates)})
+        projects = r.get("projects") or []
+        # P1-6：把每个 UI 工程对应的「界面脚本」（ScriptDev 组件，不挂世界）也带出来
+        try:
+            comps = await list_components(b)
+        except Exception:
+            comps = []
+        ui_scripts = [c for c in comps if c.get("kind") == "script" and not c.get("attached", True)]
+        for p in projects:
+            pid = str(p.get("uiid") or p.get("uuid") or "")
+            base = pid.split("-")[0]
+            p["script_components"] = [c["uiid"] for c in ui_scripts
+                                      if base and c["uiid"].startswith("c" + base)]
         return {"ok": True, "editor_open": r.get("editor_open"), "total": r.get("total"),
-                "projects": r.get("projects") or [], "raw_keys": list(r.keys())[:8]}
+                "projects": projects,
+                "ui_script_components": [{"uiid": c["uiid"], "display_name": c["display_name"]}
+                                         for c in ui_scripts],
+                "hint": "界面脚本 = 独立 ScriptDev 组件（不挂世界对象，世界 list 看不到）。"
+                        "projects[].script_components 是按 id 前缀配的；配不上时用 "
+                        "`ui-script get --uiid <UI工程uiid>`（会读源码里出现的 uiid 自动找）或 --script-id 指定。",
+                "raw_keys": list(r.keys())[:8]}
 
     if act == "create":
         a = {"action": "create", "name": args.name}
@@ -1709,6 +2120,100 @@ async def cmd_ui(b, args):
             if not args.no_save:
                 sv = await b.call("ui_project", {"action": "save", "uiid": args.uiid})
                 out["saved"] = sv.get("saved")
+        return out
+
+    # ---- ui-script get/save：UI 界面脚本（ScriptDev 组件）读写 CLI（P1-6）----
+    if act == "ui-script":
+        sub = getattr(args, "ui_script_cmd", None) or "get"
+        comps = await list_components(b)
+        t_uiid = getattr(args, "uiid", None)
+        s_id = getattr(args, "script_id", None)
+        comp, how = await _find_ui_script_component(b, comps, t_uiid, s_id)
+        if comp is None:
+            cands = [{"uiid": c["uiid"], "display_name": c["display_name"]} for c in _ui_script_candidates(comps)]
+            return {"ok": False, "action": "ui-script", "ui_script_cmd": sub,
+                    "error": "没找到 UI 工程 %s 对应的界面脚本组件（ScriptDev）；用 --script-id 直接指定，或从 candidates 里挑" % t_uiid,
+                    "candidates": cands}
+        sid = comp["uiid"]
+        if sub == "get":
+            try:
+                r = await b.call("component_code", {"action": "get", "component_id": sid})
+            except ToolError as e:
+                return {"ok": False, "action": "ui-script", "ui_script_cmd": "get", "error": e.message[:400]}
+            code = r if isinstance(r, str) else ((r or {}).get("result") if isinstance(r, dict) else r)
+            code = "" if code is None else (code if isinstance(code, str) else str(code))
+            out = {"ok": True, "action": "ui-script", "ui_script_cmd": "get",
+                   "component_id": sid, "display_name": comp.get("display_name"), "matched_by": how,
+                   "bytes": len(code.encode("utf-8")), "lines": len(code.splitlines()),
+                   "static_issues": static_check_lua(code)}
+            fpath = getattr(args, "file", None)
+            if fpath:
+                dst = os.path.abspath(os.path.expanduser(fpath))
+                d = os.path.dirname(dst)
+                if d:
+                    os.makedirs(d, exist_ok=True)
+                write_text(dst, code)
+                out["file"] = dst
+            else:
+                out["code"] = code
+            return out
+        # save
+        fpath = getattr(args, "file", None)
+        src = os.path.abspath(os.path.expanduser(fpath)) if fpath else ""
+        if not src or not os.path.isfile(src):
+            return {"ok": False, "action": "ui-script", "ui_script_cmd": "save", "error": "找不到文件: %s" % (fpath or "(空)")}
+        code = read_text(src)
+        issues = static_check_lua(code)
+        errs = [x for x in issues if x.get("severity") == "error"]
+        out = {"ok": False, "action": "ui-script", "ui_script_cmd": "save", "component_id": sid,
+               "display_name": comp.get("display_name"), "matched_by": how, "file": src,
+               "static_issues": issues, "bytes": len(code.encode("utf-8"))}
+        if errs and not getattr(args, "allow_static", False):
+            out["error"] = ("静态检查未通过：%s（确认要写就加 --allow-static）" % errs[0]["message"])
+            return out
+        try:
+            r = await b.call("component_code", {"action": "save", "component_id": sid,
+                                                "content": code,
+                                                "check": not getattr(args, "no_check", False)})
+        except ToolError as e:
+            out["error"] = e.message[:500]
+            return out
+        res = r.get("result") if isinstance(r, dict) else r
+        out["ok"] = True
+        out["saved"] = r.get("saved", True) if isinstance(r, dict) else True
+        out["result"] = res if isinstance(res, str) else json.dumps(r, ensure_ascii=False)[:400]
+        return out
+
+    # ---- ui test-open：试玩中直接 Player:OpenUIView / HideUIView + 截图（P1-11）----
+    if act == "test-open":
+        t_uiid = getattr(args, "uiid", None)
+        if not t_uiid:
+            return {"ok": False, "error": "ui test-open 需要 --uiid"}
+        st = await get_state(b)
+        if st == "true":
+            return {"ok": False, "action": "test-open", "uiid": t_uiid,
+                    "error": "现在在编辑器里（isEditorMode=true）：先进试玩（modgen run --keep-playing）再跑本命令"}
+        if getattr(args, "close", False):
+            code = ('local P = Player\nif not P then return "ERR: Player nil" end\n'
+                    'local u = %s\nif u == nil then u = P:GetHostUin() end\n'
+                    'local ok, r = P:HideUIView(u, %s)\n'
+                    'return "HIDE ok=" .. tostring(ok) .. " r=" .. tostring(r) .. "\\n"\n') % (
+                lua_lit(args.uin) if getattr(args, "uin", None) is not None else "nil", lua_str(t_uiid))
+            try:
+                res = await b.ugc(code, name="modgen_hide_ui")
+            except ToolError as e:
+                return {"ok": False, "action": "test-open", "uiid": t_uiid, "error": e.message[:300]}
+            return {"ok": True, "action": "test-open", "uiid": t_uiid, "hidden": True, "raw": res}
+        res = await open_ui_view(b, t_uiid, uin=getattr(args, "uin", None))
+        out = {"ok": res.get("ok"), "action": "test-open", "uiid": t_uiid, "open": res,
+               "note": "脚本 Player:OpenUIView 打开的 UI 不受 openShowMouse 影响：要先用 mwctl cursor release 释放光标才点得到按钮。"}
+        if res.get("ok") and not getattr(args, "no_shot", False):
+            await asyncio.sleep(0.8)
+            try:
+                sh = await b.call("fgui", {"action": "shot", "inline": False})
+                out["shot"] = sh.get("path")
+            except ToolError as e:
+                out["shot_error"] = e.message[:200]
         return out
 
     uiid = getattr(args, "uiid", None)
@@ -1875,27 +2380,43 @@ async def cmd_ui(b, args):
                 "action": "anchor", "uiid": uiid, "node_id": args.node, "applied": txt,
                 "readback": {k: attrs.get(k) for k in keys if k in attrs}}
 
-    if act == "opt":
+    if act in ("opt", "getopt"):
+        opt_defs = (
+            ("open_show_mouse", "setOpenShowMouse", "getOpenShowMouse"),
+            ("open_other_close_me", "setOpenOherCloseMe", "getOpenOtherCloseMe"),
+            ("mask", "setMaskSwitch", "getMaskSwitch"),
+            ("mask_touch", "setMaskTouchSwitch", "getMaskTouchSwitch"),
+        )
         sets, gets = [], []
-        for key, setter, getter in (
-                ("open_show_mouse", "setOpenShowMouse", "getOpenShowMouse"),
-                ("open_other_close_me", "setOpenOherCloseMe", "getOpenOtherCloseMe"),
-                ("mask", "setMaskSwitch", "getMaskSwitch"),
-                ("mask_touch", "setMaskTouchSwitch", "getMaskTouchSwitch")):
-            v = getattr(args, key)
-            if v is not None:
-                sets.append('try("%s(%s)", function() model:%s(%s) end)' % (setter, _flag_on(v), setter, lua_lit(_flag_on(v))))
+        if act == "opt":
+            for key, setter, getter in opt_defs:
+                v = getattr(args, key)
+                if v is not None:
+                    sets.append('try("%s(%s)", function() model:%s(%s) end)' % (setter, _flag_on(v), setter, lua_lit(_flag_on(v))))
+                    gets.append('g("%s", function() return model:%s() end)' % (getter, getter))
+            if args.level is not None:
+                sets.append('try("setLayerLevel(%d)", function() model:setLayerLevel(%d) end)' % (args.level, args.level))
+                gets.append('g("getLayerLevel", function() return model:getLayerLevel() end)')
+            if getattr(args, "system_level", None) is not None:
+                lv = args.system_level
+                sets.append('try("setSystemUILayerDefine(%d)", function() model:setSystemUILayerDefine(%d) end)' % (lv, lv))
+                gets.append('g("GetSystemLayerDefine", function() return model:GetSystemLayerDefine() end)')
+            if not sets:
+                return {"ok": False, "error": "ui opt 至少给一个：--open-show-mouse/--open-other-close-me/--mask/--mask-touch/--level/--system-level"}
+        else:   # getopt：只读不改（把全部开关读一遍）
+            for key, setter, getter in opt_defs:
                 gets.append('g("%s", function() return model:%s() end)' % (getter, getter))
-        if args.level is not None:
-            sets.append('try("setLayerLevel(%d)", function() model:setLayerLevel(%d) end)' % (args.level, args.level))
             gets.append('g("getLayerLevel", function() return model:getLayerLevel() end)')
-        if getattr(args, "system_level", None) is not None:
-            lv = args.system_level
-            sets.append('try("setSystemUILayerDefine(%d)", function() model:setSystemUILayerDefine(%d) end)' % (lv, lv))
             gets.append('g("GetSystemLayerDefine", function() return model:GetSystemLayerDefine() end)')
-        if not sets:
-            return {"ok": False, "error": "ui opt 至少给一个：--open-show-mouse/--open-other-close-me/--mask/--mask-touch/--level/--system-level"}
+        # 先读改前值（before），再写入 + 读改后值（after）→ 返回 before/after/changed（P2-15）
+        before_txt = await b.lua(UI_OPT_LUA % (lua_str(uiid), "", "\n".join(gets)))
+        before = _parse_opt_txt(before_txt)
         txt = await b.lua(UI_OPT_LUA % (lua_str(uiid), "\n".join(sets), "\n".join(gets)))
+        after = _parse_opt_txt(txt)
+        changed = {k: [before.get(k), after.get(k)] for k in after if k in before and before.get(k) != after.get(k)}
+        if act == "getopt":
+            return {"ok": isinstance(txt, str) and not txt.startswith("ERR"), "action": "getopt",
+                    "uiid": uiid, "options": after, "raw": txt}
         saved = None
         try:
             r = await b.call("ui_project", {"action": "save", "uiid": uiid})
@@ -1903,7 +2424,9 @@ async def cmd_ui(b, args):
         except ToolError as e:
             saved = "ERR " + e.message[:160]
         return {"ok": isinstance(txt, str) and not txt.startswith("ERR"), "action": "opt", "uiid": uiid,
-                "applied": txt, "saved": saved}
+                "before": before, "after": after, "changed": changed,
+                "applied": txt, "saved": saved,
+                "note": "opt 已写入并 save；但当前正在跑的试玩不会立刻变 → 要重进试玩（或重新 OpenUIView 打开这个 UI）才生效。"}
 
     return {"ok": False, "error": "未知 ui 子命令: %s" % act}
 
@@ -2283,11 +2806,44 @@ def add_run_args(p):
     p.add_argument("--name", required=True)
     p.add_argument("--display-name", default=None)
     p.add_argument("--expect", action="append", default=None,
-                   help="期望出现在日志里的子串（可重复）。不给则“有任意输出”即通过")
+                   help="期望出现在「该组件日志」里的子串（可重复）。不给则“有任意输出”即通过。"
+                        "注：抓日志已改为按组件 id 过滤全量日志，print 不必再带 displayName；"
+                        "但别处若用 read_debug_log(grep=...) 就仍须让 print 含 displayName")
     p.add_argument("--owid", type=int, default=DEFAULT_OWID)
     p.add_argument("--timeout", type=float, default=20.0)
     p.add_argument("--keep-playing", action="store_true")
     p.add_argument("--new", action="store_true", help="强制新建组件，不复用同名的")
+    # ---- 2026-12-27 新增（P1-8/9/10/11/12）----
+    p.add_argument("--no-release-cursor", action="store_true",
+                   help="进试玩后不自动 mwctl cursor release（默认会自动按 ` 释放光标，UI 按钮才点得到）")
+    p.add_argument("--open-ui", default=None, metavar="UIID",
+                   help="进试玩后直接 exec_lua(ugc) 调 Player:OpenUIView 打开这个 UI 工程（替代在模组里写调试命令）")
+    p.add_argument("--send-chat", action="append", default=None, metavar="TEXT",
+                   help='进试玩后往聊天框发一条命令（可重复），如 --send-chat "ice open"')
+    p.add_argument("--recent-logs", type=int, default=15,
+                   help="结果里附带「所有组件最近的 N 条日志」（默认 15，0=不要）")
+    p.add_argument("--allow-static", action="store_true",
+                   help="忽略 Python 静态检查的错误（如 Script:PushCustomEvent 误报时用）")
+    p.add_argument("--ignore-other-errors", action="store_true",
+                   help="其他脚本组件（如界面脚本）报错时不算本次 run 失败")
+
+
+def _add_ui_script_parsers(p_parent):
+    """给 `ui ui-script` 和顶层 `ui-script` 共用：get / save 两个子命令。"""
+    uiss = p_parent.add_subparsers(dest="ui_script_cmd")
+    uisg = uiss.add_parser("get", help="读界面脚本源码：--uiid <UI工程uiid> [--file out.lua]")
+    uisg.add_argument("--uiid", default=None, help="UI 工程 uiid（如 7720...-9800）；配合 --script-id 可省")
+    uisg.add_argument("--script-id", dest="script_id", default=None, help="直接指定 ScriptDev 组件 id（c...）")
+    uisg.add_argument("--file", default=None, help="把源码写到这个 .lua 文件（不给则直接打到 JSON 结果里）")
+    add_out(uisg)
+    uissv = uiss.add_parser("save", help="写界面脚本源码：--uiid <UI工程uiid> --file in.lua（自动 check:true + 静态检查）")
+    uissv.add_argument("--uiid", default=None, help="UI 工程 uiid")
+    uissv.add_argument("--script-id", dest="script_id", default=None, help="直接指定 ScriptDev 组件 id（c...）")
+    uissv.add_argument("--file", required=True, help="新的脚本源码 .lua 文件")
+    uissv.add_argument("--no-check", dest="no_check", action="store_true", help="不传 check:true（默认会传，让游戏做语法检查）")
+    uissv.add_argument("--allow-static", dest="allow_static", action="store_true", help="忽略 Python 静态检查错误")
+    add_out(uissv)
+    return p_parent
 
 
 def build_parser():
@@ -2554,6 +3110,23 @@ def build_parser():
     uo.add_argument("--system-level", dest="system_level", type=int, default=None, help="系统层级 0~4：0=无 1=小地图下 2=小地图上 3=背包下 4=背包上（UIProjectSet.systemLevel）")
     add_out(uo)
 
+    # ---- ui getopt：读工程级开关当前值（P2-15）----
+    ugo = us.add_parser("getopt", help="读工程级开关当前值（openShowMouse/mask/level/...）")
+    ugo.add_argument("--uiid", required=True)
+    add_out(ugo)
+
+    # ---- ui-script：UI 工程的「界面脚本」（ScriptDev 组件）读写 CLI（P1-6）----
+    uis = us.add_parser("ui-script", help="UI 界面脚本（ScriptDev 组件）读写：get / save")
+    _add_ui_script_parsers(uis)
+
+    # ---- ui test-open：试玩中直接给玩家开 UI（P1-11 钩子）----
+    uto = us.add_parser("test-open", help="试玩中直接 exec_lua(ugc) 调 Player:OpenUIView 打开 UI 工程 + 截图（不用在模组里写调试命令）")
+    uto.add_argument("--uiid", required=True, help="UI 工程 uiid")
+    uto.add_argument("--close", action="store_true", help="改成 HideUIView（关掉）")
+    uto.add_argument("--no-shot", dest="no_shot", action="store_true", help="不截图")
+    uto.add_argument("--uin", default=None, help="指定玩家 uin（默认 Player:GetHostUin()）")
+    add_out(uto)
+
     add_out(us.add_parser("templates", help="列出内置模板名"))
     add_out(us.add_parser("types", help="列出 UI 元素类型名"))
 
@@ -2574,6 +3147,9 @@ def build_parser():
     ui_img.add_argument("--offset", type=int, default=None)
     add_out(ui_img)
 
+    # 顶层别名：`modgen ui-script get/save ...`（= `modgen ui ui-script get/save ...`）
+    _add_ui_script_parsers(sub.add_parser("ui-script", help="UI 界面脚本（ScriptDev 组件）读写：get / save（顶层别名，同 ui ui-script）"))
+
     return ap
 
 
@@ -2584,6 +3160,8 @@ def _modgen_cmd(args):
            or getattr(args, "ui_cmd", None))
     if sub:
         return "%s %s" % (c, sub)
+    if c == "ui-script":
+        return "ui-script %s" % (getattr(args, "ui_script_cmd", None) or "get")
     if c == "prefab":
         return "prefab %s" % (getattr(args, "action", "") or "list")
     return c
@@ -2601,6 +3179,14 @@ def _modgen_summary(args, out):
         err = out.get("error") or out.get("message") or out.get("raw") or ""
         stage = (" @%s" % out["stage"]) if out.get("stage") else ""
         return "失败%s: %s" % (stage, str(err)[:220])
+
+    if c == "ui-script":
+        uss = getattr(args, "ui_script_cmd", None) or "get"
+        if uss == "get":
+            return "读界面脚本 %s「%s」→ %s 行 %sB" % (out.get("component_id"), out.get("display_name"),
+                                                    out.get("lines"), out.get("bytes"))
+        return "写界面脚本 %s「%s」→ saved=%s %sB" % (out.get("component_id"), out.get("display_name"),
+                                                   out.get("saved"), out.get("bytes"))
 
     if c == "ui":
         if sub in ("list", None):
@@ -2623,7 +3209,19 @@ def _modgen_summary(args, out):
         if sub == "anchor":
             return "UI 锚点 %s → %s" % (getattr(args, "node", ""), str(out.get("applied"))[:140])
         if sub == "opt":
-            return "UI 工程开关 → %s" % str(out.get("applied"))[:140]
+            return "UI 工程开关 → %s" % str(out.get("changed") or out.get("applied"))[:140]
+        if sub == "getopt":
+            return "UI 工程开关: %s" % json.dumps(out.get("options"), ensure_ascii=False)[:160]
+        if sub == "ui-script":
+            uss = getattr(args, "ui_script_cmd", None) or "get"
+            if uss == "get":
+                return "读界面脚本 %s「%s」→ %s 行 %sB" % (out.get("component_id"), out.get("display_name"),
+                                                        out.get("lines"), out.get("bytes"))
+            return "写界面脚本 %s「%s」→ saved=%s %sB" % (out.get("component_id"), out.get("display_name"),
+                                                       out.get("saved"), out.get("bytes"))
+        if sub == "test-open":
+            return "试玩开 UI %s → ok=%s%s" % (getattr(args, "uiid", ""), out.get("ok"),
+                                              (" 截图 " + str(out.get("shot"))) if out.get("shot") else "")
         if sub == "save":
             return "UI 保存 %s saved=%s" % (getattr(args, "uiid", ""), out.get("saved"))
         if sub == "delete":
@@ -2710,6 +3308,81 @@ def _modgen_summary(args, out):
     return json.dumps(out, ensure_ascii=False)[:160]
 
 
+# --------------------------------------------------------------------------- #
+# 会话 / vdesk 降级保护（P0-4 / P2-18）
+#   任何命令的输出都带 "session" 与 "vdesk" 字段；发现「游戏在 Console 会话里跑、我们也在里面直接操作」
+#   → stderr 醒目警告；设了 MWCE_REQUIRE_VDESK=1 则直接拒绝执行（返回 ok=false）。
+# --------------------------------------------------------------------------- #
+def _proc_session_id(pid=None):
+    """当前进程（或给定 pid）所在 Windows 会话号；失败返回 None。"""
+    try:
+        import ctypes
+        s = ctypes.c_ulong(0)
+        if pid is None:
+            pid = int(ctypes.windll.kernel32.GetCurrentProcessId())
+        if ctypes.windll.kernel32.ProcessIdToSessionId(int(pid), ctypes.byref(s)):
+            return int(s.value)
+    except Exception:
+        pass
+    return None
+
+
+def _game_process_sessions(names=("MicroMiniNew.exe", "minigameapp.exe")):
+    """迷你世界进程所在会话号集合（tasklist + ProcessIdToSessionId，不依赖 psutil）。"""
+    sids = set()
+    for nm in names:
+        try:
+            r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % nm, "/FO", "CSV", "/NH"],
+                               capture_output=True, timeout=8)
+            txt = r.stdout.decode("mbcs", errors="replace") if r.stdout else ""
+            for line in txt.splitlines():
+                parts = [p.strip().strip('"') for p in line.split('","')]
+                if len(parts) >= 2 and nm.lower() in parts[0].lower():
+                    try:
+                        sid = _proc_session_id(int(parts[1]))
+                        if sid is not None:
+                            sids.add(sid)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return sorted(sids)
+
+
+def _vdesk_state_session():
+    base = os.path.join(os.environ.get("TEMP") or os.environ.get("TMP") or "", "mwce_vdesk")
+    stf = os.path.join(base, "state.json")
+    if not os.path.exists(stf):
+        return 0
+    try:
+        with open(stf, "r", encoding="utf-8") as f:
+            return int(json.load(f).get("session_id") or 0)
+    except Exception:
+        return 0
+
+
+def session_info():
+    """{session, vdesk, vdesk_session, game_sessions, downgraded}"""
+    cur = _proc_session_id()
+    vsid = _vdesk_state_session()
+    gs = _game_process_sessions()
+    is_vdesk = bool(vsid and cur == vsid)
+    downgraded = (not is_vdesk) and bool(gs)
+    return {"session": cur, "vdesk": is_vdesk, "vdesk_session": vsid,
+            "game_sessions": gs, "downgraded": downgraded}
+
+
+def session_warning_text(si):
+    return (
+        "⚠ [会话降级] 迷你世界正在 Console 会话(session %s) 里跑，当前命令也在 session %s 直接操作它 —— "
+        "没走 vdesk 虚拟桌面，会抢你的鼠标/键盘/焦点。\n"
+        "  vdesk 状态：state.json=%s。修法：vdesk.py status 看诊断 → 注销 console 改用「密码」方式重新登录 → vdesk.py start；"
+        "要强制必须走 vdesk：设环境变量 MWCE_REQUIRE_VDESK=1（没修好就直接拒绝执行）。"
+        % (",".join(str(x) for x in (si.get("game_sessions") or [])) or "?",
+           si.get("session"), ("session %s" % si["vdesk_session"]) if si.get("vdesk_session") else "无(未启动)")
+    )
+
+
 def _vdesk_forward_world(argv):
     """vdesk 虚拟桌面转发：`modgen.py world ...` 在 session 1 跑会连不上游戏。
 
@@ -2772,6 +3445,22 @@ async def main(argv):
         log(OWID_HINT)
         return 1
 
+    # 会话 / vdesk 降级保护（P0-4 / P2-18）：不许静默地在 Console 会话里抢鼠标
+    si = None
+    try:
+        si = session_info()
+    except Exception:
+        si = None
+    if si and si.get("downgraded"):
+        sys.stderr.write(session_warning_text(si) + "\n")
+        sys.stderr.flush()
+        if os.environ.get("MWCE_REQUIRE_VDESK") == "1":
+            out = {"ok": False,
+                   "error": "MWCE_REQUIRE_VDESK=1：拒绝在 Console 会话直接操作游戏 —— 请先修好 vdesk（vdesk.py status → start）",
+                   "session": si.get("session"), "vdesk": False, "game_sessions": si.get("game_sessions")}
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 1
+
     t0 = time.time()
     try:
         from actlog import log as _actlog
@@ -2828,6 +3517,9 @@ async def main(argv):
                         out = await cmd_modpack(b, args)
                     elif args.cmd == "ui":
                         out = await cmd_ui(b, args)
+                    elif args.cmd == "ui-script":
+                        args.ui_cmd = "ui-script"
+                        out = await cmd_ui(b, args)
                     else:
                         ap.print_help()
                         return 0
@@ -2843,6 +3535,13 @@ async def main(argv):
                     ok=False, ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args),
                     detail={"error": repr(e)}, zh=zhv)
         raise
+
+    if isinstance(out, dict) and si:
+        out.setdefault("session", si.get("session"))
+        out.setdefault("vdesk", bool(si.get("vdesk")))
+        if si.get("downgraded"):
+            out.setdefault("session_warning",
+                           "正在 Console 会话(session %s)直接操作游戏，未走 vdesk（会抢鼠标/焦点）" % si.get("session"))
 
     if _actlog:
         try:
@@ -2863,7 +3562,7 @@ async def main(argv):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
     # exit code
-    if args.cmd in ("run", "closed-loop", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack"):
+    if args.cmd in ("run", "closed-loop", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script"):
         if out.get("ok"):
             return 0
         if out.get("need_fix"):
