@@ -245,3 +245,37 @@ return Script
 - `mwctl relmove` 要用 `--steps 8`（实测 `--steps 1` 的大位移可能无效）。
 - 命中判据用 `Player:GetAimPos == 目标方块坐标`；命中时角度误差可以还很大（实测偏 13° 仍命中，因为方块有体积/视锥容差）。
 - 点击：准星捕获态（`mwctl info` 的 `captured=True`、state=`play`）下对屏幕中心设计坐标 **(648,391)**（= 客户区 1280×720 中心 + 边框 8,31）发 `mwctl click 648 391 --allow-captured` → 触发方块脚本的 `PlayerClickBlock`（`event.blockid / event.x,y,z / event.eventobjid`）。
+
+### 8.2 1.4.0 真机补测（2027-01-01 · 1.62.12.0 · 试玩态）
+
+> 与 §8.1 同一层：`exec_lua(mode=ugc)`。环境 `modgen_test` 世界试玩态。未写「✅」的都是没证实或没测。
+
+| API | 实测结果 | 说明 / 正确写法 |
+|---|---|---|
+| `Block:PlaceBlock(blockid, x, y, z)` | ✅ 4 参 → `true` | **blockid 在前**：`Block:PlaceBlock(101, 212, 150, 802)`；先 `Block:IsAirBlock(x,y,z)` 判空，放完 `Block:GetBlockID(x,y,z)` 读回一致（100=平台用草方块，101=棕色方块） |
+| `World:GetHours()` / `World:SetHours(h)` | ✅ | 设 20 后 `IsDaytime()`=false；`GetDay()`=40 |
+| `World:SetTimeVanishingSpeed(n)` | ✅（只证实 n=0 冻结） | `SetTimeVanishingSpeed(0)` → 设 12 后等 5 s 仍是 12；n=100 五秒内小时整数看不出变化（加速未证实） |
+| `World:GetGroupWeather(g)` | ✅ | 共 **121 组**（g=0..120），默认全 =1，取不到 nil |
+| `World:SetGroupWeather(g, id)` | ✅ id 1..6；id 0 → `false` | 读回 = id；改完记得改回 1 |
+| `World:GetBiomeGroup(x, z)` | ✅ **两参** | 传 `(x,y,z)` 三参返回 nil；返回 1 / 2（随位置变）。`World:GetBiomeType(...)` 各种传参全是 nil |
+| `World:GetWorldCreateMobRule()` | ✅ 返回大表 | **90 个组**；组 0 有 31 条、权重和 8036；全表 1208 个带 `weight` 的条目 |
+| `World:SetWorldCreateMobRule(t)` | ✅ 整表写；`{}` 无效 | `SetWorldCreateMobRule({})` → true 但读回仍 90 组 → **要深拷贝原表、把每条 `weight` 置 0 再传回**；恢复时把备份表传回（实测权重和 8036 → 0 → 8036） |
+| `World:SetMobSpawnDensity(a)` / `(a,b)` | 单参 `false`；两参 `true` | 没有 getter，语义未证实 |
+| `debug` 表 | ❌ nil | UGC 沙箱里没有 |
+| 编辑器态 `exec_lua(mode=ugc)` | ✅ 能跑 | `Player/Actor/World/CustomUI/Block/Backpack` 都在，`Player:GetHostUin()` 有值；**差异**：`Player:GetAimPos` = nil、`World:GetGameMode()` = 4（试玩态 = 5） |
+| 编辑器态 `exec_lua(mode=global)` | 只有 `World` / `UGCGetInst` / `GetInst` | `Player` / `Actor` = nil |
+| `Player:GetAimPos(u)` 的坑 | 光标态（`play_cursor`）下 = **nil** | 有 `openShowMouse` 的 UI 开着时 `world aim` 会 8 轮 dyaw=0 失败；**先 `mwctl key esc` 回准星态**（captured=True / state=play），别按反引号（本机 1.62.12 上 PostMessage / SendInput 发 `` ` `` 都没反应） |
+| `Player:HideUIView(u, uiid)` | 返回 true 但**屏幕没变** | 隐藏 HUD（`mcp_probe_ui_c`）后前后截图像素差均值 0.86 → 别指望它退光标模式 |
+| 光标态下 `mwctl click <xz>` 点方块 | ❌ 不触发 `PlayerClickBlock` | 光标点击只走 UI；方块点击必须准星态 + 屏幕中心 (648,391) |
+
+### 8.3 聊天输入事件 & 测试模组契约（1.4.0 种子）
+
+- **一条聊天同时发两个事件**：`PlayerNewInputContent` + `PlayerInputContent`，`event.content` 都是原文 → 只监听一个来执行（`modgen/testmod.lua` 只在 `PlayerInputContent` 里跑命令，`PlayerNewInputContent` 仅打印一行 dup 留痕）。
+- 本机单机试玩实测 `hello` / `abc` / `abc123` / `12345` / `一二三` / `abc一二三def` **全部原样抵达脚本**（没看到数字拦截；联机链路未测）。
+- 契约（与 `modgen/testmod.lua`、`tools/chat_contract.py` 一致）：
+  - 请求：`mw <seq> <cmd> [args...]`；seq 和数字参数 alpha 编码 `0=a…9=j  -=k  .=l`
+  - 应答：`[MWTEST] RSP <seq> OK k=~v …` / `[MWTEST] RSP <seq> ERR <msg>`（只有 `~` 前缀的值是数字）
+  - 事件：`[MWTEST] EV <EventName> k=~<number>|<k>=<string>`
+- 模组命令：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt]` / `echo <token>`。部署：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8`。
+- 日志：脚本 print 被归到 `cmp_name=cmpid="system"` 组，`modgen run` 抓不到（会误报 no_output）→ 用 `modgen logs --grep MWTEST --tail 30 --out x.json` + `python tools\chat_contract.py parse <文本>` 解。
+- `weather` / `moblock` / `sky` 都会改世界状态：`weather` 改完要改回 1；`moblock on` 后记得 `moblock off`（`mobBackup` 只在同一脚本实例内存里，重进试玩就没了）。

@@ -367,6 +367,17 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 3. 需要人帮忙时：让用户开监视窗（`vdesk.py viewer` / 主界面「虚拟桌面监视窗」）→ 用户在画面上点不了/想手动点时进「接管模式」（AI 操作期间会被拦），处理完点「已手动处理」写一句 hint
 4. AI 自己在长等待循环里：每轮先 `runlog.py status --json` 查 `user_hint`，有变化就重新 `mwctl info`/目标探测再继续
 
+### I. 1.4.0 测试环境种子：测试模组 `mwtest` + 聊天契约（聊天框当遥控器）
+
+试玩里要改时间/天气/锁刷怪/传送到高空平台、或要脚本侧的事件回执时，用测试模组 `modgen/testmod.lua`（组件 `mwtest`）：
+
+1. **部署**：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8`
+2. **发指令** = 往聊天框打字：`python tools\chat_contract.py encode 2 sky 5 150` → `mw c sky f bfa` → `mwctl key enter` → `mwctl type "mw c sky f bfa"` → `mwctl key enter`（多步用 `vdesk.py mwctl batch <短语文件>`）。数字全部 alpha 编码（`0=a…9=j  -=k  .=l`），工具端 `encode` 编码、`parse` 解回数字，AI 不用自己算
+3. **拿回执**：`modgen logs --grep MWTEST --tail 30 --out x.json` → `python tools\chat_contract.py parse <文本>`。`[MWTEST] RSP <seq> OK …` = 命令回执，`[MWTEST] EV <Event> …` = 事件（已证实 `PlayerClickBlock`）
+4. ⚠ 脚本 print 的日志分组是 `cmp_name=cmpid="system"` → `modgen run` 抓不到、会误报 `no_output`；用 `modgen logs` 读
+5. ⚠ 光标态（`mwctl info` state=`play_cursor` / captured=False）：`Player:GetAimPos` 是 nil、`world aim` 转不动视角、光标态点方块不触发 `PlayerClickBlock` → **`mwctl key esc` 回准星态**（captured=True / state=play），再 aim / click-block
+6. 模组命令：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt]` / `echo <token>`；改完世界状态记得改回（weather 1、moblock off）
+
 ## 5. AI 干了什么（actlog 操作日志）
 
 - 每个 modgen / tools 命令结束自动往 `modgen/logs/actions.jsonl` 追加一条（tool / cmd / summary / ok / ms）+ **人话中文字段 `zh`**
@@ -398,8 +409,8 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 
 | 文件 | 内容 |
 |---|---|
-| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范）、㉖ 1.3.0（runlog 运行档案、监视窗/接管队列/user_hint、vdesk P0 修复；2027-01-01 Windows 真机清单 1–7 全过 + 真机修 8 处，见 ㉖⑧） |
-| `references/lua-api.md` | 迷你世界 Lua 脚本 API 边界 + 最小模板 |
+| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范）、㉖ 1.3.0（runlog 运行档案、监视窗/接管队列/user_hint、vdesk P0 修复；2027-01-01 Windows 真机清单 1–7 全过 + 真机修 8 处，见 ㉖⑧）、㉗ 1.4.0 候选八项（UGC 全量扫描 21 命名空间、耗时打点、编辑器态 exec_lua、聊天框数字拦截本机没拦、测试模组 mwtest、高空平台/视角通 + UI 回调未证实 + 光标态用 Esc 退出、聊天契约 chat_contract、天气/时间/刷怪锁定 API） |
+| `references/lua-api.md` | 迷你世界 Lua 脚本 API 边界 + 最小模板（§8.1 相机/准星、§8.2 1.4.0 天气/刷怪/方块、§8.3 聊天事件与 mwtest 契约） |
 | `references/modgen-pipeline.md` | 六层流水线总览（规格/脚本/触发器/贴图模型/地形建筑/装配发布） |
 | `references/save-generation.md` | 存档/世界 ID/wdesc/云同步/发布 硬事实 |
 | `references/ui-tree.md` | mwctl 界面层级 + 目标地图 |

@@ -1758,3 +1758,106 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 已知小尾巴（不影响验收）：① 空密码回环依赖 Lsa 下 `LimitBlankPasswordUse=0`（实验性），改回密码要 `vdesk.py set-password` 并建议把策略改回 1。② 监视窗的输入框 / user_hint 提示标签宽度撑到 1744px 超出窗体（Anchor 拉伸残留，纯外观）。③ 轮次 running 但空闲 >60s 无事件判定也会变红 stuck（设计如此，靠 `agent_dead` 区分「断了」还是「只是空了」）。④ 首次启动器更新/解压较久（~1–2 分钟），launch 超时别给太小。⑤ 游戏加载画面（进度条 8%…）当时被 `mwctl state` 也判成 `main_menu`（与主菜单区分度未单独标定）。
 - **真机修复 8 处（均已并入本提交）**：① `tools/runlog.py` close_round Windows 句柄坑；② `tools/vdesk_viewer.ps1` 会话读 `state.json.session_id`（回退 `agent.json.session`）；③ `tools/vdesk/vdesk.py` `_send_queue` 读完删 resp；④ `tools/vdesk_viewer.ps1` `Send-AgentCmd` 读完删 resp；⑤ `tools/vdesk_viewer.ps1` `Test-AiBusy` 回声窗口 `OwnEchoUntil`（1.7s，`Invoke-AgentInput` 发送后打点）；⑥ `tools/vdesk_viewer.ps1` `Update-Status`：agent 不在 → 写 `agent_dead` + emit `[vdesk/agent][warn]` + 判定卡住；⑦ `tools/runlog.py` `status_info`：读 `agent_dead` 立刻判 stuck（带卡点最后事件；judge_text 不重复贴告警本身）；⑧ `tools/vdesk/vdesk.py` `cmd_viewer` 用 `CREATE_NO_WINDOW` + `-WindowStyle Hidden` 拉起，不再挂住父 shell。另 `tests/test_runlog.py` 新增 `test_agent_dead_marker_judges_stuck`（9 项）。
 
+---
+
+## ㉗ 2027-01-01 · 1.4.0 候选八项：真机验证（本机 Win11 · 迷你世界 1.62.12.0(179166)）
+
+> 来源：㉖ 设计稿 §7.8 的 8 项「1.4.0 候选」。环境：vdesk session 7、`minigameapp.exe` pid 5588、mwrc bridge alive、世界 `modgen_test`、`isEditorMode=false` 试玩态。
+> **本轮只做验证 + 3 个种子文件（`modgen/testmod.lua`、`tools/chat_contract.py`、`tests/test_chat_contract.py`），没有升版本号、没改 modgen CLI。** 全为真机实测；没证实的都标了「未证实」。
+
+### ① UGC 全量扫描（沙箱 API 面）✅
+
+- 脚本 `scripts\probe_ugc_surface.py`（仓库已有）：编辑器态 / 试玩态各扫一遍，逐命名空间列方法名。
+- 结果：**21 个命名空间两份输出逐字节相同（diff=[]）**；试玩态扫一遍 **2.37 s**。
+- 方法数：`_G` 1 · `Player` 99 · `Actor` 91 · `World` 86 · `Block` 44 · `Backpack` 44 · `CustomUI` 68 · `GameObject` 9 · `Mini` 52 · `ObjType` 21 · `RoleAttr` 31 · `TriggerEvent` 262 · `KeyCode` 47 · `Item` 46；`Event / Scene / Camera / UI / Math / Vec3 / Vec2` 全是 nil（0）。
+- 完整方法名表在开发机 `%TEMP%\v14_probe\surface_editor_compact.txt`（另一份 `surface_editor.json` / `surface_play.json`）。
+
+### ② 耗时打点 ✅（actlog `actions.jsonl` 历史统计）
+
+| 操作 | n | 中位 ms | 最大 ms |
+|---|---|---|---|
+| `modgen/world box` | 2 | 21038 | 36253 |
+| `modgen/run` | 4 | 6234 | 14330 |
+| `modgen/world info` | 5 | 6007 | 9452 |
+| `modgen/world get` | 2 | 4936 | 7230 |
+| `modgen/world click-block` | 1 | 2240 | 2240 |
+| `modgen/world aim` | 2 | 845 | 1258 |
+| `modgen/check` | 5 | 315 | 349 |
+| `modgen/state` | 8 | 216 | 370 |
+| `lua/exec_lua`（global） | 3 | 200 | 260 |
+| `lua_ugc/exec_lua_ugc` | 21 | 163 | 321 |
+| `mwcall/read_debug_log` | 14 | 152 | 183 |
+
+本轮冷启动 / 环境耗时：启动游戏→窗口 56.3 s；主菜单更新 ~70 s；进编辑器 ~40–50 s；`lua_ugc` 单次 ~1.5 s（首调 4.4 s）；`vdesk.py mwctl <子命令>` 每次 5–10 s（每次要起一个计划任务 → 慢；**多步用 `vdesk.py mwctl batch <文本>`** 把「按 enter / 等 0.5 / 打字 … / 按 enter」合成一次调用，短语表见 `mwctl.py PHRASES：按、打字、发键、等、截图`）。
+→ 结论：**慢的是「进试玩 / 切世界 / 走 UI 流程」这种重操作（秒~几十秒级）；单条 lua / 日志查询是百毫秒级** → 测试多用 lua_ugc + logs 断言，少走整轮 run。
+
+### ③ 编辑器态 exec_lua ✅
+
+- `isEditorMode=true` 时 `exec_lua(mode=ugc)` 能跑：`Player / Actor / World / CustomUI / Block / Backpack` 都是 table，`Player:GetHostUin()`=1422646183，`Actor:GetPosition(u)`=211.69,71,801.31。
+- 与试玩态差异：`Player:GetAimPos(u)` = **nil**（编辑器没准星）、`World:GetGameMode()` = **4**（试玩态 5）；其余同。
+- `mode=global`：只有 `World`、`UGCGetInst`、`GetInst`；`Player` / `Actor` = nil。
+
+### ④ 聊天框数字拦截 ⚠ 本机单机没拦
+
+- 试玩本地单机，`mwctl key enter` → `type` → `enter` 依次发 `hello` / `abc` / `abc123` / `12345` / `一二三` / `abc一二三def`：**6 条全部原样抵达脚本**（`event.content` 是原文）。
+- 同一条聊天会**同时**发 `PlayerNewInputContent` + `PlayerInputContent` 两个事件（内容一样）。
+- 与用户先前「数字基本都被拦」的经验不一致 → 可能拦在联机 / 云端链路（本轮**没测联机**）；契约照样按「字母代数字」设计（不依赖拦截是否发生）。
+
+### ⑤ 测试模组 `modgen/testmod.lua`（组件名 `mwtest`）✅ 部署 + 聊天通道实测通
+
+- 新文件：`modgen\testmod.lua`（仓库 + 安装目录已同步）。部署：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8`。
+- 已实测：BOOT 行、`REGCHAT input=true newinput=true`、`ping` / `sky` 往返（见 ⑦）。
+- 注册了 10 个事件：PlayerClickBlock / PlayerUseItem / BlockPlaceBy / UIButtonClick / UIButtonTouchBegin / UIButtonTouchEnd / UIBtnClick / UIButtonLongPress / UIGridClick / WeatherChanged → **只有 `PlayerClickBlock` 拿到实机回执**（见 ⑥）。
+- ⚠ **工具坑（本轮发现，未修）**：脚本 `print` 的日志在 `read_debug_log` 里分组是 `cmp_name=cmpid="system"`，`modgen run` 按组件 id 过滤 `log_messages` → 抓不到 mwtest 日志，误报 `no_output`（ok=false）；但脚本其实在跑，用 `modgen logs --grep MWTEST --tail N --out x.json` 能读到（`entries[].message` 形如 `[(12:36:57.892)]Log:  [MWTEST] …`）。
+- 试验期踩的两个坑：① 首次 `modgen run --keep-playing` 进试玩时玩家是死亡态（试玩不保存上次高空位置，从 150 摔下来）→ 聊天发不出去；`mwctl click 773 599`（继续探险）→ 弹「星星不足」点 X (973,235) → `mwctl click 511 597`（重新尝试）复活后才通。② 试玩里残留 UI `mcp_probe_ui_c`（「状态 HUD」，`openShowMouse=true`）会把游戏置成 `play_cursor`（见 ⑥）。
+
+### ⑥ 高空平台 / 视角 / UI 回调 —— 平台 + 视角 ✅；UI 回调 ❌ 仍未证实
+
+**聊天造平台（sky）✅**：聊天发 `mw c sky f bfa`（= seq 2, sky 5 150）→ `[MWTEST] RSP c OK tp=true pos=~cbc,bfa,iaa placed=~cf skipped=~a size=~f block=~baa` → 解码 `tp=true pos=212,150,800 placed=25 skipped=0 size=5 block=100`（在 (212,800) 上空用 5×5 草方块造平台并传送）。截图 `modgen\logs\snaps\20270101_122410_v14_sky_via_chat.png`。
+- 用 `Block:PlaceBlock(101, 212, 150, 802)` 放目标方块 101 ✅（读回 101）。
+- 第一次高空平台（lua_ugc 直接造）：截图 `20270101_120505_v14_sky_platform.png`。
+
+**视角（aim）✅**：转回准星态后 `modgen world click-block 212 150 802 --expect-log PlayerClickBlock`：
+- aim 收敛：yaw -169.534 / pitch 21.287（目标 -168.668 / 21.791，误差 0.87° / 0.50°），`aim_pos=[212,150,802]`、`aim_block_id=101`、`dist=2.696` → `clicked=true` → `matched_logs: PlayerClickBlock hit=true count=1`：
+
+  `[(12:36:57.892)]Log:  [MWTEST] EV PlayerClickBlock blockid=~bab eventType=Player.ClickBlock eventobjid=~beccgegbid eventworldid=~a msgStr=Player.ClickBlock x=~cbc y=~bfa z=~iac`
+
+  → 解码 blockid=101、eventobjid=1422646183、x=212 y=150 z=802。**脚本侧确实收到 PlayerClickBlock**（1.2.0 验的是工具侧 aim/click 收敛；这次是模组侧事件回执）。
+
+**⚠ 光标态陷阱（本轮新发现）**：
+- 试玩里只要有 `openShowMouse` 的 UI 开着，`mwctl info` 就是 `play_cursor (试玩中·光标模式)`、`captured=False` → `Player:GetAimPos` = nil，`world aim` 8 轮 dyaw 全 0（relmove 不转视角）→ aim 失败。
+- 本轮那个 UI 是旧探针 `mcp_probe_ui_c`（uiid `7723546609288207271-9363`，画面左上「状态 HUD / HP 80/100 / TAP ME」）。`Player:HideUIView(u, "7723546609288207271-9363")` 返回 **true 但屏幕没变**（前后截图像素差均值 0.86），光标模式没退出。
+- PostMessage / SendInput 发反引号（`` ` ``）都没反应（早前纪录里 PostMessage 反引号是有效的；本机 1.62.12 无效）。
+- **行得通的是 `mwctl key esc`**：`captured` 立刻 True、`clip=(320,191,1600,911)`、state=`play`（试玩·准星模式）。→ 以后从 play_cursor 回准星态：**先 `mwctl key esc`**。
+- 反过来在 `play_cursor` 里用 `mwctl click 757 443`（屏幕上方块 101 的位置）→ **不触发 PlayerClickBlock**（光标点击只走 UI，不进世界）。
+
+**UI 回调 ❌**：`mwtest` 注册了 UIButtonClick / UIBtnClick / UIButtonTouchBegin / UIButtonTouchEnd / UIButtonLongPress / UIGridClick，本轮**没做新的触发实验**（前三轮结论见 §2 缺口2：真 SendInput 点原生按钮能抓 touch_begin、点我们的 CustomUI 按钮不能；fgui 模拟不派发）。要定论还得走「UI 工程脚本 ScriptDev 里 `AddTriggerEvent(UIButtonClick)` + 真鼠标点」或「界面组件触发器 1120001『当前界面任意按钮被点击』」。发布前仍按「已注册，待真机确认」写。
+
+### ⑦ 联动契约种子 ✅
+
+- 契约三处一致：`modgen\testmod.lua` 头注释、`tools\chat_contract.py` docstring 与单测 `tests\test_chat_contract.py`。
+  - 请求（聊天框）：`mw <seq> <cmd> [args...]`；seq 与数字参数 alpha 编码 `0=a 1=b 2=c 3=d 4=e 5=f 6=g 7=h 8=i 9=j -=k .=l`
+  - 应答（调试日志）：`[MWTEST] RSP <seq> OK k=~v …` / `[MWTEST] RSP <seq> ERR <msg>`（只有 `~` 前缀的值解码）
+  - 事件：`[MWTEST] EV <EventName> k=~<number>|<k>=<string>`
+- 工具：`python tools\chat_contract.py encode 2 sky 5 150` → `mw c sky f bfa`；`encode 1 time 23` → `mw b time cd`；`decode "mw b time ce"` → `{"seq":1,"cmd":"time","args":["23"]}`；`parse <日志文本>` 解所有 `[MWTEST]` 行（`parse_kv` 支持 `~` 前缀逗号多段）。
+- 单测：`python -m unittest tests.test_chat_contract` → **8 项全过**（首跑挂：argparse `errors=` 参数 + 两处手写期望编码算错，已修）。
+- 真机往返：聊天 `mw b ping` → `[MWTEST] RSP b OK pos=~cbclf,hclag,iaalf hours=~i daytime=true biomegroup=~b weather=~b aim=none`；`mw c sky f bfa` 见 ⑥。
+- 已复制：`modgen\testmod.lua` → `…\Programs\MWCE\modgen\testmod.lua`；`tools\chat_contract.py` → `…\MWCE\tools\chat_contract.py`。
+
+### ⑧ 天气 / 时间 / 刷怪锁定 ✅（API 层面）
+
+- 时间：`World:GetHours()=8`；`SetHours(12)`→true 读回 12；`SetHours(20)` → `IsDaytime()`=false；`GetDay()=40`。`SetTimeVanishingSpeed(0)` → true，设 12 后等 5 s 仍是 12（**时间冻住 ✅**）；`SetTimeVanishingSpeed(100)` 5 s 内小时整数没变 → 加速未证实（只证实 0=停）。
+- 天气：`GetGroupWeather(0..120)` 共 **121 组**（无 nil），默认全 =1；`SetGroupWeather(g, id)`：id=0 → **false**；id 1..6 → true 且读回 = id（1..6 都合法）；已恢复成 1。
+- 群系：`World:GetBiomeGroup(x, z)` **两个参数**（传 xyz 三参 / noarg / block 都 nil）；(212,800) 一带返回 1，换位置能出 2。`GetBiomeType` 各种传参都 nil。
+- 刷怪规则：`GetWorldCreateMobRule()` → 90 个组的表（组 0 有 31 条、权重和 8036；全表 1208 个 weight 项）。
+  - `SetWorldCreateMobRule({})` → true 但**不生效**（读回仍 90 组）。
+  - 深拷贝把每条 `weight` 置 0 → `SetWorldCreateMobRule(mod)` → true，读回组 0 权重和 = 0；把备份表传回 → true，读回 8036 **恢复成功** → **锁刷怪 = 全 90 组权重清零**（`testmod.lua` 的 `moblock on/off` 就这么写，内存里留一份 `mobBackup`）。
+  - `SetMobSpawnDensity(a)` 单参 → false；`(a,b)` 两参 → true（没 getter，语义未证实）。
+- `debug` 表在 UGC 沙箱不可用（nil）。
+
+### 本轮改动 / 遗留
+
+- 新增（未进 1.3.0 包，随本提交进 main）：`modgen/testmod.lua`、`tools/chat_contract.py`、`tests/test_chat_contract.py`；`references/NOTES.md` 本节；`references/lua-api.md` §8.2 / §8.3；`SKILL.md` §I + 文档索引 ㉗。
+- 没做的（下一步）：① `modgen run` 的日志过滤（cmpid=system 坑）未修；② 聊天契约还没接进 modgen CLI（现在要 `chat_contract.py encode` 拼字符串 → `mwctl` 打字发 → `modgen logs --grep` → `chat_contract.py parse` 四步，没有「发一条 mw 指令并等 RSP」的一体化函数）；③ UI 回调仍未证实（缺口2 继续挂起）；④ 联机链路的数字拦截未测。
+- 世界残留：`modgen_test` 里现挂着 `mwtest`（script，世界挂载）、`世界组件1`（trigger）、`界面组件1`（trigger，attached=false）；已删 `ui_rt2`、`mwtest_probe`。玩家在 (212,150,800) 高空平台（平台/方块不跨试玩保存，下次进试玩前注意复活位）。
+
