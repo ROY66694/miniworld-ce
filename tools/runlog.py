@@ -54,7 +54,7 @@ import os
 import sys
 import time
 
-MWCE_VER = "1.7.0"
+MWCE_VER = "1.8.0"
 _WARN_AFTER = 30.0   # 秒：超过 → warn
 _STUCK_AFTER = 60.0  # 秒：超过 → stuck
 
@@ -285,14 +285,51 @@ def rebuild_index():
     return path
 
 
+def _archive_and_clear_user_hint(old_rid=None, new_rid=None):
+    """v1.8.0：新一轮开始时把上一轮的 user_hint.txt 归档到上一轮目录并清掉临时文件，避免跨轮残留。"""
+    hf = user_hint_file()
+    try:
+        if not os.path.exists(hf):
+            return None
+        with open(hf, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read().strip()
+        archived = None
+        if old_rid and old_rid != new_rid:
+            rd = _round_dir(old_rid)
+            if os.path.isdir(rd):
+                archived = os.path.join(rd, "user_hint.last.txt")
+                try:
+                    with open(archived, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(txt + "\n")
+                except Exception:
+                    archived = None
+        try:
+            os.remove(hf)
+        except Exception:
+            try:
+                with open(hf, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("")
+            except Exception:
+                pass
+        return archived
+    except Exception:
+        return None
+
+
 def new_round(meta=None, round_id=None):
     """vdesk start 成功后调用：建目录 + round.json + 轮次开始事件。返回 round_id（失败返回 None）。"""
     try:
         root = rounds_root()
         os.makedirs(root, exist_ok=True)
+        try:
+            old_rid = current_round_id()
+        except Exception:
+            old_rid = None
         rid = str(round_id or _auto_round_id())
         rd = os.path.join(root, rid)
         os.makedirs(os.path.join(rd, "shots"), exist_ok=True)
+        # v1.8.0：上一轮的 user_hint.txt 归档到上一轮目录并清理，防止新一轮 info/status 显示旧提示
+        archived_hint = _archive_and_clear_user_hint(old_rid, rid)
         info = {
             "round": rid,
             "start": _iso(),
@@ -305,6 +342,7 @@ def new_round(meta=None, round_id=None):
             "events": 0,
             "mwce_ver": MWCE_VER,
             "meta": meta if isinstance(meta, dict) else {},
+            "archived_prev_user_hint": archived_hint,
         }
         with _Lock():
             _write_json_atomic(os.path.join(rd, "round.json"), info)
@@ -484,6 +522,8 @@ def status_info(round_id=None):
         "phase": None, "phase_age_s": None, "last_event_age_s": None,
         "last_event": None, "recent": [], "judge": "none", "judge_text": "无进行中的轮次",
         "user_hint": None, "events": 0, "start": None, "end": None,
+        "hint_round_id": None, "hint_ts": None, "hint_current": False,
+        "hint_source": None, "hint_stale_ignored": False,
         "heartbeat": None, "heartbeat_age_s": None,
     }
     if not rid:
@@ -517,16 +557,38 @@ def status_info(round_id=None):
             if not info["phase"]:
                 info["phase"] = e.get("msg")
         if e.get("src") == "user" and e.get("cat") == "hint":
-            last_hint = e.get("msg")
+            er = e.get("round")
+            if not er or str(er) == str(rid):
+                last_hint = e
     if info["phase"] is None:
         info["phase"] = rj.get("phase")
-    if last_hint is None:
+    if last_hint is not None:
+        info["user_hint"] = last_hint.get("msg")
+        info["hint_round_id"] = last_hint.get("round") or rid
+        info["hint_ts"] = last_hint.get("ts")
+        info["hint_source"] = "event"
+        info["hint_current"] = True
+    else:
+        # 兜底：仅当 user_hint.txt 的 mtime 不早于当前轮次开始时间才认（防止跨轮残留）
+        hf = user_hint_file()
         try:
-            with open(user_hint_file(), "r", encoding="utf-8") as f:
-                last_hint = f.read().strip() or None
+            if os.path.exists(hf):
+                mt = os.path.getmtime(hf)
+                start_dt = _parse_ts(rj.get("start") or "")
+                start_ts = start_dt.timestamp() if start_dt is not None else None
+                if start_ts is not None and mt >= start_ts - 1.0:
+                    with open(hf, "r", encoding="utf-8", errors="replace") as f:
+                        txt = f.read().strip()
+                    if txt:
+                        info["user_hint"] = txt
+                        info["hint_round_id"] = rid
+                        info["hint_ts"] = datetime.datetime.fromtimestamp(mt).astimezone().isoformat(timespec="seconds")
+                        info["hint_source"] = "file_mtime"
+                        info["hint_current"] = True
+                else:
+                    info["hint_stale_ignored"] = True
         except Exception:
             pass
-    info["user_hint"] = last_hint
     info["recent"] = recent[-5:]
     if last_hb:
         info["heartbeat"] = last_hb
@@ -609,7 +671,9 @@ def format_status(info=None):
                 d = " (%sms)" % e.get("dur_ms")
             L.append("  %s [%s/%s][%s] %s%s" % (hms, e.get("src"), e.get("cat"), e.get("level"), e.get("msg"), d))
     if info.get("user_hint"):
-        L.append("user_hint: %s" % info["user_hint"])
+        L.append("user_hint (round=%s, ts=%s): %s" % (
+            info.get("hint_round_id") or info.get("round") or "-",
+            info.get("hint_ts") or "-", info["user_hint"]))
     return "\n".join(L)
 
 

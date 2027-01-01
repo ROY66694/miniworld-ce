@@ -1,4 +1,4 @@
--- modgen/testmod.lua — MWCE 1.4.0 「mwtest」测试模组（种子版）
+-- modgen/testmod.lua — MWCE 1.8.0 「mwtest」测试模组（种子版）
 -- 作用：在试玩态给 AI/工具一条「聊天框 → 测试模组 → 调试日志」的双向通道，
 --       并提供最常用的测试环境命令（改时间 / 锁天气 / 锁刷怪 / 传送到高空造平台 / 状态回读）。
 --
@@ -19,7 +19,8 @@
 --   weather <id>             设玩家所在生物群系组的天气（实测合法 id 1..6；1=默认晴）
 --   moblock on|off           锁刷怪：把所有群组刷怪权重清零 / 还原
 --   tp <x> <y> <z>           传送玩家
---   sky [size] [alt]         在玩家当前 x/z 上空 alt 处造 size×size 平台并传送上去（默认 5 / 150）
+--   sky [size] [alt] [block] 在玩家当前 x/z 上空 alt 处造 size×size 平台并传送上去（默认 5 / 150）
+--                            block: auto（默认，沿用脚下方块，空则草方块 100）| grass(100) | brown(101) | 数字 id
 --   echo <token>             原样回显（验通道）
 
 local Script = {}
@@ -84,7 +85,21 @@ end
 -- ---------------------------------------------------------------------------
 -- 命令实现
 -- ---------------------------------------------------------------------------
-local function build_sky(size, alt)
+local function resolve_sky_block(token, cx, y, cz)
+  local t = tostring(token or "auto")
+  local named = { auto = true, grass = 100, brown = 101 }
+  if t == "grass" or t == "brown" then return named[t], t end
+  if t ~= "auto" and t ~= "" then
+    local n = tonumber(t)
+    if not n then n = tonumber(dec(t)) end
+    if n and n > 0 then return math.floor(n), "id" end
+  end
+  local cur = Block:GetBlockID(cx, math.floor(y) - 1, cz)
+  if type(cur) == "number" and cur ~= 0 then return cur, "ground" end
+  return 100, "fallback"
+end
+
+local function build_sky(size, alt, blocktok)
   local u = Player:GetHostUin()
   local x, y, z = Actor:GetPosition(u)
   local cx, cz = math.floor(x), math.floor(z)
@@ -96,8 +111,7 @@ local function build_sky(size, alt)
   local top = math.floor(alt)
   local py = top - 1
   local r = (size - 1) / 2
-  local groundId = Block:GetBlockID(cx, math.floor(y) - 1, cz)
-  if type(groundId) ~= "number" or groundId == 0 then groundId = 100 end
+  local groundId, block_src = resolve_sky_block(blocktok, cx, y, cz)
   local placed, skipped = 0, 0
   for dx = -r, r do
     for dz = -r, r do
@@ -116,7 +130,8 @@ local function build_sky(size, alt)
   end
   local ok = Actor:SetPosition(u, cx, top, cz)
   return "tp=" .. tostring(ok) .. " pos=~" .. enc(cx) .. "," .. enc(top) .. "," .. enc(cz)
-    .. " placed=~" .. enc(placed) .. " skipped=~" .. enc(skipped) .. " size=~" .. enc(size) .. " block=~" .. enc(groundId)
+    .. " placed=~" .. enc(placed) .. " skipped=~" .. enc(skipped) .. " size=~" .. enc(size)
+    .. " block=~" .. enc(groundId) .. " block_src=" .. tostring(block_src)
 end
 
 local function lock_mobs(on)
@@ -189,7 +204,7 @@ local function run_cmd(cmd, args, rest)
   elseif cmd == "sky" then
     local size = args[1] and tonumber(dec(args[1])) or 5
     local alt = args[2] and tonumber(dec(args[2])) or 150
-    return build_sky(size, alt)
+    return build_sky(size, alt, args[3])
   elseif cmd == "echo" then
     return "text=" .. tostring(rest or "")
   end
@@ -238,7 +253,7 @@ function Script:OnStart()
   local g = World:GetBiomeGroup(math.floor(x), math.floor(z))
   logline("[MWTEST] BOOT uin=" .. tostring(u) .. " pos=" .. tostring(x) .. "," .. tostring(y) .. "," .. tostring(z)
     .. " hours=" .. tostring(World:GetHours()) .. " daytime=" .. tostring(World:IsDaytime())
-    .. " biomegroup=" .. tostring(g) .. " version=1.4.0-seed")
+    .. " biomegroup=" .. tostring(g) .. " version=1.8.0")
   local evs = {
     "PlayerClickBlock", "PlayerUseItem", "BlockPlaceBy",
     "UIButtonClick", "UIButtonTouchBegin", "UIButtonTouchEnd", "UIBtnClick", "UIButtonLongPress", "UIGridClick",

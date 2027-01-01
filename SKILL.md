@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.7 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.8 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.7.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.8.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -70,6 +70,16 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 - **v1.1 P0-2**：`start.ps1` 发现 11460 被占时会打印占用者（pid / 进程名 / 路径）并比对是否属于本安装目录；若不是（旧版或别处的 mwrc）→ **默认自动结束它并用本目录的 mwrc 重启**（`-KeepForeign` 可禁用）。换安装目录/升级后旧 mwrc 残留占端口 → 注入后 `minigameapp` 闪退的坑由此避免。
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
+
+> **v1.8.0 新增（2027-01-01 第三轮真机反馈：正确性/防护/测试环境）**
+> - **P0 修复**：`world set/fill` 的 `new_op_id` NameError（不再依赖 minidive_link，离线也能用）；所有命令非连接异常也返回结构化 `{ok:false, error_kind:"internal_error", stage, error, hint}`（退出码 1，不再整屏 Python traceback；`MWCE_DEBUG=1` 才在 stderr 打 traceback）。
+> - **自定义方块写入**：`world set/fill` 的 `id` 支持数值 / prefab UUID（`r0_...`）/ prefab 名字（精确或唯一子串），`--owid` 可覆盖（默认读当前世界 `GetCurOwid`）。minidive 报 `Unknown block ID` 时自动切换受控 `CurWorld:setBlockAll` 写入并逐格回读验证，journal 存 `%LOCALAPPDATA%\MWCE\world_ops\<op>.json`（`MWCE_WORLD_OPS_DIR` 可覆盖），`world restore --op` 自动识别还原。新命令 `modgen world id-map` 列 数值 id↔prefab UUID↔名字；`world get --with-uuid` 给读数附带 `uuid/prefab_name/is_custom_prefab`。
+> - **vdesk 捕获态左键防护**：`world click-block` / `play --target` 的 `--button` 默认改为自动（vdesk 捕获态→右键，Console→左键）；vdesk 显式 `--button left` 默认拒绝（`stage:"vdesk-left-refused"`），确需加 `--allow-vdesk-left`；`--safe` 一律禁左键。点击前后探测目标方块，方块从非 0 变 0 立即 `stage:"block_broken", block_broken:true`；新 `--shot [TAG]` 点完自动截图。落点脚下方块探测写入 `landing_foot_block_id/coords`。
+> - **调试日志 200 条满缓冲告警**：`modgen logs` 返回 `total_groups/total_messages/buffer_full/truncated`（≥200 组即满），满时 hint 提示 `modgen logs --clear`；`--clear` 返回 `cleared_count/cleared_groups/entries_are_before_clear`；`logs --wait-new/follow` 在满缓冲且无新日志时直接 `{ok:false, error_kind:"log_buffer_full"}` 而非干等。`--tail` 别名 `--limit`。
+> - **play 语义明确**：`already_playing/was_playing_before_deploy` 固定表示整条命令开始前是否已在试玩；`entered_playtest` 表示本次是否触发进试玩（含 `--script` 部署时自动进试玩，同时给 `deploy_entered_playtest/state_initial/state_before_play_phase/already_playing_after_deploy`）；`--fresh-ui` 作为 `--no-fresh-ui` 的 no-op 别名（默认就清 UI）；`--safe/--allow-vdesk-left` 透传 click-block。顶层输出新增 `game_session`。
+> - **testenv 测试环境一条龙**：`modgen testenv`（需已部署 `mwtest`，否则结构化 `mwtest_not_deployed` + 部署 hint）依次 `ping` 记基线备份 → `sky --size 5 --alt 150 --block auto`（auto/grass=100/brown=101/数字 id）→ `--time H` → `--weather ID` → `--moblock on|off` → 复核 `ping`；支持 `--no-sky --dry-run --timeout`，`--restore` 按备份还原（刷怪锁/坐标/时间/天气）。备份在 `%LOCALAPPDATA%\MWCE\logs\testenv_last.json`（`MWCE_TESTENV_BACKUP` 可覆盖）。
+> - **其他**：`modgen shot --tag/--name TAG` 走 mwctl snap 返回 `path/foreground/frame_age_ms` 完整结构化字段（路径不截断）；`hide_all_ui_views` 返回 `scope:"current_map"`、`items[{uiid,name,record,source}]`、`leftover_test_uiids`；`runlog` 新一轮会归档并清理上一轮 `user_hint.txt`，输出 `hint_round_id/hint_ts/hint_source/hint_current`，`mwctl info` 只显示当前轮 hint；`mwctl session_status` 与 `mwctl info` 新增 `game_session`；`testmod.lua` 升 1.8.0（`sky [size] [alt] [block]`）。
+> - **⛔ 强制条款见 §6 红线与 §I**：玩法模式放方块/摆测试格/放机器/改地形前必须先建高空测试环境（`mwtest` + `modgen testenv` / `chat sky`）。
 
 > **v1.7.0 新增（2027-01-01 第二轮真机反馈 10 项）**
 > - 连接失败结构化：mwrc 监听但游戏未注入/已断开（含 `ToolError: No game client connected`）不再抛整屏 traceback，返回 `{ok:false, error_kind:"not_connected", hint}`，退出码 1。
@@ -91,14 +101,17 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 state [--with-world] [--owid N]          isEditorMode + 脚本组件列表 + OWID + 玩家坐标；v1.5.0 额外返回 world_component_count / ui_script_count / ui_scripts，
                                         并给每个组件标 role（world_script / trigger / ui_script）。attached=false 的 script 是 UI 界面脚本（ScriptDev，正常）
 list                                    列脚本组件（uiid / displayName / runEnv / sourceType / attached / scope）
-logs [--grep S] [--component X] [--tail 50] [--level print|warn|error] [--clear]
+logs [--grep S] [--component X] [--tail 50 | --limit 50] [--level print|warn|error] [--clear]
      [--wait-new] [--follow] [--interval 0.5] [--timeout 15]
-                                        读游戏内真实脚本调试日志（read_debug_log）：按消息时间戳排序 + tail 取最后 N 条（P1-3/4）
+                                        读游戏内真实脚本调试日志（read_debug_log）：按消息时间戳排序 + tail/--limit 取最后 N 条（P1-3/4）
                                         v1.5.0：--wait-new 先记下当前日志，等到出现新的匹配日志再返回（超时 ok:false）
                                         v1.6.0：--follow 真流式——新匹配日志立刻打印 NDJSON 行 {"event":"log",seq,time,level,cmp_name,message,param}，
                                         结束后再输出汇总 JSON（含 streamed/stream_format:"ndjson"）；--interval 控制轮询秒
                                         ⚠ 触发器组的 message 是「输出%1%2」模板，实际值在 param；--grep 同时匹配 message 与 param
                                         v1.7.0：--grep 0 匹配时输出 hint——聊天栏/Toast 不进入调试日志，请用 print 输出标记
+                                        v1.8.0：输出 total_groups/total_messages/buffer_full/truncated（游戏日志缓冲 200 组封顶）；
+                                        满时 hint 提示 `modgen logs --clear`；--clear 返回 cleared_count/cleared_groups/entries_are_before_clear；
+                                        --wait-new/--follow 遇满缓冲且无新日志 → ok:false,error_kind:"log_buffer_full"；--limit 为 --tail 别名
 check   --script F                      静态检查：CheckCmpCode（语法 + 必须 return table）+ Python 静态检查（Script:xxx 静默陷阱等）
 run     --script F --name N [--display-name X] [--expect S ...] [--timeout 20]
         [--keep-playing] [--keep-pos] [--new] [--owid N] [--out FILE]
@@ -111,11 +124,11 @@ run     --script F --name N [--display-name X] [--expect S ...] [--timeout 20]
                                         结果 v1.5.0 起带 deployed / phase / error_kind；--expect 没匹配到但已部署时 diagnosis.phase=expect_missing、
                                         error_kind=expect_assertion，并明确提示「聊天栏 Chat:SendSystemMsg 不会进调试日志」
 
-play    [--target X Y Z] [--button left|right] [--rounds 8] [--deg-per-px 0.165] [--steps 8] [--max-step 160]
-        [--settle 0.35] [--wait 0.8] [--expect-log SUBSTR ...]
+play    [--target X Y Z] [--button auto|left|right] [--safe] [--allow-vdesk-left] [--rounds 8] [--deg-per-px 0.165]
+        [--steps 8] [--max-step 160] [--settle 0.35] [--wait 0.8] [--expect-log SUBSTR ...]
         [--move-to X Y Z | --stand-offset DX DY DZ] [--shot [TAG]]
         [--script F --name N [--deploy-timeout 2.0]]
-        [--no-fresh-ui] [--no-capture] [--ensure-timeout 15] [--retries 4] [--enter-timeout 30]
+        [--fresh-ui | --no-fresh-ui] [--no-capture] [--ensure-timeout 15] [--retries 4] [--enter-timeout 30]
         [--back-to-editor] [--out FILE]
                                         v1.6.0 组合冒烟（已在试玩态则自动跳过“进入试玩”）：
                                         编辑器点 runModel 进试玩 → fixwin → fresh-ui 隐藏残留 UI → mwctl ensure-play 切准星捕获态
@@ -127,6 +140,11 @@ play    [--target X Y Z] [--button left|right] [--rounds 8] [--deg-per-px 0.165]
                                         部署失败 stage=deploy、deploy_fatal=true；部署成功但无日志不算失败）；
                                         play.shot 结构化 {ok,tag,path,width,height,foreground,frame_age_ms,captured_at}
                                         （不再存被截断的 shot.detail）；--back-to-editor 前先释放准星捕获再 ensure_editor
+                                        v1.8.0：--fresh-ui 为 no-op 别名（默认已清 UI；--no-fresh-ui 关闭）；--button 默认 auto
+                                        （vdesk 捕获态→right，Console→left）；--safe/--allow-vdesk-left 透传 click-block；
+                                        already_playing/was_playing_before_deploy=整条命令开始前是否已在试玩，
+                                        entered_playtest=本次是否触发进试玩（含 --script 部署触发；另给 deploy_entered_playtest /
+                                        state_initial / state_before_play_phase / already_playing_after_deploy）；顶层带 game_session
 heal    --script F --name N [--expect S ...] [--rounds 3] [--fixer "<cmd>"] [--workdir D]
                                         跑失败 → 写 request_roundN.json → 改脚本 → 重试（自修循环）
 delete  --name N | --uiid ID            卸挂 + OnSaveEditData + 删资源索引
@@ -156,19 +174,29 @@ world aim X Y Z [--rounds 8] [--deg-per-px 0.165] [--steps 8] [--max-step 160] [
                                         v1.7.0：--move-to 输出拆分 move_to.target/requested（请求目标）、player_after_setpos（SetPosition 后立即读回）、
                                         move_to.landed_player/landed_delta（物理落地）与顶层 player（最终落地），不再把 Y=65 请求值误当传送失败
                                         编辑器态没有 GetAimPos → 返回 ok:false + hint「先点试玩」；灵敏度随鼠标加速漂 → 所以必须闭环别手算
-world click-block X Y Z [--button left|right] [--rounds 8] [--steps 8] [--max-step 160] [--wait 0.8]
-          [--expect-log SUBSTR ...] [--no-aim] [--dry-run] [--move-to X Y Z | --stand-offset DX DY DZ]
+world click-block X Y Z [--button auto|left|right] [--safe] [--allow-vdesk-left] [--rounds 8] [--steps 8] [--max-step 160] [--wait 0.8]
+          [--expect-log SUBSTR ...] [--no-aim] [--dry-run] [--move-to X Y Z | --stand-offset DX DY DZ] [--shot [TAG]]
                                         v1.2.0 新增：先 world aim 对准 → 对屏幕中心（设计坐标 648,391）`mwctl click --allow-captured` 真点一下
-                                        左键=PlayerClickBlock（默认），右键=使用/交互；--expect-log 点击前先清空 read_debug_log 缓存，点完 --wait 秒后断言（可多次=AND）
+                                        左键=PlayerClickBlock，右键=使用/交互；--expect-log 点击前先清空 read_debug_log 缓存，点完 --wait 秒后断言（可多次=AND）
                                         输出 {ok,aim,clicked,after,matched_logs,missing_logs,logs_tail}；--dry-run 只瞄准不点
                                         v1.5.0：被邻格挡住时顶层带 blocked_by；支持 --move-to/--stand-offset 自动换站位
+                                        v1.8.0：--button 默认 auto（vdesk 捕获态→right，Console→left；输出 button_defaulted/button_safe/vdesk/game_session）；
+                                        vdesk 显式 --button left 默认拒绝（stage:"vdesk-left-refused", clicked:false, vdesk_left_click_unreliable:true），
+                                        确需加 --allow-vdesk-left（带 warning）；--safe 禁左键（stage:"safe-left-refused"）；
+                                        点击前后各探测目标方块（target_before/target_after），非 0→0 立即 ok:false, stage:"block_broken", block_broken:true；
+                                        --shot [TAG] 点完自动 mwctl snap 嵌入 shot；--move-to 落点脚下方块写 landing_foot_block_id/coords
 world stand X Y Z                       v1.5.0：试玩中用 Actor:SetPosition 把玩家传送到指定站位（配合 aim/click-block 绕开邻格遮挡，返回 player 复核；v1.7.0 另给 player_after_setpos / landed_delta）
-world get X Y Z [...]                   读若干方块
+world get X Y Z [...] [--with-uuid] [--owid N]
+                                        读若干方块；v1.8.0 --with-uuid 附加每块 uuid/prefab_name/is_custom_prefab 与 id_map 状态
+world id-map [--owid N]                 v1.8.0：列 当前世界 数值 id ↔ prefab UUID ↔ prefab 名（自定义方块可传给 world set/fill）
 world box X0 Y0 Z0 X1 Y1 Z1 [--top 20] [--max 4096] [--chunk-limit 65536]
                                         扫长方体区域 → 方块直方图（P2-④：格数 > --max 自动分块读，不再直接报错；> --chunk-limit 才拒绝并提示缩小）
-world set X Y Z id [--data D]           设一格（自动 journal，可 restore）
-world fill X0 Y0 Z0 X1 Y1 Z1 id [--replace] [--dry-run]
-world restore --op OP                  按 operation_id 还原
+world set X Y Z id [--data D] [--owid N] 设一格（id 可为数值 / prefab UUID / prefab 名字；自动 journal 可 restore；
+                                        v1.8.0 遇 minidive Unknown block ID 自动改用 mwrc global CurWorld:setBlockAll 写入并逐格回读验证，
+                                        journal 在 %LOCALAPPDATA%\MWCE\world_ops\<op>.json，返回 via:"mwce_custom_lua"）
+world fill X0 Y0 Z0 X1 Y1 Z1 id [--replace] [--dry-run] [--owid N]
+                                        填区域（id 同 set；每批自动回退自定义写入，journal 记录每批）
+world restore --op OP                  按 operation_id 还原（自动识别自定义方块 journal；支持 conflict 检测）
 ui list [--include-templates]           自定义 UI：列世界里的 UI 工程（uiid/name/nodecount/script_components；顶层另有 ui_script_components）
 ui templates | types | images [--name-contains S]   内置模板名 / 14 种元素类型 / 官方图库(1279 张)
 ui create --name N [--template dialog_panel|hud_status_panel|shop_panel|evaluation_panel|quest_tracker|inventory_panel|skill_bar|scoreboard_panel|status_panel|tutorial_popup|simple]
@@ -215,14 +243,20 @@ ui img-list                             地图图片库（本地导入图 + 官�
 ui img-import --png F [--name N] [--uiid U --node N] [--no-save]
                                         本地 PNG/GIF → 地图图片资源（= 编辑器「上传图片→本地选图」同一条通道，无弹窗）；给 --uiid/--node 顺手 SetIcon + save
                                         v1.6.0：--node 支持 _12 短 ID（先解析再导入，找不到直接报错不浪费入库）
-shot                                    截屏（返回 PNG 路径）
+shot [--tag TAG | --name TAG]           截屏：带 --tag 走 mwctl snap（结构化 path/foreground/frame_age_ms/width/height，路径不截断）；
+                                        不带 tag 保留旧 fgui shot（只返回路径）
+testenv [--size 5] [--alt 150] [--block auto|grass|brown|数字id] [--time H] [--weather ID]
+        [--moblock on|off] [--restore] [--no-sky] [--timeout 8.0] [--dry-run]
+                                        v1.8.0：测试环境一条龙（依赖已部署 mwtest；未部署返回 error_kind:"mwtest_not_deployed"+hint，不自动添加组件）
+                                        正常：ping 记基线并备份 → sky → time → weather → moblock → ping 复核；备份 %LOCALAPPDATA%\MWCE\logs\testenv_last.json
+                                        --restore：按备份恢复 刷怪锁(若曾锁)/玩家坐标/时间/天气；--dry-run 只输出每条要发的聊天指令
 ```
 
-**退出码**：run / play / heal / trigger / blueprint / prefab / shot / world / texture / modpack / ui-script → 0=ok；2=`need_fix`（heal 需要外部修复）；1=失败。`state`/`list`/`check` 恒 0。
-**v1.7.0 连接失败**：任意命令遇到 mwrc 未启动、连接拒绝、或 `No game client connected`（mwrc 监听但游戏未注入/已断开）→ 不抛 traceback，stdout 输出 `{ok:false, error_kind:"not_connected", error, hint, url, detail}`，退出码 1；按 hint 重跑 `mwrc\start.ps1` 注入。
+**退出码**：run / play / heal / trigger / blueprint / prefab / shot / world / texture / modpack / ui-script / chat / testenv → 0=ok；2=`need_fix`（heal 需要外部修复）；1=失败。`state`/`list`/`check` 恒 0。
+**v1.7.0 连接失败 / v1.8.0 内部异常**：任意命令遇到 mwrc 未启动、连接拒绝、或 `No game client connected`（mwrc 监听但游戏未注入/已断开）→ 不抛 traceback，stdout 输出 `{ok:false, error_kind:"not_connected", error, hint, url, detail}`，退出码 1；按 hint 重跑 `mwrc\start.ps1` 注入。其他未预期异常 → `{ok:false, error_kind:"internal_error", stage:"<命令>", error, hint}`，退出码 1；设置 `MWCE_DEBUG=1` 才在 stderr 打印 traceback。
 **v1.5.0 run 结果口径**：顶层新增 `deployed`（组件已建/已更新并尝试挂世界）、`phase`（passed / expect_missing / runtime / no_output / ...）、`error_kind`；`--expect` 不匹配但组件已部署时退出码仍为 1，但 stdout/summary 明确写「已部署并进入试玩，但 --expect 断言失败（聊天栏消息不会进调试日志）」，不再和「部署失败」混为一谈。
 **会话保护（P0-4 / P2-18 / P0-1 修正）**：只有「游戏在 Console 会话（session 1）里跑 + 本命令也在 session 1」才算会话降级 → stderr 打「会话降级」警告（会抢鼠标/键盘/焦点），结果 JSON 多出 `session` / `vdesk` / `session_warning` 字段；`MWCE_REQUIRE_VDESK=1` 则直接拒绝执行（ok:false，退出码 1）。
-**P0-1 起**：vdesk 开着时，只要**游戏进程在 vdesk 子会话里**（或本进程就在子会话里），`state/list/check/…`（走 11460 MCP 的）都算 `vdesk=true`、不再误报降级；`session` = 真正执行侧会话（走 11460 时 = mwrc 服务进程所在会话；`world` 转发后 = 子会话），`caller_session` 才是本命令进程所在会话。`modgen world …` 仍自动转投子会话（minidive 共享内存按会话隔离）。
+**P0-1 起**：vdesk 开着时，只要**游戏进程在 vdesk 子会话里**（或本进程就在子会话里），`state/list/check/…`（走 11460 MCP 的）都算 `vdesk=true`、不再误报降级；`session` = 真正执行侧会话（走 11460 时 = mwrc 服务进程所在会话；`world` 转发后 = 子会话），`caller_session` 才是本命令进程所在会话。`modgen world …` 仍自动转投子会话（minidive 共享内存按会话隔离）。v1.8.0 起顶层与 `mwctl session_status` 另给 `game_session`（游戏进程实际所在会话：vdesk 在跑游戏→vdesk 子会话 id，否则游戏会话或当前会话）。
 **世界 owid 不再写死**：读 `MWCE_OWID` 环境变量或 `<PKG>\config.local.json` 的 `owid`（见 §0.5）；**没配时 `run / closed-loop / heal / texture / prefab / modpack create` 会直接报错并给出提示**；单次可用 `--owid N` 覆盖。（`state/list/check/delete/attach/cleanup/shot/trigger/blueprint/world/ui` 不吃 owid）
 
 ### run 的内部状态机（一次 ~4.9 s）
@@ -361,7 +395,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 **v1.3.0 新增（运行档案 / 监视窗 / 队列通道）**：
 - **运行档案 runlog**：`vdesk.py start` 成功即开一轮 `%LOCALAPPDATA%\MWCE\logs\rounds\<round_id>\`（`round.json` / `events.jsonl` / `run.log` / `timeline.html` / `shots\`）；`vdesk` / `mwctl` 每条命令 / `modgen` actlog / `mwrc\start.ps1` 自动埋点（`src` = vdesk/mwctl/ai/mwrc）。查看：`python <PKG>\tools\runlog.py status [--json] | tail [-n 20] | render`。**卡点判定：最后一条非心跳事件 >30s=warn、>60s=stuck**（心跳只证明监视窗/agent 活着）。日志长期保留不清理。`runlog.py hint "…"` 可写一条 user_hint。
 - **监视窗 `tools\vdesk_viewer.ps1`**：看 agent 每 ~0.8s 抓的子会话画面（`live.jpg`，`live.on` 开关）+ 状态条（轮次/阶段/会话/agent/bridge/心跳/最后事件/卡点）+ 最近事件。默认只读；用户点「进入接管模式」后画面变红，点击/拖动/滚轮/按键经 `req\<id>.txt → resp\<id>.txt` 队列发给子会话 agent（与 `vdesk.py send()` 同一条队列，先到先做）；失焦/Esc/10 分钟无操作自动退出（`MWCE_TAKEOVER_IDLE_MIN` 可调阈值，默认 10，>0；自测可设 0.05）。AI 正在操作（`live.json` `busy=1` 或 `last_op` <1.5s）时接管输入会被拦截。配置 `vdesk_viewer`（默认开），`MWCE_VDESK_VIEWER=0` 关。
-- **user_hint（用户手动处理）**：用户在监视窗写一句提示 → `events.jsonl`（`src=user cat=hint`）+ `%TEMP%\mwce_vdesk\user_hint.txt`。AI 在**等待/重试循环里先看 `runlog.py status`（或 `mwctl info` 的「用户手动提示」行）**——有 hint 说明用户手动动过，先重新 `mwctl info`/`snap` 确认现状再继续，别当没发生过。
+- **user_hint（用户手动处理）**：用户在监视窗写一句提示 → `events.jsonl`（`src=user cat=hint`）+ `%TEMP%\mwce_vdesk\user_hint.txt`。AI 在**等待/重试循环里先看 `runlog.py status`（或 `mwctl info` 的「用户手动提示」行）**——有 hint 说明用户手动动过，先重新 `mwctl info`/`snap` 确认现状再继续，别当没发生过。**v1.8.0**：`vdesk.py start` 开新一轮时会把上一轮 `user_hint.txt` 归档到上一轮目录 `user_hint.last.txt` 并清理；`runlog status`/`mwctl info` 的 hint 只认当前轮事件（或 mtime≥轮次开始的文件），输出 `hint_round_id/hint_ts/hint_source/hint_current`，上一轮残留会标 `hint_stale_ignored` 不显示。
 - **队列通道**：新 `vdesk_agent.cs` 写 `agent.json {proto:2}` + 处理 `req\`；`vdesk.py send()` 见 proto≥2 自动走队列（超时会撤回自己那条 req，不会延后误触发），老 agent 回退 `cmd.txt/res.txt`。别手工往 `req\` 里塞文件。
 - **vdesk P0 修复**：`send()` 前校验子会话是 Active（Disconnected 直接中文报错）；`start` 自动识别并清理 stale（host 已死/别人的 Disconnected/Idle 会话），失败给中文诊断+清理；`shot` 会检查图确实是本次新帧（旧帧→报错）；`status` 标 stale；`stop/kill-session` 等注销完成才返回。
 
@@ -425,6 +459,8 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 
 ### G. 自动化测试规范（v1.2.0）：少看图 —— 先日志断言，再固定 ROI OCR，最后才看整屏截图
 
+> **⚠ v1.8.0 强制条款（高空测试环境）**：凡在玩法模式中涉及**放方块、摆测试格、放置机器/自定义方块、修改地形**的测试，进试玩后必须先在**高空测试环境**（`mwtest` + `modgen testenv` / `modgen chat sky`）里搭建，严禁在玩家地面基地/现有建筑旁直接摆方块（上一轮 1.7.0 真机测试曾把 `(-687,64,664)` 的热量工作台误挖/覆盖）。仅「点击已有机器/打开已有 UI 且不摆方块」除外；测试结束用 `modgen testenv --restore` 还原天气/刷怪锁并尽量复位玩家。
+
 《冰封末日》开发 AI 复盘：几十次截图识图里，真正必须看图的只有「UI 长什么样、Toast 写了什么、是否被遮挡」，其余都能用结构化信号替代。按这个优先级写测试：
 
 1. **能用结构化信号就别看图（首选）**
@@ -447,17 +483,21 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 3. 需要人帮忙时：让用户开监视窗（`vdesk.py viewer` / 主界面「虚拟桌面监视窗」）→ 用户在画面上点不了/想手动点时进「接管模式」（AI 操作期间会被拦），处理完点「已手动处理」写一句 hint
 4. AI 自己在长等待循环里：每轮先 `runlog.py status --json` 查 `user_hint`，有变化就重新 `mwctl info`/目标探测再继续
 
-### I. 1.4.0 测试环境种子：测试模组 `mwtest` + 聊天契约（聊天框当遥控器）
+### I. 1.4.0 测试环境种子：测试模组 `mwtest` + 聊天契约（聊天框当遥控器）；v1.8.0 起强制高空测试环境
+
+> **⛔ 强制条款（v1.8.0）**：凡在玩法模式中涉及放方块、摆测试格、放置机器/自定义方块、修改地形的测试，**进试玩后必须先确认/部署 `mwtest` 测试模组**（没有就部署，不自动添加组件）**并用 `modgen testenv`（或 `modgen chat sky <size> <alt>`）升到高空测试环境**再布置测试格；仅点击已有机器/打开已有 UI 且不摆方块的操作可豁免。测试结束务必 `modgen testenv --restore`（还原时间/天气/刷怪锁/玩家坐标，若曾锁刷怪）。在玩家地面世界直接放方块/挖方块属于红线（见 §6）。
 
 试玩里要改时间/天气/锁刷怪/传送到高空平台、或要脚本侧的事件回执时，用测试模组 `modgen/testmod.lua`（组件 `mwtest`）：
 
 1. **部署**：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8 --log-tag MWTEST`
-2. **发指令**（一条命令搞定）：`modgen chat ping` / `modgen chat time 23` / `modgen chat sky 5 150` / `modgen chat echo hi`（`[--seq N] [--timeout 8.0] [--dry-run]`）—— 内部 `chat_contract.build_chat` 编码 → `mwctl send-chat` 打字 → 轮询日志等 `[MWTEST] RSP <seq>` → `decode_chat` 解码，返回 `ok/seq/chat/send/waited_s/status/data/raw`；`--dry-run` 只编码不发。也可手工：`python tools\chat_contract.py encode 2 sky 5 150` → `mw c sky f bfa` → `mwctl` 打字发送（多步用 `vdesk.py mwctl batch <短语文件>`）。数字全部 alpha 编码（`0=a…9=j  -=k  .=l`），非数字词原样；工具端自动编解码，AI 不用自己算
-3. **拿回执**：`modgen chat ...` 已直接返回解码后的 `data`/`raw`；要翻历史/看事件：`modgen logs --grep MWTEST --tail 30 --out x.json` → `python tools\chat_contract.py parse <文本>`。`[MWTEST] RSP <seq> OK …` = 命令回执，`[MWTEST] EV <Event> …` = 事件（已证实 `PlayerClickBlock`、`UIButtonClick`）
-4. ⚠ 脚本 print 的日志分组是 `cmp_name=cmpid="system"` → `modgen run` 按组件 id 过滤抓不到；**加 `--log-tag MWTEST`** 让它回退到 system 组按标签匹配（`pick_component_entries`），不加会误报 `no_output`；跨组件日志仍用 `modgen logs --grep`
-5. ⚠ 光标态（`mwctl info` state=`play_cursor` / captured=False）：`Player:GetAimPos` 是 nil、`world aim` 转不动视角、光标态点方块不触发 `PlayerClickBlock` → **`mwctl key esc` 回准星态**（captured=True / state=play），再 aim / click-block
-6. 模组命令：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt]` / `echo <token>`；改完世界状态记得改回（weather 1、moblock off）
-7. **UI 按钮回调**（缺口2 已证实，但 v1.5.0 起有 P0 红线）：要让按钮点击进 Lua，必须用 **官方绑定的界面脚本**。**⛔ 不要点 UI 编辑器顶栏「脚本」按钮**（会拉起 VisualCode → `minigameapp` 未响应 / `mwrc` 断开，只能强杀重启）。已有 ScriptDev「界面组件N」时直接用 `modgen ui-script get/save --uiid <U> [--script-id c...] --file x.lua` 写入 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick)` → `modgen run ... --keep-playing --fresh-ui --open-ui <U> --log-tag MWTEST` 应见 `UIBOOT`/`UIREG` → `fgui find text=确认` 拿按钮 ref → `fgui act op=click target={"ref":"..."}` → 日志出 `[MWTEST] EV UIButtonClick ... uielement=<uiid>_4`。MCP `create_component(component_scope="ui")` 建的 ScriptDev **不绑定 UI、打开不运行**。若没有官方绑定脚本，应先用其他稳定路径创建/复用，不要点顶栏按钮。
+2. **一条龙测试环境（v1.8.0，推荐）**：`modgen testenv --size 5 --alt 150 --block auto --time 23 --weather 1 --moblock on`（自动 ping 记基线并备份 → sky → time → weather → moblock → 复核 ping；组件未部署时返回 `error_kind:"mwtest_not_deployed"` 并给出部署命令；`--no-sky` 只改时间/天气/刷怪锁；`--dry-run` 只生成聊天指令）；结束用 `modgen testenv --restore` 还原。备份在 `%LOCALAPPDATA%\MWCE\logs\testenv_last.json`。
+   - `--block`：`auto`（默认，沿用脚下方块，空则 100）| `grass`（100）| `brown`（101）| 数字方块 id；`sky` 第三参数同义：`modgen chat sky 5 150 grass`
+3. **发指令**（一条命令搞定）：`modgen chat ping` / `modgen chat time 23` / `modgen chat weather 1` / `modgen chat moblock on|off` / `modgen chat tp X Y Z` / `modgen chat sky 5 150 [block]` / `modgen chat echo hi`（`[--seq N] [--timeout 8.0] [--dry-run]`）—— 内部 `chat_contract.build_chat` 编码 → `mwctl send-chat` 打字 → 轮询日志等 `[MWTEST] RSP <seq>` → `decode_chat` 解码，返回 `ok/seq/chat/send/waited_s/status/data/raw`；`--dry-run` 只编码不发。也可手工：`python tools\chat_contract.py encode 2 sky 5 150` → `mw c sky f bfa` → `mwctl` 打字发送（多步用 `vdesk.py mwctl batch <短语文件>`）。数字全部 alpha 编码（`0=a…9=j  -=k  .=l`），非数字词原样；工具端自动编解码，AI 不用自己算
+4. **拿回执**：`modgen chat ...` 已直接返回解码后的 `data`/`raw`；要翻历史/看事件：`modgen logs --grep MWTEST --tail 30 --out x.json`（`--tail`/`--limit` 等价）→ `python tools\chat_contract.py parse <文本>`。`[MWTEST] RSP <seq> OK …` = 命令回执，`[MWTEST] EV <Event> …` = 事件（已证实 `PlayerClickBlock`、`UIButtonClick`）
+5. ⚠ 脚本 print 的日志分组是 `cmp_name=cmpid="system"` → `modgen run` 按组件 id 过滤抓不到；**加 `--log-tag MWTEST`** 让它回退到 system 组按标签匹配（`pick_component_entries`），不加会误报 `no_output`；跨组件日志仍用 `modgen logs --grep`
+6. ⚠ 光标态（`mwctl info` state=`play_cursor` / captured=False）：`Player:GetAimPos` 是 nil、`world aim` 转不动视角、光标态点方块不触发 `PlayerClickBlock` → **`mwctl key esc` 回准星态**（captured=True / state=play），再 aim / click-block
+7. 模组命令：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt] [block]` / `echo <token>`；改完世界状态记得改回（weather 1、moblock off，或直接 `testenv --restore`）
+8. **UI 按钮回调**（缺口2 已证实，但 v1.5.0 起有 P0 红线）：要让按钮点击进 Lua，必须用 **官方绑定的界面脚本**。**⛔ 不要点 UI 编辑器顶栏「脚本」按钮**（会拉起 VisualCode → `minigameapp` 未响应 / `mwrc` 断开，只能强杀重启）。已有 ScriptDev「界面组件N」时直接用 `modgen ui-script get/save --uiid <U> [--script-id c...] --file x.lua` 写入 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick)` → `modgen run ... --keep-playing --fresh-ui --open-ui <U> --log-tag MWTEST` 应见 `UIBOOT`/`UIREG` → `fgui find text=确认` 拿按钮 ref → `fgui act op=click target={"ref":"..."}` → 日志出 `[MWTEST] EV UIButtonClick ... uielement=<uiid>_4`。MCP `create_component(component_scope="ui")` 建的 ScriptDev **不绑定 UI、打开不运行**。若没有官方绑定脚本，应先用其他稳定路径创建/复用，不要点顶栏按钮。
 
 ## 5. AI 干了什么（actlog 操作日志）
 
@@ -485,13 +525,15 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 - **UI 开关/光标类坑**：`ui opt` 改完要重进试玩（或重新 `OpenUIView`）才生效；脚本 `OpenUIView` 开的 UI 不受 `openShowMouse` 管 → `mwctl cursor release`（`modgen run` 已自动做）
 - 删组件用 `modgen delete / cleanup`，别在游戏里乱点
 - exec_lua 用 `mode=global`（mwrc config 已开 `allow_global_exec:true`；换机器要确认）
-- `world set/fill` 前先 `world get` 备份（journal 在 `modgen` 里，`world restore --op` 可回滚）
+- `world set/fill` 前先 `world get` 备份（journal 在 `modgen` 里，自定义方块 journal 在 `%LOCALAPPDATA%\MWCE\world_ops`，`world restore --op` 可回滚）
+- **⛔ 强制：玩法模式放方块/摆测试格/放机器/改地形前必须先建高空测试环境（v1.8.0）**：确认/部署 `mwtest` 后 `modgen testenv`（或 `modgen chat sky <size> <alt>`）升空再布置；仅点击已有机器/打开已有 UI 且不摆方块可豁免；结束 `modgen testenv --restore` 还原天气/刷怪锁并复位玩家（详见 §I / §G）
+- **⛔ vdesk 捕获态别用左键点方块（v1.8.0）**：`world click-block` / `play --target` 的 `--button` 自动在 vdesk 下走右键，显式 `--button left` 默认拒绝（`vdesk-left-refused`）；别随手加 `--allow-vdesk-left`，它可能把目标方块挖掉（命令会检测 `block_broken` 并失败）
 
 ## 7. 文档索引（要细节就读）
 
 | 文件 | 内容 |
 |---|---|
-| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范）、㉖ 1.3.0（runlog 运行档案、监视窗/接管队列/user_hint、vdesk P0 修复；2027-01-01 Windows 真机清单 1–7 全过 + 真机修 8 处，见 ㉖⑧）、㉗ 1.4.0 候选八项（UGC 全量扫描 21 命名空间、耗时打点、编辑器态 exec_lua、聊天框数字拦截本机没拦、测试模组 mwtest、高空平台/视角通 + UI 回调未证实 + 光标态用 Esc 退出、聊天契约 chat_contract、天气/时间/刷怪锁定 API）、㉘ 1.5.0 使用反馈修复（UI 顶栏脚本卡死红线、autoSizeType/短 ID/fresh-ui/ensure-play/click-block 遮挡与站位/日志等待/state 界面脚本等）、㉙ 1.6.0 反馈收尾（`modgen play` 组合冒烟、`ui add` 默认沿用模板 label autoSizeType、`img-import --node` 短 ID、`logs --follow` 真流式 NDJSON） |
+| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范）、㉖ 1.3.0（runlog 运行档案、监视窗/接管队列/user_hint、vdesk P0 修复；2027-01-01 Windows 真机清单 1–7 全过 + 真机修 8 处，见 ㉖⑧）、㉗ 1.4.0 候选八项（UGC 全量扫描 21 命名空间、耗时打点、编辑器态 exec_lua、聊天框数字拦截本机没拦、测试模组 mwtest、高空平台/视角通 + UI 回调未证实 + 光标态用 Esc 退出、聊天契约 chat_contract、天气/时间/刷怪锁定 API）、㉘ 1.5.0 使用反馈修复（UI 顶栏脚本卡死红线、autoSizeType/短 ID/fresh-ui/ensure-play/click-block 遮挡与站位/日志等待/state 界面脚本等）、㉙ 1.6.0 反馈收尾（`modgen play` 组合冒烟、`ui add` 默认沿用模板 label autoSizeType、`img-import --node` 短 ID、`logs --follow` 真流式 NDJSON）、㉚ 1.7.0 第二轮反馈 10 项、㉛ 1.8.0 第三轮反馈（world set NameError/自定义方块 prefab 映射与写入、vdesk 左键防护与 block_broken、日志 200 条缓冲告警、play 字段语义、`testenv` 高空测试环境、shot --tag、user_hint 跨轮清理、文档对齐） |
 | `references/lua-api.md` | 迷你世界 Lua 脚本 API 边界 + 最小模板（§8.1 相机/准星、§8.2 1.4.0 天气/刷怪/方块、§8.3 聊天事件与 mwtest 契约） |
 | `references/modgen-pipeline.md` | 六层流水线总览（规格/脚本/触发器/贴图模型/地形建筑/装配发布） |
 | `references/save-generation.md` | 存档/世界 ID/wdesc/云同步/发布 硬事实 |

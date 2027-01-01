@@ -46,6 +46,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 from mcp import ClientSession
@@ -61,6 +62,12 @@ URL = os.environ.get("MW_MCP_URL", "http://127.0.0.1:11460/mcp")
 from mwce_config import default_owid as _cfg_default_owid, OWID_HINT  # noqa: E402
 DEFAULT_OWID = _cfg_default_owid()   # 0 = 未配置（MWCE_OWID / <PKG>/config.local.json，见 config.example.json）
 SCRIPT_TAG = "modgen"
+
+
+def new_op_id(prefix="modgen"):
+    """v1.8.0：生成唯一 operation id（不再依赖 minidive_link/mcp，离线单测和 world 都能直接调用）。"""
+    import uuid
+    return "%s_%s_%s" % (prefix, time.strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:8])
 
 
 def log(*a):
@@ -1215,6 +1222,13 @@ async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
                         "SetPosition 的目标坐标是 target；落地后的实际坐标见 landed_player/player"
                         "（Y 差值 %.3f 通常是重力/碰撞落地，不是传送失败）" % (pl[1] - tgt[1])
                     )
+            if out.get("landing_foot_block_id") is not None:
+                mt["landed_foot_block_id"] = out.get("landing_foot_block_id")
+                mt["landing_foot_block_coords"] = out.get("landing_foot_block_coords")
+                mt["landing_foot_note"] = (
+                    "落点脚下方块 id=%s（若为火把/非实心方块会挡准星，可换 --move-to/--stand-offset 站位）"
+                    % out.get("landing_foot_block_id")
+                )
 
     if move_to is not None:
         okm, detail = await _set_ugc_player_pos(b, move_to)
@@ -1242,6 +1256,22 @@ async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
         return out
     if move_to is not None and "player_after_setpos" not in out:
         out["player_after_setpos"] = [round(v, 3) for v in st["pos"]]
+    if move_to is not None:
+        try:
+            fx = int(math.floor(st["pos"][0]))
+            fy = int(math.floor(st["pos"][1])) - 1
+            fz = int(math.floor(st["pos"][2]))
+            fcode = ('local id = Block:GetBlockID(%d,%d,%d)\n'
+                     'if id == nil then return "nil" end\n'
+                     'return tostring(id)\n') % (fx, fy, fz)
+            fres = await b.ugc(fcode, name="modgen_foot_block")
+            frets = fres.get("returns") if isinstance(fres, dict) else None
+            fid = str(frets[0]).strip() if isinstance(frets, list) and frets else ""
+            if fid and fid != "nil":
+                out["landing_foot_block_id"] = fid
+                out["landing_foot_block_coords"] = [fx, fy, fz]
+        except Exception:
+            pass
     gx = gy = float(deg_per_px or 0.165)
     out["deg_per_px"] = [round(gx, 4), round(gy, 4)]
     hist = out["history"]
@@ -1418,17 +1448,394 @@ async def cmd_world_aim(b, args):
     return out
 
 
+async def _with_bridge(fn):
+    """v1.8.0：临时开一个 11460 mwrc 会话执行 fn(Bridge)（仅 world 自定义方块/id-map 用）。"""
+    async with streamablehttp_client(URL) as (read, write, _):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            return await fn(Bridge(session))
+
+
+def _parse_world_block_probe(txt):
+    """解析 global Lua CurWorld:getBlockID/getBlockData 的 'id|data' 返回。"""
+    s = str(txt or "").strip()
+    if not s or s.startswith("ERR:"):
+        return None
+    if "|" not in s:
+        return None
+    sid, sdata = s.split("|", 1)
+    sid = sid.strip()
+    sdata = sdata.strip()
+    if sid in ("", "nil", "false"):
+        return None
+    try:
+        bid = int(sid) if re.fullmatch(r"-?\d+", sid) else sid
+    except Exception:
+        bid = sid
+    try:
+        data = int(float(sdata))
+    except Exception:
+        data = 0
+    return {"id": bid, "data": data}
+
+
+async def world_block_probe(b, x, y, z):
+    """只读探测一格方块（global CurWorld，绕过 minidive 静态方块表，支持自定义方块）。"""
+    code = (
+        'local w = _G.CurWorld\n'
+        'if not w then return "ERR:no_world" end\n'
+        'local ok1, id = pcall(function() return w:getBlockID(%d,%d,%d) end)\n'
+        'local ok2, dt = pcall(function() return w:getBlockData(%d,%d,%d) end)\n'
+        'if not ok1 or not ok2 then return "ERR:" .. tostring(id) .. ":" .. tostring(dt) end\n'
+        'return tostring(id) .. "|" .. tostring(dt)\n'
+    ) % (int(x), int(y), int(z), int(x), int(y), int(z))
+    try:
+        txt = await b.lua(code)
+    except Exception:
+        return None
+    return _parse_world_block_probe(txt)
+
+
+def _world_custom_ops_dir():
+    env = (os.environ.get("MWCE_WORLD_OPS_DIR") or "").strip()
+    if env:
+        return env
+    base = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if base:
+        return os.path.join(base, "MWCE", "world_ops")
+    return os.path.join(tempfile.gettempdir(), "MWCE", "world_ops")
+
+
+def _valid_op_id(op):
+    return bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", str(op or "")))
+
+
+def _custom_journal_path(op):
+    return os.path.join(_world_custom_ops_dir(), str(op) + ".json")
+
+
+def _load_custom_journal(op):
+    if not _valid_op_id(op):
+        return None
+    p = _custom_journal_path(op)
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            rec = json.load(f)
+        if isinstance(rec, dict) and rec.get("engine") == "mwce_custom":
+            rec["_journal_path"] = p
+            return rec
+    except Exception:
+        return None
+    return None
+
+
+def _write_custom_journal(rec):
+    p = rec.get("_journal_path") or _custom_journal_path(rec["operation_id"])
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    rec = dict(rec)
+    rec.pop("_journal_path", None)
+    rec["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    tmp = p + ".%d.tmp" % os.getpid()
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(rec, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+    return p
+
+
+def _custom_lua_rows(rows):
+    parts = []
+    for r in rows:
+        parts.append("{%d,%d,%d,%d,%d,%d,%d}" % (
+            int(r["x"]), int(r["y"]), int(r["z"]), int(r["id"]), int(r.get("data", 0)),
+            int(r["expected_id"]), int(r.get("expected_data", 0))))
+    return "{" + ",".join(parts) + "}"
+
+
+async def _world_custom_lua_write(b, rows):
+    """v1.8.0：绕过 minidive 静态方块表的受控写入（global CurWorld:setBlockAll，带逐格前置校验）。"""
+    code = (
+        'local w = _G.CurWorld\n'
+        'if not w then return "ERR:no_world" end\n'
+        'local rows = %s\n'
+        'for _, r in ipairs(rows) do\n'
+        '  local ok1, id = pcall(function() return w:getBlockID(r[1],r[2],r[3]) end)\n'
+        '  local ok2, dt = pcall(function() return w:getBlockData(r[1],r[2],r[3]) end)\n'
+        '  if not ok1 or not ok2 or tonumber(id) ~= r[6] or tonumber(dt) ~= r[7] then\n'
+        '    return "MISMATCH:" .. r[1] .. "," .. r[2] .. "," .. r[3] .. ":" .. tostring(id) .. "/" .. tostring(dt)\n'
+        '  end\n'
+        'end\n'
+        'for _, r in ipairs(rows) do\n'
+        '  local ok, err = pcall(function() w:setBlockAll(r[1],r[2],r[3],r[4],r[5]) end)\n'
+        '  if not ok then return "WRITE_FAIL:" .. tostring(err) end\n'
+        'end\n'
+        'return "OK"\n'
+    ) % _custom_lua_rows(rows)
+    txt = (await b.lua(code) or "").strip()
+    if txt != "OK":
+        raise RuntimeError("mwce_custom_lua: %s" % (txt[:300] or "empty result"))
+    return "OK"
+
+
+async def _world_prefab_id_map(b, owid=None):
+    """当前世界已注册 prefab：数值 cfgId ↔ 字符串 UUID ↔ prefab 名。"""
+    owid_val = int(owid) if owid not in (None, "") else 0
+    owid_source = "arg" if owid_val > 0 else "current_world"
+    if owid_val <= 0:
+        # v1.8.0：优先读「当前正在编辑/试玩的世界」owid；config 里的默认 owid 可能还是旧世界
+        try:
+            txt = await b.lua(
+                'local g = UGCGetInst("UGCMgr")\n'
+                'if g and g.GetCurOwid then return tostring(g:GetCurOwid()) end\n'
+                'return ""\n')
+            m = re.search(r"-?\d+", str(txt or ""))
+            if m and int(m.group(0)) > 0:
+                owid_val = int(m.group(0))
+                owid_source = "current_world"
+        except Exception:
+            pass
+    if owid_val <= 0:
+        owid_val = int(DEFAULT_OWID or 0)
+        owid_source = "config_default"
+    if owid_val <= 0:
+        return {"ok": False, "error_kind": "owid_missing",
+                "error": "无法确定当前世界 owid（config.local.json 未配置，且游戏 getCurOwid 读不到）",
+                "hint": "在 config.local.json 配 owid，或给命令加 --owid"}
+    try:
+        r = await b.call("list_prefabs", {"owid": owid_val, "limit": 1000})
+    except Exception as exc:
+        return {"ok": False, "error_kind": "id_map_failed",
+                "error": "mwrc list_prefabs 失败: %s" % str(exc)[:300],
+                "hint": "确认 mwrc(11460) 在线且游戏已进入编辑器/试玩"}
+    prefabs = [p for p in (r.get("prefabs") or []) if isinstance(p, dict) and p.get("uuid")]
+    uuids = [str(p.get("uuid")) for p in prefabs]
+    ids = {}
+    if uuids:
+        code = (
+            'local em = ModPackEditorMgr:GetInstancePtr()\n'
+            'local uuids = %s\n'
+            'local out = {}\n'
+            'for _, u in ipairs(uuids) do\n'
+            '  local ok, v = pcall(function() return em:GetAllocatedId(u) end)\n'
+            '  if ok and v ~= nil then out[#out + 1] = u .. "\\t" .. tostring(v) end\n'
+            'end\n'
+            'return table.concat(out, "\\n")\n'
+        ) % lua_lit(uuids)
+        try:
+            txt = await b.lua(code)
+        except Exception as exc:
+            return {"ok": False, "error_kind": "id_map_failed",
+                    "error": "读取 GetAllocatedId 失败: %s" % str(exc)[:300],
+                    "hint": "确认 ModPackEditorMgr 可用（进世界编辑器/试玩）"}
+        for ln in str(txt or "").splitlines():
+            if "\t" not in ln:
+                continue
+            u, v = ln.split("\t", 1)
+            try:
+                iv = int(float(v.strip()))
+            except Exception:
+                continue
+            if iv > 0:
+                ids[u.strip()] = iv
+    entries = []
+    for p in prefabs:
+        u = str(p.get("uuid"))
+        cfg = ids.get(u)
+        if cfg is None:
+            continue
+        entries.append({
+            "id": int(cfg), "uuid": u, "name": p.get("name") or "",
+            "classType": p.get("classType"), "saved": p.get("saved"),
+            "kind": "block" if (p.get("classType") == 5 or u.startswith("r0_")) else "prefab",
+        })
+    entries.sort(key=lambda e: (e["id"], e["uuid"]))
+    by_id = {str(e["id"]): {"uuid": e["uuid"], "name": e["name"], "classType": e["classType"]}
+             for e in entries}
+    return {"ok": True, "owid": owid_val, "owid_source": owid_source, "count": len(entries),
+            "entries": entries, "by_id": by_id}
+
+
+async def resolve_world_block_id(b, raw, owid=None):
+    """把 numeric id / prefab UUID / prefab 名 解析成 {ok,id,uuid,prefab_name,resolved_from}。"""
+    s = str(raw).strip()
+    if re.fullmatch(r"-?\d+", s):
+        return {"ok": True, "id": int(s), "resolved_from": "numeric"}
+    pm = await _world_prefab_id_map(b, owid)
+    if not pm.get("ok"):
+        return pm
+    entries = pm["entries"]
+    for e in entries:
+        if e["uuid"] == s:
+            return {"ok": True, "id": e["id"], "uuid": e["uuid"], "prefab_name": e["name"],
+                    "resolved_from": "prefab_uuid", "id_map_owid": pm.get("owid")}
+    # prefab 名：先精确（大小写不敏感），再唯一子串
+    low = s.lower()
+    exact = [e for e in entries if str(e.get("name") or "") == s]
+    if not exact:
+        exact = [e for e in entries if str(e.get("name") or "").lower() == low]
+    if len(exact) == 1:
+        e = exact[0]
+        return {"ok": True, "id": e["id"], "uuid": e["uuid"], "prefab_name": e["name"],
+                "resolved_from": "prefab_name", "id_map_owid": pm.get("owid")}
+    if len(exact) > 1:
+        return {"ok": False, "error_kind": "ambiguous_prefab",
+                "error": "prefab 名 %r 对应多个条目: %s" % (
+                    s, ", ".join("%s(%s)" % (e["name"], e["uuid"]) for e in exact)),
+                "hint": "改用完整 prefab UUID；`modgen world id-map` 可列全部"}
+    sub = [e for e in entries if low in str(e.get("name") or "").lower()]
+    if len(sub) == 1:
+        e = sub[0]
+        return {"ok": True, "id": e["id"], "uuid": e["uuid"], "prefab_name": e["name"],
+                "resolved_from": "prefab_name_substr", "id_map_owid": pm.get("owid")}
+    if len(sub) > 1:
+        return {"ok": False, "error_kind": "ambiguous_prefab",
+                "error": "prefab 名子串 %r 匹配多个条目: %s" % (
+                    s, ", ".join("%s(%s)" % (e["name"], e["uuid"]) for e in sub)),
+                "hint": "改用完整名字或 prefab UUID；`modgen world id-map` 可列全部",
+                "candidates": [{"id": e["id"], "uuid": e["uuid"], "name": e["name"]} for e in sub]}
+    return {"ok": False, "error_kind": "unknown_block_id",
+            "error": "找不到方块/prefab: %s" % s,
+            "hint": "用 `modgen world id-map` 查看 数值 id ↔ prefab UUID ↔ 名字 对照，或直接传 UUID/数值 id",
+            "available": [{"id": e["id"], "uuid": e["uuid"], "name": e["name"]} for e in entries]}
+
+
+async def resolve_world_arg_id(raw, owid=None):
+    s = str(raw).strip()
+    if re.fullmatch(r"-?\d+", s):
+        return {"ok": True, "id": int(s), "resolved_from": "numeric"}
+    return await _with_bridge(lambda b: resolve_world_block_id(b, s, owid))
+
+
+async def _world_custom_apply_verified(md, b, op, token, rows, kind="set"):
+    """写自定义方块并落独立 journal；返回 (res, record)。失败抛 RuntimeError。"""
+    if not _valid_op_id(op):
+        raise RuntimeError("非法 operation id: %r（只允许字母数字 _ . -，≤128）" % (op,))
+    entries = []
+    for r in rows:
+        entries.append({
+            "x": int(r["x"]), "y": int(r["y"]), "z": int(r["z"]),
+            "before_id": int(r["expected_id"]), "before_data": int(r.get("expected_data", 0)),
+            "target_id": int(r["id"]), "target_data": int(r.get("data", 0)),
+        })
+    rec = {"engine": "mwce_custom", "schema": 1, "operation_id": op,
+           "world_token": token, "kind": kind,
+           "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+           "status": "prepared", "rows": entries, "via": "mwrc_global_curworld",
+           "_journal_path": _custom_journal_path(op)}
+    path = _write_custom_journal(rec)
+    try:
+        await _world_custom_lua_write(b, rows)
+    except Exception as exc:
+        rec["status"] = "failed"
+        rec["error"] = str(exc)[:500]
+        _write_custom_journal(rec)
+        raise
+    res = {"operation_id": op, "status": "storage_verified", "written_this_call": len(rows),
+           "journal": path, "via": "mwce_custom_lua", "guarded": True, "custom_blocks": True}
+    rec["status"] = "lua_written"
+    _write_custom_journal(rec)
+    return res, rec
+
+
+async def _world_custom_restore(md, b, op):
+    """还原 MWCE 自定义方块写入 journal；返回与 md.restore 类似结构。"""
+    rec = _load_custom_journal(op)
+    token = await md.token()
+    if rec.get("world_token") and token != rec.get("world_token"):
+        return {"op": op, "status": "world_mismatch", "via": "mwce_custom_lua",
+                "journal": rec.get("_journal_path"),
+                "error": "world_token 不一致（世界会话切换过），拒绝还原"}
+    rows = rec.get("rows") or []
+    if not rows:
+        return {"op": op, "status": "restored_id_data", "written_this_call": 0,
+                "via": "mwce_custom_lua", "journal": rec.get("_journal_path")}
+    coords = [(r["x"], r["y"], r["z"]) for r in rows]
+    cur = await md.read(coords)
+    cur_by = {(b0["x"], b0["y"], b0["z"]): b0 for b0 in cur["blocks"]}
+    conflicts = []
+    rows_back = []
+    for r in rows:
+        c = cur_by.get((r["x"], r["y"], r["z"]))
+        if c is None:
+            conflicts.append({"coord": [r["x"], r["y"], r["z"]], "why": "missing readback"})
+            continue
+        ok_before = int(c["id"]) == int(r["before_id"]) and int(c.get("data", 0)) == int(r["before_data"])
+        ok_target = int(c["id"]) == int(r["target_id"]) and int(c.get("data", 0)) == int(r["target_data"])
+        if not (ok_before or ok_target):
+            conflicts.append({"coord": [r["x"], r["y"], r["z"]],
+                              "current": {"id": c["id"], "data": c.get("data", 0)},
+                              "before": {"id": r["before_id"], "data": r["before_data"]},
+                              "target": {"id": r["target_id"], "data": r["target_data"]}})
+            continue
+        if not ok_before:
+            rows_back.append({"x": r["x"], "y": r["y"], "z": r["z"],
+                              "id": r["before_id"], "data": r["before_data"],
+                              "expected_id": c["id"], "expected_data": c.get("data", 0)})
+    if conflicts:
+        return {"op": op, "status": "conflict", "conflicts": conflicts[:12],
+                "via": "mwce_custom_lua", "journal": rec.get("_journal_path"),
+                "error": "目标格被其他操作改动过，拒绝覆盖"}
+    written = 0
+    if rows_back:
+        await _world_custom_lua_write(b, rows_back)
+        written = len(rows_back)
+    back = await md.read(coords)
+    back_by = {(b0["x"], b0["y"], b0["z"]): b0 for b0 in back["blocks"]}
+    ok = all(int(back_by[r]["id"]) == int(before["before_id"])
+             and int(back_by[r].get("data", 0)) == int(before["before_data"])
+             for r, before in zip(coords, rows))
+    if ok:
+        rec["status"] = "restored_id_data"
+        rec["restored_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _write_custom_journal(rec)
+    return {"op": op, "status": "restored_id_data" if ok else "verification_failed",
+            "written_this_call": written, "via": "mwce_custom_lua",
+            "journal": rec.get("_journal_path")}
+
+
 async def cmd_world_click_block(b, args):
     """`modgen world click-block X Y Z`（v1.2.0）：先对准方块 → 对屏幕中心真点一下 → 可选日志断言。
-    v1.5.0：支持 --move-to/--stand-offset；瞄准被挡时把 blocked_by 提到顶层并给出明确遮挡信息。"""
+    v1.5.0：支持 --move-to/--stand-offset；瞄准被挡时把 blocked_by 提到顶层并给出明确遮挡信息。
+    v1.8.0（P0-3）：vdesk 捕获态下默认交互改右键；显式左键默认拒绝（--allow-vdesk-left 才放行），
+    --safe 禁左键；点击后至少 1s 复查目标方块，非空气变空气则 block_broken=true；支持 --shot TAG。"""
     tx, ty, tz = getattr(args, "coords", None) or getattr(args, "target", None)
     target = [int(tx), int(ty), int(tz)]
-    btn = getattr(args, "button", "left") or "left"
-    out = {"ok": False, "target": target, "button": btn, "click_design": list(CENTER_DESIGN)}
+    try:
+        si = session_info()
+    except Exception:
+        si = {}
+    vdesk = bool(si.get("vdesk"))
+    btn_arg = getattr(args, "button", None)
+    button_defaulted = False
+    if not btn_arg:
+        btn = "right" if vdesk else "left"
+        button_defaulted = True
+    else:
+        btn = str(btn_arg)
+    safe_mode = bool(getattr(args, "safe", False))
+    allow_vdesk_left = bool(getattr(args, "allow_vdesk_left", False))
+    out = {"ok": False, "target": target, "button": btn, "click_design": list(CENTER_DESIGN),
+           "button_defaulted": button_defaulted, "safe": safe_mode, "vdesk": vdesk}
+    if si.get("game_session") is not None:
+        out["game_session"] = si.get("game_session")
+    if vdesk and btn == "left":
+        out["vdesk_left_click_unreliable"] = True
+    shot_tag = getattr(args, "shot", None) if getattr(args, "cmd", None) == "world" else None
+
+    async def maybe_shot():
+        if not shot_tag:
+            return
+        ok_s, sdata, serr = _mwctl_snap_json(shot_tag)
+        out["shot"] = _play_shot_payload(shot_tag, ok_s, sdata, serr)
+
     if not getattr(args, "no_aim", False):
         move_to, merr = _move_to_from_args(args, target)
         if merr:
-            return {"ok": False, "target": target, "error": merr}
+            out["stage"] = "args"
+            out["error"] = merr
+            await maybe_shot()
+            return out
         aim = await aim_to_block(b, tx, ty, tz,
                                  rounds=args.rounds, deg_per_px=args.deg_per_px,
                                  steps=args.steps, max_step=args.max_step,
@@ -1443,12 +1850,39 @@ async def cmd_world_click_block(b, args):
             else:
                 out["error"] = "瞄准未命中：%s" % (aim.get("error") or "准星不在目标方块上")
             out["hint"] = aim.get("hint")
+            if aim.get("landing_foot_block_id") is not None:
+                out["landing_foot_block_id"] = aim.get("landing_foot_block_id")
+                out["landing_foot_block_coords"] = aim.get("landing_foot_block_coords")
+            await maybe_shot()
             return out
         if getattr(args, "dry_run", False):
             out["ok"] = True
             out["dry_run"] = True
             out["note"] = "dry-run：只瞄准不点击"
             return out
+
+    # P0-3：vdesk 捕获态左键会误挖/丢事件 —— 在真正鼠标点击前拦截
+    if safe_mode and btn == "left":
+        out["clicked"] = False
+        out["stage"] = "safe-left-refused"
+        out["error"] = "--safe 禁止左键点击（防止误挖方块）"
+        out["hint"] = "交互请改用 `--button right`（或 mwctl click ... --interact）"
+        await maybe_shot()
+        return out
+    if vdesk and btn == "left" and not allow_vdesk_left:
+        out["clicked"] = False
+        out["stage"] = "vdesk-left-refused"
+        out["vdesk_left_click_unreliable"] = True
+        out["error"] = "vdesk 捕获态下左键可能被当攻击/未送达并挖掉目标方块，已拒绝执行"
+        out["hint"] = "改用 `--button right`（默认 vdesk 已自动右键）；确需左键加 `--allow-vdesk-left`（有挖方块风险）"
+        await maybe_shot()
+        return out
+    if vdesk and btn == "left":
+        out["warning"] = "vdesk 捕获态左键可能被当攻击/未送达；已按 --allow-vdesk-left 放行并会检查方块是否被挖"
+
+    pre = await world_block_probe(b, tx, ty, tz)
+    if pre is not None:
+        out["target_before"] = pre
     expects = list(getattr(args, "expect_log", None) or [])
     if expects:
         # 先清空调试日志缓存，避免旧日志把断言误判成通过
@@ -1469,25 +1903,51 @@ async def cmd_world_click_block(b, args):
         out["stage"] = "click"
         out["error"] = "mwctl click 失败: %s" % (oc or "")[:200]
         out["hint"] = "确认游戏在试玩·准星捕获态（mwctl info）；vdesk 在跑"
+        await maybe_shot()
         return out
-    time.sleep(max(0.0, float(getattr(args, "wait", 0.8) or 0.0)))
+    wait_s = max(0.0, float(getattr(args, "wait", 0.8) or 0.0))
+    time.sleep(wait_s)
     st2, e2 = await ugc_aim_state(b)
     if st2 is not None:
         out["after"] = {"aim_pos": st2.get("aim"), "aim_block_id": st2.get("aim_block_id"),
                         "yaw": round(st2["yaw"], 3), "pitch": round(st2["pitch"], 3)}
     else:
         out["after_error"] = e2
+    # P0-3：点击后至少 1s 再读一次目标方块，发现被挖掉立即报警
+    remain = max(0.0, 1.0 - wait_s)
+    if remain:
+        time.sleep(remain)
+    post = await world_block_probe(b, tx, ty, tz)
+    if post is not None:
+        out["target_after"] = post
+    block_broken = False
+    if pre is not None and post is not None:
+        pre_id = pre.get("id")
+        post_id = post.get("id")
+        if pre_id not in (None, 0) and post_id == 0:
+            block_broken = True
+    out["block_broken"] = bool(block_broken)
     ok = True
+    if block_broken:
+        ok = False
+        out["stage"] = "block_broken"
+        out["error"] = "点击后目标方块 %s 从 %s 变成空气（被挖掉了）" % (
+            target, out.get("target_before", {}).get("id"))
+        out["hint"] = ("vdesk 捕获态优先用 --button right 交互；方块可用 `modgen world set %d %d %d <prefab UUID/名字>` "
+                       "或 `modgen world restore --op <op>` 恢复" % (tx, ty, tz))
     if expects:
         try:
             lg = await b.call("read_debug_log", {"limit": 500})
             flat = flatten_log(lg)
+            buf = _log_buffer_state(lg, flat)
             texts = [entry_text(e) for e in flat]
         except Exception as exc:
             out["stage"] = "log"
             out["error"] = "读调试日志失败: %s" % str(exc)[:200]
             out["hint"] = "确认游戏里调试日志「全量监控」开着"
+            await maybe_shot()
             return out
+        out.update(buf)
         matched, missing = [], []
         for need in expects:
             hits = [t for t in texts if need in t]
@@ -1502,26 +1962,41 @@ async def cmd_world_click_block(b, args):
             ok = False
             out["stage"] = "expect-log"
             out["error"] = "点完没在调试日志里找到: %s" % " | ".join(missing)
-            out["hint"] = ("看 out['after'] 准星是否还在目标上；或在界面/方块脚本关键分支补 print；"
-                           "下面 logs_tail 是清空后新产生的最后几条日志")
+            hint = ("看 out['after'] 准星是否还在目标上；或在界面/方块脚本关键分支补 print；"
+                    "下面 logs_tail 是清空后新产生的最后几条日志")
+            if vdesk and btn == "left":
+                hint += "；vdesk 捕获态下左键可能被当攻击/未送达，先试 --button right（或 mwctl click ... --interact）"
+            if buf.get("buffer_full"):
+                hint += "；" + _LOG_BUFFER_FULL_HINT
+            aim0 = out.get("aim") or {}
+            if aim0.get("landing_foot_block_id") is not None:
+                hint += "；落点脚下方块 id=%s，若为火把/非实心方块会挡准星，可换 --move-to/--stand-offset" % (
+                    aim0.get("landing_foot_block_id"),)
+            out["hint"] = hint
             out["logs_tail"] = [t[:200] for t in texts[-12:]]
     out["ok"] = ok
+    await maybe_shot()
     return out
 
 
 async def hide_all_ui_views(b):
-    """v1.5.0：对当前世界所有 UI 工程调 Player:HideUIView（清掉试玩自动恢复的上次 UI）。"""
+    """v1.5.0：对当前世界所有 UI 工程调 Player:HideUIView（清掉试玩自动恢复的上次 UI）。
+    v1.8.0：附带 items（uiid/name/record/source）标注来源；list 返回的本就是当前地图工程。"""
     try:
         r = await b.call("ui_project", {"action": "list", "include_templates": False})
     except ToolError as e:
         return {"ok": False, "error": "ui_project list failed: " + e.message[:200]}
     ids = []
+    items = []
     for p in (r.get("projects") or []):
         pid = p.get("uiid") or p.get("uuid")
         if pid and str(pid) not in ids:
-            ids.append(str(pid))
+            pid_s = str(pid)
+            ids.append(pid_s)
+            items.append({"uiid": pid_s, "name": p.get("name"), "record": p.get("record"),
+                          "source": "current_map"})
     if not ids:
-        return {"ok": True, "uiids": [], "detail": "no UI projects"}
+        return {"ok": True, "uiids": [], "items": [], "scope": "current_map", "detail": "no UI projects"}
     code = (
         'local P = Player\n'
         'if not P then return "ERR: Player nil" end\n'
@@ -1538,10 +2013,17 @@ async def hide_all_ui_views(b):
     try:
         res = await b.ugc(code, name="modgen_fresh_ui")
     except ToolError as e:
-        return {"ok": False, "uiids": ids, "error": e.message[:300]}
+        return {"ok": False, "uiids": ids, "items": items, "scope": "current_map",
+                "error": e.message[:300]}
     rv = res.get("returns") if isinstance(res, dict) else None
     detail = str(rv[0]) if isinstance(rv, list) and rv else (str(rv) if rv else "")
-    return {"ok": "ERR" not in detail, "uiids": ids, "detail": detail[:500]}
+    leftovers = [it["uiid"] for it in items if str(it.get("name") or "").startswith("mwce_")]
+    out = {"ok": "ERR" not in detail, "uiids": ids, "items": items,
+           "scope": "current_map", "detail": detail[:500]}
+    if leftovers:
+        out["leftover_test_uiids"] = leftovers
+        out["source_note"] = "来源均为当前地图 UI 工程（ui_project list record）；mwce_ 前缀为历史测试工程残留"
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -1893,25 +2375,61 @@ _LOGS_GREP_ZERO_HINT = (
     "（Chat:SendSystemMsg 等聊天栏消息不会出现在 read_debug_log 里；并确认调试面板已开「全量监控」）。"
 )
 
+_LOG_BUFFER_LIMIT = 200
+_LOG_BUFFER_FULL_HINT = (
+    "调试日志已满 200 条（游戏侧缓冲上限），新日志可能已被静默丢弃；"
+    "先运行 `modgen logs --clear` 清空旧日志再继续断言。"
+)
+
+
+def _log_buffer_state(lg, flat=None):
+    """v1.8.0（P1-1）：read_debug_log 返回满 200 组/200 条时给出缓冲满标记。"""
+    groups = len((lg or {}).get("entries") or [])
+    if flat is None:
+        flat = flatten_log(lg or {})
+    total = len(flat)
+    full = (total >= _LOG_BUFFER_LIMIT) or (groups >= _LOG_BUFFER_LIMIT)
+    return {"total_groups": groups, "total_messages": total,
+            "buffer_limit": _LOG_BUFFER_LIMIT,
+            "buffer_full": bool(full), "truncated": bool(full)}
+
+
+def _append_hint(out, extra):
+    if not extra:
+        return
+    prev = out.get("hint")
+    out["hint"] = ((prev + " ") if prev else "") + extra
+
 
 async def _cmd_logs_watch(b, args):
     """v1.5.0：--wait-new / --follow。先记下当前匹配日志，轮询 read_debug_log，只返回新出现的条目。
     v1.6.0：--follow 改为真流式——每发现新条目立刻以 NDJSON 打到 stdout（每行 {"event":"log",...}），
-    结束后再输出最终汇总 JSON（不写 --out 时也这样）。"""
+    结束后再输出最终汇总 JSON（不写 --out 时也这样）。
+    v1.8.0：缓冲已满 200 条时直接报错（error_kind=log_buffer_full），不把满缓冲误报成「没新日志」。"""
     follow = bool(getattr(args, "follow", False))
     wait_new = bool(getattr(args, "wait_new", False))
     interval = max(0.1, float(getattr(args, "interval", 0.5) or 0.5))
     timeout = float(getattr(args, "timeout", 15.0) or 15.0)
+    watch_name = "follow" if follow else "wait-new"
     t0 = time.time()
     try:
         lg = await b.call("read_debug_log", {"limit": 500})
     except ToolError as e:
         return {"ok": False, "error": e.message[:400],
                 "hint": "游戏内调试日志没开：先在调试面板打开「全量监控」并触发一次脚本。"}
-    seen = _logs_baseline(_filter_logs(flatten_log(lg), args))
+    init_flat = flatten_log(lg)
+    init_buf = _log_buffer_state(lg, init_flat)
+    if init_buf["buffer_full"]:
+        out = {"ok": False, "watch": watch_name, "error_kind": "log_buffer_full",
+               "error": "调试日志缓冲已满（%d 条/200），新日志可能已被丢弃，无法可靠等待新日志" % init_buf["total_messages"],
+               "hint": _LOG_BUFFER_FULL_HINT, "waited": 0.0, "new_count": 0, "returned": 0, "entries": []}
+        out.update(init_buf)
+        return out
+    seen = _logs_baseline(_filter_logs(init_flat, args))
     collected = []
     streamed = 0
     timed_out = False
+    buf_state = dict(init_buf)
     while True:
         remain = timeout - (time.time() - t0)
         if remain <= 0:
@@ -1922,8 +2440,17 @@ async def _cmd_logs_watch(b, args):
             lg = await b.call("read_debug_log", {"limit": 500})
         except ToolError as e:
             return {"ok": False, "error": e.message[:400], "streamed": streamed,
-                    "watch": "follow" if follow else "wait-new"}
-        filt = _filter_logs(flatten_log(lg), args)
+                    "watch": watch_name}
+        flat_all = flatten_log(lg)
+        buf_state = _log_buffer_state(lg, flat_all)
+        if buf_state["buffer_full"] and not collected:
+            out = {"ok": False, "watch": watch_name, "error_kind": "log_buffer_full",
+                   "error": "调试日志缓冲在等待期间已满（%d 条/200），新日志可能已被丢弃" % buf_state["total_messages"],
+                   "hint": _LOG_BUFFER_FULL_HINT, "waited": round(time.time() - t0, 2),
+                   "new_count": 0, "returned": 0, "entries": [], "streamed": streamed}
+            out.update(buf_state)
+            return out
+        filt = _filter_logs(flat_all, args)
         new = _new_log_entries(seen, filt)
         for e in new:
             sig = _log_entry_sig(e)
@@ -1934,28 +2461,32 @@ async def _cmd_logs_watch(b, args):
                 ev.update(_log_entry_public(e))
                 print(json.dumps(ev, ensure_ascii=False), flush=True)
                 streamed += 1
+        if buf_state["buffer_full"] and collected:
+            break
         if wait_new and not follow and collected:
             break
     tail = int(getattr(args, "tail", 50) or 0)
     shown = collected[-tail:] if tail > 0 else collected
     out = {
         "ok": bool(collected) if (wait_new and not follow) else True,
-        "watch": "follow" if follow else "wait-new",
+        "watch": watch_name,
         "timed_out": timed_out and not collected,
         "waited": round(time.time() - t0, 2),
         "new_count": len(collected), "returned": len(shown),
         "entries": [_log_entry_public(e) for e in shown],
     }
+    out.update(buf_state)
     if follow:
         out["streamed"] = streamed
         out["stream_format"] = "ndjson"
         out["stream_note"] = "新日志已逐条实时输出为 NDJSON 行（event=log）；本对象是结束时汇总。"
+    if buf_state["buffer_full"]:
+        out["hint"] = _LOG_BUFFER_FULL_HINT
     if wait_new and not follow and not collected:
         out["error"] = "等了 %.1fs 没有出现新的匹配日志" % timeout
-        out["hint"] = "确认游戏在前台未暂停（mwctl focus），或用 --grep/--component 放宽过滤条件。"
+        _append_hint(out, "确认游戏在前台未暂停（mwctl focus），或用 --grep/--component 放宽过滤条件。")
     if not collected and getattr(args, "grep", None):
-        prev = out.get("hint")
-        out["hint"] = ((prev + " ") if prev else "") + _LOGS_GREP_ZERO_HINT
+        _append_hint(out, _LOGS_GREP_ZERO_HINT)
     return out
 
 
@@ -1972,9 +2503,10 @@ async def cmd_logs(b, args):
         return {"ok": False, "error": e.message[:400],
                 "hint": "游戏内调试日志没开：先在调试面板打开「全量监控」并触发一次脚本，再读日志。"}
     total_groups = len(lg.get("entries") or [])
-    flat = flatten_log(lg)
-    total = len(flat)
-    flat = _filter_logs(flat, args)
+    flat_all = flatten_log(lg)
+    buf_state = _log_buffer_state(lg, flat_all)
+    total = len(flat_all)
+    flat = _filter_logs(flat_all, args)
     matched = len(flat)
     tail = int(getattr(args, "tail", 50) or 0)
     shown = flat[-tail:] if tail > 0 else flat
@@ -1995,8 +2527,17 @@ async def cmd_logs(b, args):
             "message": e.get("message"), "param": e.get("param"),
         } for e in shown],
     }
+    out.update(buf_state)
+    if getattr(args, "clear", False):
+        out["cleared_count"] = total if cleared else 0
+        out["cleared_groups"] = total_groups if cleared else 0
+        out["entries_are_before_clear"] = True
+        if cleared:
+            out["clear_note"] = "entries 是清空前读到的最后 N 条；游戏内调试日志缓存已清空（cleared_count=%d）" % total
+    if buf_state["buffer_full"]:
+        _append_hint(out, _LOG_BUFFER_FULL_HINT)
     if getattr(args, "grep", None) and matched == 0:
-        out["hint"] = _LOGS_GREP_ZERO_HINT
+        _append_hint(out, _LOGS_GREP_ZERO_HINT)
     return out
 
 
@@ -2065,6 +2606,18 @@ async def cmd_play(b, args):
         out["error"] = "v1.7.0：--script 和 --name 必须同时给（先部署脚本再冒烟），例如 `modgen play --script a.lua --name demo --shot smoke`"
         out["duration_s"] = round(time.time() - t0, 2)
         return out
+    # v1.8.0（P1-2）：already_playing 固定表示「整条命令开始前是否已在试玩态」；
+    # state_before 表示「进入 play/冒烟阶段前（可选部署之后）的即时状态」；entered_playtest 表示本次调用是否触发了进试玩。
+    try:
+        state_initial = await get_state(b)
+    except Exception:
+        state_initial = None
+    was_playing_before = (state_initial == "false")
+    out["state_initial"] = state_initial
+    out["was_playing_before_deploy"] = was_playing_before
+    out["already_playing"] = was_playing_before
+    deploy_entered = False
+    out["deploy_entered_playtest"] = False
 
     async def take_shot():
         if not getattr(args, "shot", None):
@@ -2103,6 +2656,8 @@ async def cmd_play(b, args):
         )
         dep["deploy_wall_s"] = round(time.time() - dep_t0, 2)
         out["deploy"] = dep
+        deploy_entered = bool(dep.get("entered_playtest"))
+        out["deploy_entered_playtest"] = deploy_entered
         diag = dep.get("diagnosis") if isinstance(dep.get("diagnosis"), dict) else {}
         phase = diag.get("phase") if isinstance(diag, dict) else None
         fatal_deploy = (not dep.get("deployed")) or (phase not in (None, "no_output", "no_logs", "no_log"))
@@ -2120,6 +2675,7 @@ async def cmd_play(b, args):
 
     st = await get_state(b)
     out["state_before"] = st
+    enter_clicked = False
     if st == "true":
         _mwctl("fixwin", quiet=True)
         try:
@@ -2145,19 +2701,26 @@ async def cmd_play(b, args):
                 p2 = await click_node(b, "runModel", quiet=True)
                 steps.append("retry click runModel -> %s" % p2)
             await asyncio.sleep(0.5)
-        out["entered_playtest"] = entered
+        enter_clicked = entered
         if not entered:
+            out["entered_playtest"] = False
             out["stage"] = "enter-play"
             out["error"] = "点了 runModel 但 %.0fs 内 isEditorMode 没变 false" % float(getattr(args, "enter_timeout", 30.0) or 30.0)
             return finish(False)
         _mwctl("fixwin", quiet=True)
     elif st == "false":
-        out["entered_playtest"] = False
-        out["already_playing"] = True
+        out.pop("already_playing", None)  # 统一在末尾按「命令开始前」语义写入
     else:
+        out["entered_playtest"] = False
         out["stage"] = "state"
         out["error"] = "当前不在编辑器或试玩态（isEditorMode=%s）；先在编辑器里打开世界" % st
         return finish(False)
+    out["entered_playtest"] = bool(deploy_entered or enter_clicked)
+    out["already_playing"] = bool(was_playing_before)
+    out["was_playing_before_deploy"] = bool(was_playing_before)
+    out["state_before_deploy"] = state_initial
+    out["state_before_play_phase"] = st
+    out["already_playing_after_deploy"] = (st == "false")
 
     if getattr(args, "fresh_ui", True):
         fu = await hide_all_ui_views(b)
@@ -2241,24 +2804,20 @@ async def cmd_play(b, args):
     return finish(True)
 
 
-async def cmd_chat(b, args):
-    """1.4.0：往聊天框发一条 `mw` 指令给测试模组 mwtest，等 `[MWTEST] RSP <seq>` 并解码（一步到位）。
-
-    聊天框从输入到脚本收到走的是「真按键」（mwctl key enter → type → key enter），
-    RSP 从调试日志 read_debug_log 里捞（脚本 print 都在 system 组，直接按消息全量翻）。
-    """
+async def _chat_send_words(b, words, seq=None, timeout=8.0, dry_run=False):
+    """往聊天框发一条 mw 指令给 mwtest 并等 [MWTEST] RSP（cmd_chat / cmd_testenv 共用）。"""
     cc = _chat_contract()
-    words = list(getattr(args, "words", None) or [])
+    words = list(words or [])
     if not words:
         return {"ok": False, "error": "用法：modgen chat <cmd> [args...]，如 modgen chat ping / modgen chat sky 5 150"}
-    cmd, cargs = words[0], words[1:]
-    seq = args.seq if getattr(args, "seq", None) is not None else (int(time.time()) % 1000000)
+    cmd, cargs = words[0], [str(x) for x in words[1:]]
+    seq = seq if seq is not None else (int(time.time()) % 1000000)
     try:
         chat = cc.build_chat(seq, cmd, *cargs)
     except Exception as e:
         return {"ok": False, "error": "编码失败: %s" % e, "seq": seq, "cmd": cmd, "args": cargs}
     out = {"ok": False, "seq": seq, "cmd": cmd, "args": cargs, "chat": chat}
-    if getattr(args, "dry_run", False):
+    if dry_run:
         out["ok"] = True
         out["dry_run"] = True
         return out
@@ -2268,7 +2827,7 @@ async def cmd_chat(b, args):
         out["error"] = "聊天发送失败（mwctl type 失败）: %s" % detail
         return out
     t0 = time.time()
-    deadline = t0 + float(args.timeout)
+    deadline = t0 + float(timeout)
     rsp, rsp_raw = None, ""
     lines = []
     while True:
@@ -2295,7 +2854,7 @@ async def cmd_chat(b, args):
         await asyncio.sleep(0.4)
     out["waited_s"] = round(time.time() - t0, 2)
     if rsp is None:
-        out["error"] = "等了 %ss 没等到 [MWTEST] RSP seq=%s（mwtest 在跑吗？聊天发出去了吗？）" % (args.timeout, seq)
+        out["error"] = "等了 %ss 没等到 [MWTEST] RSP seq=%s（mwtest 在跑吗？聊天发出去了吗？）" % (timeout, seq)
         out["mwtest_tail"] = lines[-8:]
         return out
     out["status"] = rsp.get("status")
@@ -2305,6 +2864,262 @@ async def cmd_chat(b, args):
     out["ok"] = (rsp.get("status") == "OK")
     if not out["ok"]:
         out["error"] = "mwtest 回了 ERR: %s" % (rsp.get("data") or {}).get("msg")
+    return out
+
+
+async def cmd_chat(b, args):
+    """1.4.0：往聊天框发一条 `mw` 指令给测试模组 mwtest，等 `[MWTEST] RSP <seq>` 并解码（一步到位）。
+
+    聊天框从输入到脚本收到走的是「真按键」（mwctl key enter → type → key enter），
+    RSP 从调试日志 read_debug_log 里捞（脚本 print 都在 system 组，直接按消息全量翻）。
+    """
+    seq = args.seq if getattr(args, "seq", None) is not None else (int(time.time()) % 1000000)
+    return await _chat_send_words(b, getattr(args, "words", None), seq=seq,
+                                  timeout=args.timeout, dry_run=bool(getattr(args, "dry_run", False)))
+
+
+def _testenv_backup_path():
+    p = os.environ.get("MWCE_TESTENV_BACKUP")
+    if p:
+        return p
+    la = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(la, "MWCE", "logs", "testenv_last.json")
+
+
+def _testenv_read_backup():
+    p = _testenv_backup_path()
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f), p
+    except Exception:
+        return None, p
+
+
+def _testenv_write_backup(path, data):
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True, None
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, str(e)[:200])
+
+
+def _testenv_pos_parts(pos):
+    """ping 的 pos 可能是 'x,y,z' 字符串或数字；拆成 3 个字符串坐标。"""
+    if isinstance(pos, (list, tuple)) and len(pos) >= 3:
+        return [str(pos[0]), str(pos[1]), str(pos[2])]
+    if pos is None:
+        return None
+    parts = str(pos).replace(" ", "").split(",")
+    if len(parts) < 3:
+        return None
+    return parts[:3]
+
+
+async def cmd_testenv(b, args):
+    """v1.8.0：测试环境一条龙（依赖已部署的 mwtest 测试模组）。
+    正常：确认 mwtest 已部署 → ping 记基线并备份 → 依次 sky / time / weather / moblock → 末尾 ping 复核。
+    --restore：读上次备份，恢复 刷怪锁(若曾锁) / 玩家坐标 / 时间 / 天气。
+    --dry-run：不碰游戏，只输出每条要发的聊天指令（测试/审阅用）。
+    """
+    out = {"ok": False, "action": "testenv", "steps": [], "changed": []}
+    timeout = float(getattr(args, "timeout", 8.0) or 8.0)
+    dry = bool(getattr(args, "dry_run", False))
+    restore = bool(getattr(args, "restore", False))
+    cc = _chat_contract()
+
+    def plan_chat(cmd, *cargs, seq=1):
+        try:
+            return {"cmd": cmd, "args": [str(x) for x in cargs],
+                    "chat": cc.build_chat(seq, cmd, *[str(x) for x in cargs])}
+        except Exception as e:
+            return {"cmd": cmd, "args": [str(x) for x in cargs], "error": str(e)}
+
+    # --- 组装要执行的指令 ---
+    seq_base = (int(time.time() * 1000) % 500000) * 2 + 100
+    seq_i = [0]
+
+    def next_seq():
+        seq_i[0] += 1
+        return seq_base + seq_i[0]
+
+    if restore:
+        bk, bk_path = _testenv_read_backup()
+        out["backup_path"] = bk_path
+        if not bk:
+            out["error_kind"] = "no_testenv_backup"
+            out["error"] = "没有找到测试环境备份文件: %s" % bk_path
+            out["hint"] = "先用 `modgen testenv sky ...`（或任意修改时间的 testenv 命令）建立备份；备份会记录当时的坐标/时间/天气"
+            return out
+        orig = bk.get("original") or bk.get("baseline") or {}
+        acts = []
+        if bk.get("moblock_locked"):
+            acts.append(("moblock", ["off"]))
+        pos = _testenv_pos_parts(orig.get("pos"))
+        if pos:
+            acts.append(("tp", pos))
+        if orig.get("hours") is not None:
+            acts.append(("time", [str(orig["hours"])]))
+        if orig.get("weather") is not None:
+            acts.append(("weather", [str(orig["weather"])]))
+        if dry:
+            out["ok"] = True
+            out["dry_run"] = True
+            out["plan"] = [plan_chat(c, *a, seq=next_seq()) for c, a in acts]
+            return out
+    else:
+        acts = []
+        if not getattr(args, "no_sky", False):
+            acts.append(("sky", [str(getattr(args, "size", 5)), str(getattr(args, "alt", 150)),
+                                  str(getattr(args, "block", "auto"))]))
+        if getattr(args, "time", None) is not None:
+            acts.append(("time", [str(args.time)]))
+        if getattr(args, "weather", None) is not None:
+            acts.append(("weather", [str(args.weather)]))
+        if getattr(args, "moblock", None) in ("on", "off"):
+            acts.append(("moblock", [str(args.moblock)]))
+        if not acts:
+            out["ok"] = False
+            out["error_kind"] = "nothing_to_do"
+            out["error"] = "没有指定任何动作（--no-sky 时至少给 --time / --weather / --moblock 之一）"
+            return out
+        if dry:
+            out["ok"] = True
+            out["dry_run"] = True
+            out["plan"] = [plan_chat(c, *a, seq=next_seq()) for c, a in acts]
+            return out
+
+    # --- 真实执行：先确认 mwtest 已部署（不自动添加，避免污染用户世界） ---
+    try:
+        comps = await list_components(b)
+    except Exception as e:
+        out["error_kind"] = "list_components_failed"
+        out["error"] = "读取组件列表失败: %s: %s" % (type(e).__name__, str(e)[:200])
+        return out
+    has_test = any(c.get("display_name") == "mwtest" for c in (comps or []))
+    out["mwtest_deployed"] = bool(has_test)
+    if not has_test:
+        tpath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testmod.lua")
+        out["error_kind"] = "mwtest_not_deployed"
+        out["error"] = "当前世界没有部署 mwtest 测试模组，testenv 不会自动添加组件"
+        out["hint"] = ("先部署：`modgen run --script %s --name mwtest --keep-playing --timeout 8 --log-tag MWTEST`"
+                       "（部署后留在试玩态再跑 testenv）" % tpath)
+        return out
+
+    async def do(cmd, cargs, seq=None):
+        r = await _chat_send_words(b, [cmd] + list(cargs), seq=seq or next_seq(), timeout=timeout)
+        ok = bool(r.get("ok"))
+        step = {"cmd": cmd, "args": list(cargs), "ok": ok,
+                "seq": r.get("seq"), "chat": r.get("chat")}
+        if ok:
+            step["data"] = r.get("data")
+        else:
+            step["error"] = r.get("error") or "mwtest 无应答"
+            if r.get("status"):
+                step["status"] = r.get("status")
+            if r.get("mwtest_tail"):
+                step["mwtest_tail"] = r.get("mwtest_tail")
+        out["steps"].append(step)
+        return ok, r
+
+    # ping 基线
+    okp, rp = await do("ping", [])
+    if not okp:
+        out["stage"] = "ping"
+        out["error_kind"] = "mwtest_no_response"
+        out["error"] = "mwtest 没有应答 ping：%s" % (rp.get("error") or "")
+        out["hint"] = ("确认游戏在试玩态、mwtest 是在当前试玩里启动的（重新 run --script ... --name mwtest --keep-playing），"
+                       "并确认聊天框可用（mwctl type/enter）")
+        return out
+    baseline = rp.get("data") or {}
+    out["baseline"] = baseline
+
+    if restore:
+        # 逐条恢复；失败项保留在 steps 并汇总
+        for cmd, cargs in acts:
+            ok, r = await do(cmd, cargs)
+            if ok:
+                out["changed"].append("%s %s" % (cmd, " ".join(cargs)))
+            else:
+                out.setdefault("warnings", []).append("%s %s 恢复失败: %s" % (cmd, " ".join(cargs), r.get("error")))
+        bk_path = out.get("backup_path") or _testenv_backup_path()
+        try:
+            bk2 = json.load(open(bk_path, "r", encoding="utf-8"))
+        except Exception:
+            bk2 = {}
+        bk2["restored_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        bk2["moblock_locked"] = False
+        bk2["last_restore"] = {"changed": list(out["changed"]), "warnings": out.get("warnings", [])}
+        okw, errw = _testenv_write_backup(bk_path, bk2)
+        out["backup_updated"] = bool(okw)
+        if not okw:
+            out["backup_update_error"] = errw
+        out["ok"] = all(s.get("ok") for s in out["steps"]) if out["steps"] else False
+        # 末尾 ping 复核
+        okf, rf = await do("ping", [])
+        if okf:
+            out["final"] = rf.get("data")
+        else:
+            out.setdefault("warnings", []).append("恢复后复核 ping 失败: %s" % (rf.get("error") or ""))
+        out["ok"] = bool(out["ok"] and all(s.get("ok") for s in out["steps"] if s.get("cmd") != "ping"))
+        return out
+
+    # 正常：读/合并备份后执行
+    old_bk, bk_path = _testenv_read_backup()
+    out["backup_path"] = bk_path
+    keep_orig = None
+    old_locked = False
+    if old_bk and not old_bk.get("restored_at"):
+        keep_orig = old_bk.get("original") or old_bk.get("baseline")
+        old_locked = bool(old_bk.get("moblock_locked"))
+    original = keep_orig or baseline
+    record = {"saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+              "baseline": baseline, "original": original,
+              "moblock_locked": old_locked, "changed": list(out["changed"])}
+    okw, errw = _testenv_write_backup(bk_path, record)
+    out["backup_saved"] = bool(okw)
+    if not okw:
+        out["backup_error"] = errw
+
+    for cmd, cargs in acts:
+        ok, r = await do(cmd, cargs)
+        if ok:
+            out["changed"].append("%s %s" % (cmd, " ".join(cargs)))
+        else:
+            out["stage"] = cmd
+            out["error_kind"] = "testenv_step_failed"
+            out["error"] = "testenv 步骤失败: %s %s -> %s" % (cmd, " ".join(cargs), r.get("error") or "")
+            out["hint"] = "前面的步骤已生效（见 steps/changed）；可 `modgen testenv --restore` 还原到基线"
+            # 仍把已生效的 moblock 状态记录进备份，便于 restore 时解锁
+            if old_locked or any(x.startswith("moblock on") for x in out["changed"]):
+                record["moblock_locked"] = True
+            record["changed"] = list(out["changed"])
+            _testenv_write_backup(bk_path, record)
+            return out
+
+    if any(x.startswith("moblock on") for x in out["changed"]):
+        record["moblock_locked"] = True
+    elif any(x.startswith("moblock off") for x in out["changed"]):
+        record["moblock_locked"] = False
+    record["changed"] = list(out["changed"])
+    okw2, errw2 = _testenv_write_backup(bk_path, record)
+    out["backup_updated"] = bool(okw2)
+    if not okw2:
+        out["backup_update_error"] = errw2
+
+    # 末尾 ping 复核
+    okf, rf = await do("ping", [])
+    if okf:
+        out["final"] = rf.get("data")
+    else:
+        out.setdefault("warnings", []).append("末尾复核 ping 失败: %s" % (rf.get("error") or ""))
+    out["ok"] = True  # 所有动作步骤均成功；末尾 ping 失败仅记 warning
+    out["summary"] = ("基线=pos:%s hours:%s weather:%s → 已执行 %s；还原用 `modgen testenv --restore`"
+                      % (baseline.get("pos"), baseline.get("hours"), baseline.get("weather"),
+                         ", ".join(out["changed"])))
     return out
 
 
@@ -2853,6 +3668,14 @@ async def cmd_prefab(b, args):
 
 
 async def cmd_shot(b, args):
+    # v1.8.0（P1-5）：--tag/--name 走 mwctl snap（结构化 path/foreground/frame_age_ms，且不会截断路径）；
+    # 不带 tag 保留旧的 fgui shot 行为（兼容已有调用）
+    tag = getattr(args, "tag", None) or getattr(args, "name", None)
+    if tag:
+        ok_s, sdata, serr = _mwctl_snap_json(tag)
+        out = _play_shot_payload(tag, ok_s, sdata, serr)
+        out["via"] = "mwctl_snap"
+        return out
     r = await b.call("fgui", {"action": "shot", "inline": False})
     p = r.get("path")
     return {"ok": bool(p), "path": p, "width": r.get("width"), "height": r.get("height"), "via": r.get("via")}
@@ -4475,7 +5298,12 @@ def _box_coords(c0, c1):
             for z in range(min(z0, z1), max(z0, z1) + 1)]
 
 
-async def cmd_world(md, args):
+async def cmd_world_id_map(b, args):
+    out = await _world_prefab_id_map(b, getattr(args, "owid", None))
+    return out
+
+
+async def cmd_world(md, args, bridge_factory=None):
     wc = args.world_cmd
     if wc == "info":
         st = await md.status()
@@ -4494,7 +5322,25 @@ async def cmd_world(md, args):
             return {"ok": False, "error": "坐标要成组: x y z [x y z ...]"}
         pts = [(c[i], c[i + 1], c[i + 2]) for i in range(0, len(c), 3)]
         r = await md.read(pts)
-        return {"ok": True, "world_token": r["world_token"], "blocks": r["blocks"]}
+        out = {"ok": True, "world_token": r["world_token"], "blocks": r["blocks"]}
+        if getattr(args, "with_uuid", False):
+            try:
+                pm = await _with_bridge(lambda bb: _world_prefab_id_map(bb, getattr(args, "owid", None)))
+                if pm.get("ok"):
+                    by = {str(e["id"]): e for e in pm["entries"]}
+                    for blk in out["blocks"]:
+                        e = by.get(str(blk.get("id")))
+                        blk["uuid"] = e["uuid"] if e else None
+                        blk["prefab_name"] = e["name"] if e else None
+                        blk["is_custom_prefab"] = bool(e and e.get("kind") == "block")
+                    out["id_map"] = {"ok": True, "owid": pm.get("owid"), "count": pm.get("count")}
+                else:
+                    out["id_map"] = {"ok": False, "error_kind": pm.get("error_kind"),
+                                     "error": pm.get("error"), "hint": pm.get("hint")}
+            except Exception as exc:
+                out["id_map"] = {"ok": False, "error": str(exc)[:240],
+                                 "hint": "mwrc(11460) 不在线时无法查 prefab 映射；数值 id 仍可读"}
+        return out
 
     if wc == "box":
         c = args.coords
@@ -4536,16 +5382,91 @@ async def cmd_world(md, args):
         cur = await md.read([(x, y, z)])
         token = cur["world_token"]
         cell = cur["blocks"][0]
+        before = {"id": cell["id"], "data": cell["data"]}
+        resolved = await resolve_world_arg_id(args.id, getattr(args, "owid", None))
+        if not resolved.get("ok"):
+            return {"ok": False, "stage": "world_set",
+                    "error_kind": resolved.get("error_kind") or "unknown_block_id",
+                    "error": resolved.get("error"),
+                    "hint": resolved.get("hint"),
+                    "before": before, "world_get": {"blocks": cur["blocks"]},
+                    "available": resolved.get("available")}
+        target_id = int(resolved["id"])
         op = args.op or os.environ.get("MODGEN_OP") or new_op_id("modgen_set")
-        row = {"x": x, "y": y, "z": z, "id": args.id, "data": args.data,
+        row = {"x": x, "y": y, "z": z, "id": target_id, "data": args.data,
                "expected_id": cell["id"], "expected_data": cell["data"]}
-        res = await md.apply(op, token, [row])
-        back = (await md.read([(x, y, z)]))["blocks"][0]
-        ok = res.get("status") == "storage_verified" and back["id"] == args.id and back["data"] == args.data
-        return {"ok": ok, "op": op,
-                "before": {"id": cell["id"], "data": cell["data"]},
-                "after": {"id": back["id"], "data": back["data"]},
-                "apply": res}
+        res = None
+        used_custom = False
+        rec = None
+        try:
+            res = await md.apply(op, token, [row])
+        except Exception as exc:
+            msg = str(exc)
+            if "Unknown block ID" not in msg:
+                check = (await md.read([(x, y, z)]))["blocks"][0]
+                return {"ok": False, "stage": "world_set", "error_kind": "apply_failed",
+                        "error": "apply_block_batch 失败: %s" % msg[:400],
+                        "hint": "先看 world_get 复核当前方块；若世界已切换/他人改动则重新 world get 后再设",
+                        "op": op, "before": before, "world_get": {"blocks": [check]}}
+            # P0-2：目标或前置方块是本世界自定义 prefab（minidive 静态表不认识）→ 走 global CurWorld 受控写入
+            try:
+                pm = await _with_bridge(lambda bb: _world_prefab_id_map(bb, getattr(args, "owid", None)))
+            except Exception as pe:
+                pm = {"ok": False, "error": "mwrc 连接失败: %s" % str(pe)[:240],
+                      "hint": "自定义方块写入需要 mwrc(11460) 在线（global CurWorld）；先跑 mwrc\\start.ps1"}
+            if not pm.get("ok"):
+                check = (await md.read([(x, y, z)]))["blocks"][0]
+                return {"ok": False, "stage": "world_set", "error_kind": "id_map_failed",
+                        "error": "目标 %s 不在基础方块表，且无法读取世界 prefab 映射: %s" % (
+                            target_id, pm.get("error")),
+                        "hint": pm.get("hint") or "修复 mwrc 连接后重试，或用 `modgen world id-map` 查看映射",
+                        "op": op, "before": before, "world_get": {"blocks": [check]}}
+            entry = next((e for e in pm["entries"] if int(e["id"]) == target_id), None)
+            if not entry:
+                check = (await md.read([(x, y, z)]))["blocks"][0]
+                return {"ok": False, "stage": "world_set", "error_kind": "unknown_block_id",
+                        "error": "未知方块 ID %s（不在基础方块表，也不是本世界已注册自定义 prefab）" % target_id,
+                        "hint": "用 `modgen world id-map` 查 数值 id ↔ prefab UUID ↔ 名字；"
+                                "自定义方块请传 prefab UUID（r0_...）或 prefab 名",
+                        "op": op, "before": before, "world_get": {"blocks": [check]},
+                        "available_custom": [{"id": e["id"], "uuid": e["uuid"], "name": e["name"]}
+                                             for e in pm["entries"]]}
+            try:
+                async def _do_custom(bb):
+                    return await _world_custom_apply_verified(md, bb, op, token, [row], kind="set")
+                res, rec = await _with_bridge(_do_custom)
+                used_custom = True
+                if not resolved.get("uuid"):
+                    resolved = {"ok": True, "id": target_id, "uuid": entry["uuid"],
+                                "prefab_name": entry["name"], "resolved_from": "id_map_auto"}
+            except Exception as ce:
+                check = (await md.read([(x, y, z)]))["blocks"][0]
+                return {"ok": False, "stage": "world_set", "error_kind": "custom_write_failed",
+                        "error": "自定义方块写入失败: %s" % str(ce)[:400],
+                        "hint": "world_get 已附上当前方块复核；确认 mwrc 在线且目标格未被改动",
+                        "op": op, "before": before, "world_get": {"blocks": [check]}}
+        try:
+            back = (await md.read([(x, y, z)]))["blocks"][0]
+        except Exception as exc:
+            return {"ok": False, "stage": "world_set", "error_kind": "readback_failed",
+                    "error": "写入后读回失败: %s" % str(exc)[:300], "op": op, "apply": res,
+                    "before": before}
+        ok = (res.get("status") == "storage_verified" and back["id"] == target_id
+              and back["data"] == args.data)
+        if used_custom and rec is not None:
+            rec["status"] = "storage_verified" if ok else "verification_failed"
+            try:
+                _write_custom_journal(rec)
+            except Exception:
+                pass
+            if res is not None:
+                res["status"] = rec["status"]
+        out = {"ok": ok, "op": op, "via": "mwce_custom_lua" if used_custom else "minidive_batch",
+               "before": before, "after": {"id": back["id"], "data": back["data"]},
+               "apply": res, "world_get": {"blocks": [back]}}
+        if resolved.get("uuid") or resolved.get("prefab_name"):
+            out["resolved"] = resolved
+        return out
 
     if wc == "fill":
         c = args.coords
@@ -4556,32 +5477,117 @@ async def cmd_world(md, args):
         unloaded = sum(1 for b in cells if b["id"] == 4095)
         targets = [b for b in cells
                    if b["id"] != 4095 and (args.replace or (b["id"] == 0 and b["data"] == 0))]
+        resolved = await resolve_world_arg_id(args.id, getattr(args, "owid", None))
+        if not resolved.get("ok"):
+            return {"ok": False, "stage": "world_fill",
+                    "error_kind": resolved.get("error_kind") or "unknown_block_id",
+                    "error": resolved.get("error"), "hint": resolved.get("hint"),
+                    "box": len(cells), "targets": len(targets), "unloaded_skipped": unloaded,
+                    "available": resolved.get("available")}
+        target_id = int(resolved["id"])
         if args.dry_run:
             return {"ok": True, "dry_run": True, "box": len(cells), "targets": len(targets),
-                    "unloaded_skipped": unloaded}
+                    "unloaded_skipped": unloaded, "resolved": resolved}
         base_op = args.op or new_op_id("modgen_fill")
         ops = []
+        recs = []
+        pm_cache = {"done": False, "val": None}
+
+        async def _get_pm_cached():
+            if not pm_cache["done"]:
+                pm_cache["val"] = await _with_bridge(
+                    lambda bb: _world_prefab_id_map(bb, getattr(args, "owid", None)))
+                pm_cache["done"] = True
+            return pm_cache["val"]
+
         for i in range(0, len(targets), 256):
             batch = targets[i:i + 256]
             op = base_op if len(targets) <= 256 else "%s_%d" % (base_op, i // 256 + 1)
-            rows = [{"x": b["x"], "y": b["y"], "z": b["z"], "id": args.id, "data": args.data,
+            rows = [{"x": b["x"], "y": b["y"], "z": b["z"], "id": target_id, "data": args.data,
                      "expected_id": b["id"], "expected_data": b["data"]} for b in batch]
-            res = await md.apply(op, token, rows)
-            ops.append({"op": op, "cells": len(batch), "status": res.get("status")})
+            try:
+                res = await md.apply(op, token, rows)
+                ops.append({"op": op, "cells": len(batch), "status": res.get("status"),
+                            "via": "minidive_batch"})
+            except Exception as exc:
+                if "Unknown block ID" not in str(exc):
+                    return {"ok": False, "stage": "world_fill", "error_kind": "apply_failed",
+                            "error": "apply_block_batch 失败（op=%s）: %s" % (op, str(exc)[:400]),
+                            "hint": "前面的 ops 可能已写入；先 world get/box 复核，再重试剩余区域",
+                            "ops": ops, "targets": len(targets), "unloaded_skipped": unloaded}
+                try:
+                    pm = await _get_pm_cached()
+                except Exception as pe:
+                    pm = {"ok": False, "error": str(pe)[:240], "hint": "确认 mwrc(11460) 在线"}
+                if not pm.get("ok"):
+                    return {"ok": False, "stage": "world_fill", "error_kind": "id_map_failed",
+                            "error": "目标 %s 不在基础方块表，且无法读取 prefab 映射: %s" % (
+                                target_id, pm.get("error")), "hint": pm.get("hint"),
+                            "ops": ops, "targets": len(targets), "unloaded_skipped": unloaded}
+                entry = next((e for e in pm["entries"] if int(e["id"]) == target_id), None)
+                if not entry:
+                    return {"ok": False, "stage": "world_fill", "error_kind": "unknown_block_id",
+                            "error": "未知方块 ID %s（不在基础方块表，也不是本世界已注册自定义 prefab）" % target_id,
+                            "hint": "用 `modgen world id-map` 查对照；自定义方块请传 prefab UUID/名字",
+                            "ops": ops, "targets": len(targets), "unloaded_skipped": unloaded,
+                            "available_custom": [{"id": e["id"], "uuid": e["uuid"], "name": e["name"]}
+                                                 for e in pm["entries"]]}
+                try:
+                    async def _do_custom_fill(bb, _op=op, _rows=rows):
+                        return await _world_custom_apply_verified(md, bb, _op, token, _rows, kind="fill")
+                    res, rec = await _with_bridge(_do_custom_fill)
+                    recs.append(rec)
+                    ops.append({"op": op, "cells": len(batch), "status": res.get("status"),
+                                "via": "mwce_custom_lua", "journal": res.get("journal")})
+                    if not resolved.get("uuid"):
+                        resolved = {"ok": True, "id": target_id, "uuid": entry["uuid"],
+                                    "prefab_name": entry["name"], "resolved_from": "id_map_auto"}
+                except Exception as ce:
+                    return {"ok": False, "stage": "world_fill", "error_kind": "custom_write_failed",
+                            "error": "自定义方块写入失败（op=%s）: %s" % (op, str(ce)[:400]),
+                            "hint": "前面的 ops 可能已写入；先复核，再重试剩余区域",
+                            "ops": ops, "targets": len(targets), "unloaded_skipped": unloaded}
         verified = 0
         for i in range(0, len(targets), 512):
             chunk = targets[i:i + 512]
             back = await md.read([(b["x"], b["y"], b["z"]) for b in chunk])
-            verified += sum(1 for b in back["blocks"] if b["id"] == args.id and b["data"] == args.data)
-        return {"ok": verified == len(targets), "targets": len(targets), "verified": verified,
-                "unloaded_skipped": unloaded, "ops": ops}
+            verified += sum(1 for b in back["blocks"] if b["id"] == target_id and b["data"] == args.data)
+        out = {"ok": verified == len(targets), "targets": len(targets), "verified": verified,
+               "unloaded_skipped": unloaded, "ops": ops}
+        if resolved.get("uuid") or resolved.get("prefab_name"):
+            out["resolved"] = resolved
+        if recs:
+            for rec in recs:
+                rec["status"] = "storage_verified" if verified == len(targets) else "verification_failed"
+                try:
+                    _write_custom_journal(rec)
+                except Exception:
+                    pass
+            for o in ops:
+                if o.get("via") == "mwce_custom_lua":
+                    o["status"] = "storage_verified" if verified == len(targets) else "verification_failed"
+        return out
 
     if wc == "restore":
         token = await md.token()
         outs = []
         for op in args.op:
-            rr = await md.restore(op, token)
-            outs.append({"op": op, "status": rr.get("status"), "written": rr.get("written_this_call")})
+            rec = _load_custom_journal(op)
+            try:
+                if rec:
+                    async def _do_restore(bb, _op=op):
+                        return await _world_custom_restore(md, bb, _op)
+                    rr = await _with_bridge(_do_restore)
+                    outs.append({"op": op, "status": rr.get("status"),
+                                 "written": rr.get("written_this_call"),
+                                 "via": rr.get("via"), "journal": rr.get("journal"),
+                                 **({k: rr[k] for k in ("error", "conflicts") if rr.get(k)} if rr.get("status") != "restored_id_data" else {})})
+                else:
+                    rr = await md.restore(op, token)
+                    outs.append({"op": op, "status": rr.get("status"),
+                                 "written": rr.get("written_this_call")})
+            except Exception as exc:
+                outs.append({"op": op, "status": "error", "error": str(exc)[:400]})
         return {"ok": all(o["status"] == "restored_id_data" for o in outs), "results": outs}
 
     return {"ok": False, "error": "未知 world 子命令: %r" % (wc,)}
@@ -4674,7 +5680,8 @@ def build_parser():
     lgp.add_argument("--grep", default=None, help="只留消息里含该子串的条目")
     lgp.add_argument("--component", default=None, help="只留某组件（displayName 或 cmpid，子串匹配）")
     lgp.add_argument("--level", default=None, choices=["print", "warn", "error"], help="最低级别（error 只留 error）")
-    lgp.add_argument("--tail", type=int, default=50, help="时间排序后取最后 N 条（默认 50；0=全部）")
+    lgp.add_argument("--tail", "--limit", dest="tail", type=int, default=50,
+                     help="时间排序后取最后 N 条（默认 50；0=全部；--limit 为同义别名）")
     lgp.add_argument("--clear", action="store_true", help="读完后清空游戏内调试日志缓存（ScriptLog:ClearRunData）")
     # v1.5.0：等待新日志（替代人工 Sleep + 反复拉取）
     lgp.add_argument("--wait-new", dest="wait_new", action="store_true",
@@ -4692,6 +5699,20 @@ def build_parser():
     chp.add_argument("--timeout", type=float, default=8.0, help="等 RSP 的秒数（默认 8）")
     chp.add_argument("--dry-run", action="store_true", help="只输出编码后的聊天文本，不发送")
     add_out(chp)
+
+    te = sub.add_parser("testenv", help="v1.8.0：测试环境一条龙（先确认 mwtest 已部署）——高空平台/时间/天气/刷怪锁 + 备份/--restore 还原")
+    te.add_argument("--size", type=int, default=5, help="高空平台边长（默认 5）")
+    te.add_argument("--alt", type=int, default=150, help="平台高度 y（默认 150）")
+    te.add_argument("--block", default="auto", metavar="BLOCK",
+                    help="平台方块：auto（默认，沿用脚下方块，空则 100）| grass(100) | brown(101) | 数字 id")
+    te.add_argument("--time", default=None, metavar="H", help="设置小时（0-23）")
+    te.add_argument("--weather", default=None, metavar="ID", help="设置当前群组天气（1..6；1=默认晴）")
+    te.add_argument("--moblock", choices=["on", "off"], default=None, help="锁/解锁刷怪（on=所有群组刷怪权重清零，off=还原）")
+    te.add_argument("--restore", action="store_true", help="从上次备份还原：刷怪锁(若曾锁)/玩家坐标/时间/天气")
+    te.add_argument("--no-sky", action="store_true", help="不造高空平台（只改时间/天气/刷怪锁）")
+    te.add_argument("--timeout", type=float, default=8.0, help="每条 mwtest 指令等 RSP 的秒数（默认 8）")
+    te.add_argument("--dry-run", action="store_true", help="不碰游戏：只输出每条要发的聊天指令（restore 时读取备份生成计划）")
+    add_out(te)
 
     ck = sub.add_parser("check")
     ck.add_argument("--script", required=True)
@@ -4711,8 +5732,11 @@ def build_parser():
                     help="--script 部署后等启动日志的秒数（默认 2；只用于部署，不用于 --expect-log 断言）")
     pl.add_argument("--target", nargs=3, type=int, metavar=("X", "Y", "Z"), default=None,
                     help="要点击的方块坐标；不给则只做进试玩/清UI/切准星/(可选)断言/截图")
-    pl.add_argument("--button", choices=["left", "right"], default="left",
-                    help="left=左键（默认，触发 PlayerClickBlock）/ right=右键（使用/交互）")
+    pl.add_argument("--button", choices=["left", "right"], default=None,
+                    help="不写=自动（vdesk 捕获态默认 right，Console 默认 left）；left 在 vdesk 捕获态会被拒绝")
+    pl.add_argument("--safe", action="store_true", help="禁止左键点击（只允许右键交互；配合 --target 时生效）")
+    pl.add_argument("--allow-vdesk-left", dest="allow_vdesk_left", action="store_true",
+                    help="明确允许 vdesk 捕获态左键（有丢事件/挖方块风险）")
     pl.add_argument("--rounds", type=int, default=8, help="瞄准最多轮数（默认 8）")
     pl.add_argument("--deg-per-px", dest="deg_per_px", type=float, default=0.165)
     pl.add_argument("--steps", type=int, default=8)
@@ -4727,6 +5751,8 @@ def build_parser():
                     help="传送到 目标方块+偏移 的位置（需要 --target），如 1 1 0")
     pl.add_argument("--shot", nargs="?", const="play_smoke", default=None, metavar="TAG",
                     help="结束后 mwctl snap 截图（省略 TAG 默认 play_smoke）")
+    pl.add_argument("--fresh-ui", dest="fresh_ui", action="store_true", default=True,
+                    help="兼容 v1.7 文档：默认已清 UI，这个是 no-op（保留参数不报错）")
     pl.add_argument("--no-fresh-ui", dest="fresh_ui", action="store_false", default=True,
                     help="跳过进试玩后的 HideUIView（默认会清掉所有残留 UI）")
     pl.add_argument("--no-capture", dest="capture", action="store_false", default=True,
@@ -4806,7 +5832,10 @@ def build_parser():
     pf.add_argument("--filter", default=None, help="materials: 名称子串过滤")
     add_out(pf)
 
-    add_out(sub.add_parser("shot", help="fgui shot 截屏（返回 PNG 路径）"))
+    shp = sub.add_parser("shot", help="截屏：--tag TAG 走 mwctl snap（结构化字段）；不带 tag 保留 fgui shot")
+    shp.add_argument("--tag", "--name", dest="tag", default=None, metavar="TAG",
+                     help="保存为 snaps/<TAG>_*.png 并返回 path/foreground/frame_age_ms（推荐，路径不截断）")
+    add_out(shp)
 
     tx = sub.add_parser("texture", help="贴图导入：import --png <128/256 PNG>（建自定义方块 prefab + 材质 + 保存）")
     ts = tx.add_subparsers(dest="tex_cmd")
@@ -4849,9 +5878,16 @@ def build_parser():
 
     add_out(ws.add_parser("info", help="玩家坐标 + 世界 token + 世界信息"))
 
-    wg = ws.add_parser("get", help="读若干方块: x y z [x y z ...]")
+    wg = ws.add_parser("get", help="读若干方块: x y z [x y z ...]（--with-uuid 附带自定义 prefab UUID/名字）")
     wg.add_argument("coords", nargs="+", type=int, metavar="X|Y|Z")
+    wg.add_argument("--with-uuid", dest="with_uuid", action="store_true",
+                    help="附带数值 id ↔ prefab UUID ↔ prefab 名映射（需要 mwrc 在线）")
+    wg.add_argument("--owid", type=int, default=None, help="覆盖默认 owid（id 映射用）")
     add_out(wg)
+
+    wim = ws.add_parser("id-map", help="列出本世界 数值 id ↔ prefab UUID ↔ prefab 名 对照（自定义方块可传给 world set/fill）")
+    wim.add_argument("--owid", type=int, default=None)
+    add_out(wim)
 
     wb = ws.add_parser("box", help="扫长方体区域并统计方块直方图（验证放置/蓝图是否落盘；P2-④：超过 --max 自动分块）")
     wb.add_argument("coords", nargs=6, type=int, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"))
@@ -4884,8 +5920,14 @@ def build_parser():
     wcb = ws.add_parser("click-block", help="v1.2.0：先 world aim 对准方块 (x,y,z)，再对屏幕中心真点一下（试玩准星捕获态）"
                                              "→ 触发 PlayerClickBlock；可 --expect-log 断言调试日志")
     wcb.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
-    wcb.add_argument("--button", choices=["left", "right"], default="left",
-                     help="left=左键（默认，触发 PlayerClickBlock）/ right=右键（使用/交互）")
+    wcb.add_argument("--button", choices=["left", "right"], default=None,
+                     help="交互按钮；不写=自动（vdesk 捕获态默认 right，Console 默认 left）。"
+                          "vdesk 捕获态左键可能丢事件/挖方块，默认拒绝并建议 --button right")
+    wcb.add_argument("--safe", action="store_true", help="禁止左键点击（只允许右键交互，防误挖方块）")
+    wcb.add_argument("--allow-vdesk-left", dest="allow_vdesk_left", action="store_true",
+                     help="明确允许 vdesk 捕获态左键（会点击后检查方块是否被挖，有风险）")
+    wcb.add_argument("--shot", nargs="?", const="click_block", default=None, metavar="TAG",
+                     help="点完/断言后自动 mwctl snap 截图（省略 TAG 默认 click_block）")
     wcb.add_argument("--rounds", type=int, default=8)
     wcb.add_argument("--deg-per-px", dest="deg_per_px", type=float, default=0.165)
     wcb.add_argument("--steps", type=int, default=8)
@@ -4906,19 +5948,21 @@ def build_parser():
     wst.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
     add_out(wst)
 
-    wse = ws.add_parser("set", help="设一格方块: x y z id [--data D]（自动备份 journal，可 world restore 还原）")
+    wse = ws.add_parser("set", help="设一格方块: x y z id [--data D]（id 可为数值 / prefab UUID / prefab 名；自动备份 journal）")
     wse.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
-    wse.add_argument("id", type=int)
+    wse.add_argument("id", type=str, help="数值 id（如 400004）或 prefab UUID（r0_...）或 prefab 名（如 热量工作台）")
     wse.add_argument("--data", type=int, default=0)
     wse.add_argument("--op", default=None)
+    wse.add_argument("--owid", type=int, default=None, help="解析 prefab 名/UUID 时覆盖默认 owid")
     add_out(wse)
 
-    wf = ws.add_parser("fill", help="填长方体区域（默认只填空气；--replace 覆盖全部）")
+    wf = ws.add_parser("fill", help="填长方体区域（默认只填空气；--replace 覆盖全部；id 支持数值/prefab UUID/prefab 名）")
     wf.add_argument("coords", nargs=6, type=int, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"))
-    wf.add_argument("id", type=int)
+    wf.add_argument("id", type=str)
     wf.add_argument("--data", type=int, default=0)
     wf.add_argument("--replace", action="store_true")
     wf.add_argument("--op", default=None)
+    wf.add_argument("--owid", type=int, default=None)
     wf.add_argument("--dry-run", action="store_true")
     add_out(wf)
 
@@ -5392,8 +6436,10 @@ def session_info():
     runner = cur
     if not in_vdesk_session and is_vdesk:
         runner = _port_owner_session(11460) or vsid
+    game_session = vsid if game_in_vdesk else (gs[0] if gs else runner)
     return {"session": runner, "caller_session": cur, "vdesk": is_vdesk,
-            "vdesk_session": vsid, "game_sessions": gs, "downgraded": downgraded}
+            "vdesk_session": vsid, "game_sessions": gs,
+            "game_session": game_session, "downgraded": downgraded}
 
 
 def session_warning_text(si):
@@ -5629,6 +6675,9 @@ async def main(argv):
                             out = await cmd_world_stand(b, args)
                         else:
                             out = await cmd_world_click_block(b, args)
+            elif args.world_cmd == "id-map":
+                # v1.8.0：id-map 只需 mwrc（list_prefabs + ModPackEditorMgr:GetAllocatedId）
+                out = await _with_bridge(lambda bb: cmd_world_id_map(bb, args))
             else:
                 # minidive 通道：不连 11460，直接开 minidive 的 stdio MCP 会话
                 from minidive_link import open_minidive
@@ -5646,6 +6695,8 @@ async def main(argv):
                         out = await cmd_logs(b, args)
                     elif args.cmd == "chat":
                         out = await cmd_chat(b, args)
+                    elif args.cmd == "testenv":
+                        out = await cmd_testenv(b, args)
                     elif args.cmd == "list":
                         out = await cmd_list(b, args)
                     elif args.cmd == "check":
@@ -5703,12 +6754,22 @@ async def main(argv):
                 _actlog("modgen", argv, summary=((zhv or {}).get("title") or ("异常: %s: %s" % (type(e).__name__, str(e)[:200]))),
                         ok=False, ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args),
                         detail={"error": repr(e)}, zh=zhv)
-            raise
+            # v1.8.0（P0-1）：非连接异常也统一返回结构化 JSON，不再把整屏 Python traceback 抛给调用方
+            stage = (_modgen_cmd(args) or "modgen").replace(" ", "_")
+            out = {"ok": False, "error_kind": "internal_error", "stage": stage,
+                   "error": "%s: %s" % (type(e).__name__, str(e)[:500]),
+                   "hint": ("这是命令内部异常（非连接失败）；已保留结构化输出，"
+                            "可加 `--out` 存盘并把 error/stage 发给开发排查；"
+                            "设置 MWCE_DEBUG=1 可在 stderr 看 traceback")}
+            if os.environ.get("MWCE_DEBUG") == "1":
+                import traceback
+                traceback.print_exc()
 
     if isinstance(out, dict) and si:
         out.setdefault("session", si.get("session"))
         out.setdefault("caller_session", si.get("caller_session"))
         out.setdefault("vdesk", bool(si.get("vdesk")))
+        out.setdefault("game_session", si.get("game_session"))
         if si.get("downgraded"):
             out.setdefault("session_warning",
                            "正在 Console 会话(session %s)直接操作游戏，未走 vdesk（会抢鼠标/焦点）" % si.get("session"))
@@ -5732,12 +6793,12 @@ async def main(argv):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
     # exit code
-    if isinstance(out, dict) and out.get("error_kind") == "not_connected":
+    if isinstance(out, dict) and out.get("error_kind") in ("not_connected", "internal_error"):
         return 1
-    if args.cmd in ("run", "closed-loop", "play", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script", "chat"):
-        if out.get("ok"):
+    if args.cmd in ("run", "closed-loop", "play", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script", "chat", "testenv"):
+        if isinstance(out, dict) and out.get("ok"):
             return 0
-        if out.get("need_fix"):
+        if isinstance(out, dict) and out.get("need_fix"):
             return 2
         return 1
     return 0

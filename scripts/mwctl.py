@@ -1691,8 +1691,9 @@ def cmd_info(args):
         print("提示: 捕获态点击会被当成视角/攻击 → 先 `mwctl cursor release`（或 click 加 --ensure-cursor）")
     try:
         si = session_status()
-        print("会话: session=%s vdesk=%s vdesk_session=%s game_sessions=%s%s" % (
-            si["session"], si["vdesk"], si["vdesk_session"] or "-", si["game_sessions"] or [],
+        print("会话: session=%s vdesk=%s vdesk_session=%s game_session=%s game_sessions=%s%s" % (
+            si["session"], si["vdesk"], si["vdesk_session"] or "-", si.get("game_session") or "-",
+            si["game_sessions"] or [],
             "  ⚠ 正在 Console 会话直接操作（未走 vdesk）" if si["downgraded"] else ""))
     except Exception:
         pass
@@ -1707,20 +1708,16 @@ def cmd_info(args):
                 print("界面状态: 识别失败（内存不足 MemoryError —— 大厅/高画质场景常见；以上基础信息已输出，可忽略界面状态）")
             except Exception as e:
                 print("界面状态: 识别失败 (%s)" % e)
-    # v1.3.0：监视窗写的「用户手动提示」+ 运行档案一句话（每轮 info 都能看到有没有人手动过 / 是否卡住）
-    try:
-        _hf = os.path.join(tempfile.gettempdir(), "mwce_vdesk", "user_hint.txt")
-        if os.path.exists(_hf):
-            with open(_hf, "r", encoding="utf-8", errors="replace") as _f:
-                _ht = _f.read().strip()
-            if _ht:
-                print("用户手动提示(user_hint): %s" % _ht[:200])
-    except Exception:
-        pass
+    # v1.8.0：user_hint 通过 runlog.status_info 取「当前轮」的元数据（round/ts）；
+    # 上一轮遗留的 user_hint.txt 不再跨轮显示（runlog.new_round 会归档清理，status_info 也只认当前轮）。
     try:
         _rl = _load_runlog()
         if _rl is not None:
             _ri = _rl.status_info()
+            if _ri.get("user_hint") and _ri.get("hint_current", True):
+                print("用户手动提示(user_hint, round=%s, ts=%s): %s" % (
+                    _ri.get("hint_round_id") or _ri.get("round") or "-",
+                    _ri.get("hint_ts") or "-", str(_ri.get("user_hint"))[:200]))
             if _ri.get("round"):
                 print("运行档案: %s | 阶段 %s | 判定 [%s] %s" % (
                     _ri.get("round"), _ri.get("phase") or "-", _ri.get("judge"), _ri.get("judge_text") or ""))
@@ -3565,8 +3562,9 @@ def session_status():
     gs = _game_sessions()
     in_vdesk = bool(vsid and cur == vsid)
     game_in_vdesk = bool(vsid and vsid in gs)
+    game_session = vsid if game_in_vdesk else (gs[0] if gs else cur)
     return {"session": cur, "vdesk_session": vsid, "vdesk": in_vdesk,
-            "game_sessions": gs, "game_in_vdesk": game_in_vdesk,
+            "game_sessions": gs, "game_in_vdesk": game_in_vdesk, "game_session": game_session,
             "downgraded": (not in_vdesk) and (not game_in_vdesk) and bool(gs)}
 
 

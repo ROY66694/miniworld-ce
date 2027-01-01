@@ -2083,3 +2083,36 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 清理复核：重新进入 `冰封末日mod` 后安装版 `modgen state` → count=5（世界组件/世界组件1/界面组件1/界面组件3/界面组件2 全部保留），`owid=83478407011239`，`mwce_t170_play` 已不在列表 → 删除已持久化。随后停游戏、mwrc、`vdesk stop` 注销 session 17，11460 空闲；临时文件清理。
 - 未真机复测项（如实记录）：`play --back-to-editor` 的 `cursor release` 修复、`world click-block --move-to` 新字段输出（代码/离线检查通过）。
 
+---
+
+## ㉛ 1.8.0 · 2027-01-01 · 第三轮实测反馈（正确性 / 自定义方块 / vdesk 左键防护 / 日志缓冲 / 测试环境）
+
+> 来源：`《MWCE工具反馈_1.7.0实测_2027-01-01.md》`。本轮改动以离线单测 + 只读真机探测为主；**未在用户存档世界做写入/点方块真机验证**（避免改动 `冰封末日mod` 现场），装机后仅做 CLI 冒烟；真机复核项见末尾「待实机」。
+
+### 代码改动
+1. **P0 NameError / 异常结构化**：`modgen/modgen.py` 的 `new_op_id()` 改为本地时间戳 + uuid（不再 `from minidive_link import ...`，离线单测与 `world set/fill` 都能调用）；`main()` 的 `except Exception` 对所有非连接异常返回 `{ok:false, error_kind:"internal_error", stage:"<命令>", error:"<Type>: <msg>", hint}`，退出码 1；`MWCE_DEBUG=1` 才 `traceback.print_exc()`（stderr）。
+2. **world 自定义方块映射/写入/还原**（`modgen/modgen.py`）：
+   - 新 helper：`_with_bridge`、`world_block_probe`、`_parse_world_block_probe`、`_world_prefab_id_map`、`resolve_world_block_id`、`resolve_world_arg_id`、`_world_prefab_id_map` 使用 `list_prefabs` + global Lua `ModPackEditorMgr:GetInstancePtr():GetAllocatedId(uuid)`；**owid 默认优先 `UGCGetInst("UGCMgr"):GetCurOwid()`**，取不到才回退 config 默认（修复 config 指向旧世界导致映射错 prefab 的坑）；名字先精确后唯一子串，多候选返回 `ambiguous_prefab` + candidates。
+   - 新命令 `world id-map [--owid]`；`world get --with-uuid`（每块附加 `uuid/prefab_name/is_custom_prefab` 与 `id_map`）。
+   - `world set/fill` 的 `id` 从 `type=int` 改为 `str`，先 `resolve_world_arg_id`；minidive `md.apply` 抛 `Unknown block ID` 时自动走受控自定义写入 `_world_custom_lua_write`（global Lua 逐格校验 expected_id/data → `CurWorld:setBlockAll(x,y,z,id,data)`，写入后 `world_block_probe` / `md.read` 回读验证，返回 `via:"mwce_custom_lua"`、`status:"storage_verified"`）。
+   - 自定义 journal 存 `%LOCALAPPDATA%\MWCE\world_ops\<op>.json`（`MWCE_WORLD_OPS_DIR` 可覆盖），`engine:"mwce_custom"`；`world restore --op` 优先识别自定义 journal → `_world_custom_restore`（逐格比对当前值：符合 target 或 before 则写回 before，被第三方改动返回 `status:"conflict"` + `conflicts[]`，不覆盖）。
+   - 就绪探测（只读）：`冰封末日mod` OWID `83478407011239` 中 `getBlockID(-688,64,663)=400003`（加热台 `r0_7720872644254096295_9658`）、`(-687,64,664)=0`；`GetAllocatedId("r0_7720874452435327911_9729")=400004`（热量工作台）。**未执行写入/恢复**。
+3. **vdesk 捕获态左键防护**（`cmd_world_click_block` / `cmd_play`）：
+   - `--button` 默认改为 `None`（auto）：`session_info()["vdesk"]` 为真 → 默认 right；Console → left；输出 `button_defaulted/button_safe/vdesk/game_session`。
+   - vdesk + 显式 `--button left` 且未 `--allow-vdesk-left` → `stage:"vdesk-left-refused"`, `clicked:false`, `vdesk_left_click_unreliable:true` + hint；`--allow-vdesk-left` 放行并写 `warning`；`--safe` + left → `stage:"safe-left-refused"`。
+   - 点击前 `world_block_probe` 记 `target_before`；点击后等待补足 ≥1s 再 probe 记 `target_after`，pre_id 非 0 且 post_id==0 → `ok:false, stage:"block_broken", block_broken:true` + 恢复 hint；`--shot [TAG]` 各出口嵌入 `shot`（`_mwctl_snap_json` → `_play_shot_payload`）。
+   - `aim_to_block --move-to` 落点脚下方块探测写入 `landing_foot_block_id/landing_foot_block_coords` 及 `move_to.landed_foot_block_id/landed_foot_block_coords`。
+4. **日志 200 条满缓冲**：`_LOG_BUFFER_LIMIT=200`，`_log_buffer_state` 统计 `total_groups/total_messages/buffer_full/truncated`；`cmd_logs` 返回 buffer 字段，满时 `_append_hint` 提示 `modgen logs --clear`；`--clear` 额外返回 `cleared_count/cleared_groups/entries_are_before_clear/clear_note`；`_cmd_logs_watch` 初始/等待中满缓冲无新日志 → `{ok:false, error_kind:"log_buffer_full"}` + hint。parser `--tail` 增加 `--limit` 别名。
+5. **play 字段语义**：开始前 `get_state` 记 `state_initial/was_playing_before_deploy/already_playing`；`deploy_entered_playtest`、`entered_playtest`（部署或点击 runModel 触发进试玩）、`state_before_play_phase`、`already_playing_after_deploy`；`--fresh-ui` 加入 parser 作为默认 no-op 别名；`--button` 默认 None、新增 `--safe/--allow-vdesk-left`；`cmd_play` 中 `--shot` 仍走 `_play_shot_payload` 结构化。
+6. **testenv 新命令 + testmod.lua 1.8.0**：`cmd_testenv` 按 `ping` 基线备份 → `sky/time/weather/moblock` → 复核 `ping` 执行；未部署 `mwtest` 返回 `error_kind:"mwtest_not_deployed"` + 部署 hint（不自动添加组件）；`--restore` 按备份还原（`moblock off` 若曾锁、`tp`、`time`、`weather`）；`--dry-run` 只输出计划聊天文本；备份 `%LOCALAPPDATA%\MWCE\logs\testenv_last.json`（`MWCE_TESTENV_BACKUP` 覆盖），`original` 保留首次基线直到 restore。`modgen/testmod.lua` 的 `build_sky(size,alt,blocktok)` 支持 `auto/grass=100/brown=101/数字 id`，返回 `block_src=`，BOOT 版本升 `1.8.0`。
+7. **其他**：`cmd_shot` 支持 `--tag/--name`（`_mwctl_snap_json` + `_play_shot_payload`，via `mwctl_snap`）；`hide_all_ui_views` 返回 `scope/items[{uiid,name,record,source:"current_map"}]/leftover_test_uiids/source_note`；`session_info` 增加 `game_session` 且顶层输出注入；`scripts/mwctl.py` 的 `session_status` 返回 `game_session`，`info` 用 `runlog.status_info` 的 hint 元数据（只认当前轮，带 `hint_round_id/hint_ts`）；`tools/runlog.py` `new_round` 归档上一轮 `user_hint.txt` 到 `user_hint.last.txt` 并清理，`status_info` 增加 `hint_round_id/hint_ts/hint_source/hint_current/hint_stale_ignored`，兜底文件仅当 mtime ≥ 本轮开始才认；`format_status` 输出 `user_hint (round=..., ts=...)`。
+8. **文档**：`SKILL.md` 标题升 v1.8、v1.8.0 变更块、§0.5 安装包名 1.8.0、命令速查补 `--limit`/`--fresh-ui`/`--safe`/`--allow-vdesk-left`/`--with-uuid`/`world id-map`/`shot --tag`/`testenv`/play 字段语义/自定义方块写入与 journal、`game_session`、user_hint 轮次语义；**§6 红线、§G、§I 开头加入强制高空测试环境条款**；§7 索引补 ㉚/㉛。`README.md` 升 1.8.0 并加 ㉛ 记录；版本号同步 `installer/build.ps1`、`installer/mwce.iss`、`tools/runlog.py`、`tools/vdesk_viewer.ps1`。
+9. **离线单测**：新增 `tests/test_feedback_18.py`（21 项，mock Bridge/md/mwctl/chat）：`new_op_id`、world probe、prefab 映射（当前世界 owid 优先/UUID/名字/子串/歧义）、自定义 journal 写/还原/冲突、`world set` Unknown 回退自定义写入 + 按名字解析、`world get --with-uuid`、`world restore` custom journal、click-block（vdesk 默认 right/左键拒绝/--safe/--allow + block_broken/--shot 嵌入）、logs 满缓冲/--clear 计数/grep hint/watch 满缓冲、hide_all_ui_views 来源、play 字段语义（已试玩 + --script 部署触发）、`shot --tag`、`testenv`（dry-run/缺少 mwtest/正常执行+restore）、testmod.lua、parser 新参数、runlog 跨轮 hint 清理、mwctl `game_session`、非连接异常结构化、SKILL/README/NOTES 条款。连同旧单测 `test_chat_contract`/`test_feedback_15`/`test_followup_16`/`test_modgen_logfilter`/`test_runlog`/`test_feedback_17` 全过。
+
+### 待实机复核（本轮未做，勿当成已验证）
+- `world id-map` / `world get --with-uuid` 在 `冰封末日mod` 现场只读复核（本轮只做过单独 Lua/list_prefabs 探测，未走完整 CLI）。
+- `world set (-687,64,664) 热量工作台` + `world restore` 真实写入（用户现场世界有风险，未擅自执行；建议先在 `modgen_test` 或新测试高空平台验证，再决定是否恢复该格）。
+- `world click-block` vdesk 自动右键 / `block_broken` 检测 / `--shot`，以及 `testenv` 真实 ping/sky/restore 链路运行。
+- 安装包构建、覆盖安装与安装版哈希/SHA256（见交付消息）。
+
+
