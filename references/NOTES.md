@@ -2183,6 +2183,8 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 哈希核对：仓库 vs 安装版 15 个关键文件（SKILL/README/NOTES/lua-api/ugc_surface×2/modgen.py/testmod.lua/test_params.lua/env_presets.py+2json/runlog.py/vdesk_viewer.ps1/mwctl.py）SHA256 全部一致（diff_count=0）；user_skills 副本同步 6 文件（SKILL.md / NOTES.md / lua-api.md / ugc_surface txt+json / mwctl.py）哈希一致。
 - 安装版离线冒烟：`workbench list` 正常；`workbench run click_block --dry-run --test-param fuelNeed=1` 输出 `steps` 含 `op:test_param, cmd:mwp, chat:"mwp e set fuelNeed nb"` 与 `relaxed_notice`；`testparams set fuelNeed 1 --dry-run` → `mwp fhgij set fuelNeed nb`；`testparams list --seq 1234 --dry-run` 接受 `--seq` 并输出 `mwp bcde list`。
 
+- git：功能提交 `c405a32`（v1.9.1 审计修补）已推 `origin/main`（本机直连超时，临时 `git -c http.curloptResolve="github.com:443:140.82.114.4" push origin main` 成功）；本 NOTES 补记提交见后续 docs 提交。
+
 ### 未做的真机项（照旧，需游戏注入后单独验证）
 - `workbench up/run/down` 真实链路（mwtest 1.9.1 未部署；涉及向当前世界写高空平台/方块，未获授权）；
 - `modgen testparams` 与被测脚本内嵌 `test_params.lua` 的真实聊天往返（`TP:attach` 真机未测）；
