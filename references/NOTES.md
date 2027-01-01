@@ -2113,6 +2113,6 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - `world id-map` / `world get --with-uuid` 在 `冰封末日mod` 现场只读复核（本轮只做过单独 Lua/list_prefabs 探测，未走完整 CLI）。
 - `world set (-687,64,664) 热量工作台` + `world restore` 真实写入（用户现场世界有风险，未擅自执行；建议先在 `modgen_test` 或新测试高空平台验证，再决定是否恢复该格）。
 - `world click-block` vdesk 自动右键 / `block_broken` 检测 / `--shot`，以及 `testenv` 真实 ping/sky/restore 链路运行。
-- 安装包构建、覆盖安装与安装版哈希/SHA256（见交付消息）。
+- 装包与安装（已完成）：`installer\build.ps1 -Version 1.8.0` 编译成功 → `dist\MWCE-Setup-1.8.0.exe`（3,261,609 字节，SHA256 `03274AE5D0FD84D14DB236571D405BC89B79911DD013227715C53DAE26A648E2`）；静默覆盖安装 exit 0；`SKILL.md / README.md / references\NOTES.md / modgen\modgen.py / modgen\testmod.lua / scripts\mwctl.py / tools\runlog.py / tools\vdesk_viewer.ps1` 仓库与安装版 SHA256 全部一致；`config.local.json` 保留；用户 skill 副本（`SKILL.md / references\NOTES.md / scripts\mwctl.py`）已同步并哈希一致。安装版 `modgen testenv --dry-run` / `mwctl --help` 冒烟通过。git 提交 `006973c` 已推 `origin/main`。
 
 
