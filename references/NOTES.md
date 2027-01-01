@@ -2115,4 +2115,46 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - `world click-block` vdesk 自动右键 / `block_broken` 检测 / `--shot`，以及 `testenv` 真实 ping/sky/restore 链路运行。
 - 装包与安装（已完成）：`installer\build.ps1 -Version 1.8.0` 编译成功 → `dist\MWCE-Setup-1.8.0.exe`（3,261,609 字节，SHA256 `03274AE5D0FD84D14DB236571D405BC89B79911DD013227715C53DAE26A648E2`）；静默覆盖安装 exit 0；`SKILL.md / README.md / references\NOTES.md / modgen\modgen.py / modgen\testmod.lua / scripts\mwctl.py / tools\runlog.py / tools\vdesk_viewer.ps1` 仓库与安装版 SHA256 全部一致；`config.local.json` 保留；用户 skill 副本（`SKILL.md / references\NOTES.md / scripts\mwctl.py`）已同步并哈希一致。安装版 `modgen testenv --dry-run` / `mwctl --help` 冒烟通过。git 提交 `006973c` 已推 `origin/main`。
 
+---
+
+## ㉜ 1.9.0 · 2027-01-01 · 工作日 backlog 落地（声明式测试工位 / TEST_PARAMS 条件降级 / testmod 调试控制台 / UGC 全量 API 归档）
+
+> 来源：2026-12-29~30 工作日夜间讨论的 1.4.0 设计主体（原待办清单：环境预设 + TEST_PARAMS 降级/报告 + testmod 从种子扩成调试控制台 + 12/29 全量 UGC API 扫描归档）。本轮只做 MWCE 工作日 backlog，不碰《冰封末日》世界与周末项。实施以离线单测 mock 为主 + 一次只读真机 API 扫描；**未部署 mwtest、未写入任何世界、未真机跑 workbench/testparams 链路**。
+
+### 代码改动
+1. **声明式测试工位预设 `tools/env_presets.py` + `tools/env_presets/*.json`**：
+   - `tools/env_presets/click_block.json`：`kind=click`、`target_offset=[0,-1,2]`、`suggested_expect_log=["[MWTEST] EV PlayerClickBlock"]`；参数 `block`(int, 默认100) / `fill`(0~16, 默认0) / `ground`(str, 默认 grass) / `size`(3~15, 默认7) / `alt`(20~250, 默认150，目标平台**绝对 y**，即 `center=[floor(x), alt, floor(z)]` 的 top) / `time`(optional_int) / `weather`(optional_int 1~6) / `moblock`(bool 默认 true) / `ui`(str 默认空)。
+   - `tools/env_presets/empty_sky.json`：`kind=sky`，无 target/block/ui/fill；含 ground/size/alt/time/weather/moblock。
+   - API：`list_presets()`、`get_preset(name)`、`parse_param_pairs(pairs)`、`parse_test_params(pairs)`、`resolve_preset(name, overrides)` → `(preset, resolved_params)`、`build_plan(preset, params, center=None, test_params=None)` → `{steps:[{op,cmd,args,note}], layout:{...}, relaxed_params:[...]}`、`plan_preview(...)`、`default_view(preset)`；`PresetError` 校验未知参数/类型/范围/非法预设名/未知 TEST_PARAM。
+   - 步骤顺序：`sky` → 每个 `place`（fill 时目标 x+1…）→ `time?` → `weather?` → `moblock?` → `ui_open?` → 非零 `stand_offset` 时 `tp` → 每个 `test_param`（`cmd:"param", args:["set",k,v]`）。`dry-run` 坐标用 `<cx+0>/<top-1>/<cz+2>` 占位，占位步骤不含 `chat` 字段。
+2. **`modgen workbench`（`modgen/modgen.py`，插在 `cmd_testenv` 之后、`cmd_delete` 之前）**：
+   - CLI：`workbench list | show <preset> | up <preset> | run <preset> | down`；参数 `--param K=V`（可多次）、`--test-param KEY=VALUE`（可多次）、`--timeout 8`、`--dry-run`、`--keep`、`--expect-log SUBSTR`（可多次）、`--button left|right`、`--safe`、`--allow-vdesk-left`、`--shot [TAG]`（const `workbench_run`）、`--rounds 8`、`--deg-per-px 0.165`、`--steps 8`、`--max-step 160`、`--settle 0.35`、`--wait 0.8`、`--no-ensure-play`。
+   - `list/show/dry-run` 在 `main()` 的离线分支直接跑（不连 mwrc）；其余走 11460 bridge。退出码列表末尾加入 `"workbench", "testparams"`。
+   - 备份：`%LOCALAPPDATA%\MWCE\logs\workbench_last.json`（`MWCE_WORKBENCH_BACKUP` 覆盖），与 testenv 备份独立。
+   - `up`：先 `list_components` 检查 `mwtest`（缺则 `error_kind:"mwtest_not_deployed"` + 部署 hint，不自动添加）→ `_chat_send_words ping` 记基线 → `center x=floor(pos.x), z=floor(pos.z), top=params.alt` → 逐步执行（`ui_open` 走 `open_ui_view`；`sky` 检查 `placed!=0`；`place` 回读 `data.now == block`）→ 末尾 `ping`；备份含 `original/baseline/preset/params/layout/placed/moblock_locked/test_params/changed/ui_opened`；上一轮未 restore 时保留旧 `original` 并合并旧 test_params。
+   - `down`：撤 `moblock off`（若曾锁）→ 原位置 `tp` → `time` → `weather` → `param clear`（总是）→ `ping`；写 `restored_at`、`moblock_locked=false`、`last_restore`；二次 `down` 返回 `already_restored`；`leftover_platform` 记录会留下的高空平台/目标方块。
+   - `run`：`up` 成功后，有 target 且未设 ui 且未 `--no-ensure-play` 先 `mwctl ensure-play --quiet` → 构造 `argparse.Namespace` 调 `cmd_world_click_block`（复用瞄准/点方块/`--expect-log`/左键防护/`block_broken`/`--shot`）→ 合并 `shot`；无 target 且 `--shot` 时走 `_mwctl_snap_json` + `_play_shot_payload`；默认调 `down` 还原（`--keep` 跳过并返回 `down:{"skipped":True}`）；`ok = up.ok and core_ok and down_ok`，失败从 click/down 取 `error_kind/error/hint`。
+3. **`TEST_PARAMS` 条件降级（`modgen testparams` + `modgen/test_params.lua`）**：
+   - `modgen testparams set <key> <value> | list | clear [key]`，`--timeout 8`、`--dry-run`（离线）；`dry-run` 发聊天编码 `mwp <alpha_seq> set key n<alpha_value>`（数值前缀 `n`，如 `15→nbf`、`1.5→nblf`；clear/list 无值；键/值不能含空白）。
+   - 实际执行 `send_chat_text(chat)` 后轮询 `read_debug_log(limit=500)` 等 marker `[TEST] RSP <enc_seq> `，解析 `OK` 后 `k=v` 入 `data`；无回执 → `testparams_no_response` + hint（提示内嵌 test_params.lua / `TP:attach`）；`ERR` → `testparams_err`。`--seq` 代码支持（测试用 Namespace 传），parser 未单独暴露。
+   - `modgen/test_params.lua`：`MWCE_TestParams(defaults)` 返回 TP；`TP:get(key)`（defaults 覆盖）、`TP:set(key,value)`（未知 key 返回 `nil,"unknown_key"`）、`TP:clear(key?)`、`TP:overrides_text()`、`TP:handle_chat(raw)`（解析 `mwp` set/list/clear，打印 `[TEST] 放宽: k old->new` / `[TEST] 恢复默认:` / `[TEST] RSP <seq> OK ...`）、`TP:attach(script)`（注册 `PlayerInputContent`，打印 `[TEST] READY test_params attached`）；数值 token `^n[a-l]+$` 解码，`true/false` 转 bool，普通数字也接受。
+4. **`modgen/testmod.lua` 升 1.9.0（完整调试控制台）**：保留原 `ping/time/weather/moblock/tp/sky/echo`；新增 `block x y z`（`id=~.. pos=~x,y,z`）、`place bid x y z`（pcall `Block:PlaceBlock(bid,x,y,z)` 后回读，返回 `ok=.. was=~.. now=~.. pos=~.. [err=..]`）、`fill bid x1 y1 z1 x2 y2 z2`（闭区间，体积上限 512，超限 ERR `too_large_<n>_max_512`，返回 placed/failed/total）、`param set k v | get k | list | clear`（`testParams` 表，数值 `~` 编码，list 返回 count + keys，clear 返回 cleared）；BOOT `version=1.9.0`，header/meta 同步。
+5. **UGC 全量 API 只读扫描归档**：用带 mcp 的 venv 跑 `scripts\probe_ugc_surface.py --out references\ugc_surface_20270101`（游戏/mwrc 当时在线，`exec_lua(mode=ugc)` 只读枚举 21 个命名空间），归档 `references\ugc_surface_20270101.txt` / `.json`（json 含 `ts/url/namespaces` 21 个文本块，`Player` 含 `#COUNT\tPlayer\t99`，`TriggerEvent` 含 `#COUNT\tTriggerEvent\t262`）。计数与 2026-12-29 原结果完全一致：`_G 1 / Player 99 / Actor 91 / World 86 / Block 44 / Backpack 44 / CustomUI 68 / GameObject 9 / Mini 52 / ObjType 21 / RoleAttr 31 / TriggerEvent 262 / KeyCode 47 / Item 46`；`Event/Scene/Camera/UI/Math/Vec3/Vec2` 为 nil。`references\lua-api.md` 追加 `## 9. 全量 UGC API 沙箱扫描`（计数表 + nil 列表 + 复现命令 + 归档指针）。
+6. **离线单测**：新增 `tests\test_workday_19.py`（15 项：env_presets 校验/解析/计划、workbench list/show/dry-run/up/down/run mock 闭环、TEST_PARAMS 编解码与无回执错误、testmod.lua 新命令/版本、UGC 归档与 lua-api §9、文档条款）；旧 `tests\test_feedback_18.py` 版本断言升 1.9.0。调试中修：`_chat_send_words` 返回 dict 而非 tuple（4 处解包改 `r = await ...; ok = bool(r.get("ok"))`）；`test_workbench_up_ui_open` 用例改 `test_param=None` 以匹配 `steps[-1]` 为 `ui_open` 的断言。
+7. **文档与版本**：`SKILL.md` 升 v1.9.0（顶部 v1.9.0 块、命令速查 `workbench`/`testparams`/testmod 新命令、§G/§I 测试体系说明、§7 索引补 ㉜ 与 lua-api §9）；`README.md` 升 1.9.0 并加 ㉜ 记录；`installer/build.ps1` 默认 `-Version 1.9.0`、`installer/mwce.iss` `MyAppVersion "1.9.0"`、`tools/runlog.py` `MWCE_VER="1.9.0"`、`tools/vdesk_viewer.ps1` v1.9.0。
+
+### 待实机复核（本轮未做，勿当成已验证）
+- `modgen workbench up/run/down` 真实链路（依赖 `mwtest` 1.9.0 已部署；会在当前世界按预设造高空平台/目标方块并 `down` 还原/记录 `leftover_platform`）——未部署、未执行。
+- `modgen testparams set/list/clear` 真实聊天+日志往返（`test_params.lua` 尚未嵌入任何脚本，`TP:attach(script)` 真机未测）。
+- `testmod.lua` 1.9.0 的 `block/place/fill/param` 真实执行（离线 mock 只验代码与哈希/版本）。
+- 1.8.0 遗留真机项（`world id-map/get --with-uuid` CLI、`world set/restore` 自定义方块、`world click-block` vdesk 自动右键/`block_broken`/`--shot`、`testenv` 真实链路）本轮照旧未做。
+
+### 1.9.0 构建与安装（2027-01-01 已完成）
+- 构建：`installer\build.ps1 -Version 1.9.0` → `dist\MWCE-Setup-1.9.0.exe`（3,292,788 字节，SHA256 `3CD7D8124C2544DDA3155966CF75B9D78E4D6055F99F1966B515427C35D78593`）；stage 中包含新增 `tools\env_presets.py`、`tools\env_presets\click_block.json`、`tools\env_presets\empty_sky.json`、`modgen\test_params.lua`、`references\ugc_surface_20270101.txt/.json`。
+- 安装前发现 1.8.0 覆盖安装时旧 mwrc.exe 占用 venv 导致 pip `WinError 32` 半卸载（`mwrc-console` 缺失、`~wrc_console-2.0.1.dist-info` 残留、`install_result.txt` 有 venv 依赖验证失败 WARN）→ 结束旧 `mwrc.exe`(pid 1556)/`python.exe`(pid 980) 释放文件锁后静默安装 1.9.0（`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\Users\Roy\AppData\Local\Programs\MWCE"`）exit 0；安装日志 `pip` 成功重装 `miniworld-mcp-3.2.0` + `mwrc-console-2.0.1`、`venv 依赖验证通过（ok 3.2.0 2.0.1）`，并删除残留 `~wrc_console-2.0.1.dist-info`。
+- 安装后核对：`SKILL.md / README.md / references\NOTES.md / references\lua-api.md / references\ugc_surface_20270101.txt/.json / modgen\modgen.py / modgen\testmod.lua / modgen\test_params.lua / tools\env_presets.py / tools\env_presets\*.json / tools\runlog.py / tools\vdesk_viewer.ps1 / scripts\mwctl.py` 共 15 个文件仓库与安装版 SHA256 全部一致；`config.local.json` 保留（owid 沿用 `83478407011239`）。
+- 安装版离线冒烟：`modgen workbench list` / `show click_block` / `run click_block --dry-run` / `testparams set fuelNeed 1 --dry-run` 均正常输出 JSON（dry-run 5 步、`relaxed_notice`、聊天编码 `mwp ibcbc set fuelNeed nb`）。
+- 现场：升级前 minigameapp PID 15380 在线；停旧 mwrc 装机后游戏进程已退出（新 mwrc 未保持运行），后续真机测试需重新启动游戏并跑 `mwrc\start.ps1` 注入。
+- 用户 skill 副本（`.user_skills\miniworld-ce`）已同步 `SKILL.md / references\NOTES.md / references\lua-api.md / references\ugc_surface_20270101.txt/.json / scripts\mwctl.py` 并校验哈希。
+
 

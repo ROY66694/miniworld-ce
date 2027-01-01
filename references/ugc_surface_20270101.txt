@@ -1,0 +1,1075 @@
+# probe_ugc_surface @ 20270101_203611
+# url: http://127.0.0.1:11460/mcp
+# 格式: 命名空间<TAB>名字<TAB>类型（. 静态/对象自身键，@ 元表 __index 方法；#COUNT/#MISSING/#TRUNCATED/#ERR 为标记）
+
+## _G
+_G	_G	table
+#COUNT	_G	1
+{
+  "returns": [
+    "_G\t_G\ttable\n#COUNT\t_G\t1"
+  ]
+}
+
+## Player
+Player	SetSkillCD	function
+Player	GetScreenSpacePosV2	function
+Player	ChangPlayerMoveType	function
+Player	AddMagazine	function
+Player	GetVisibleRange	function
+Player	SetVisibleRange	function
+Player	SetCameraShake	function
+Player	OpenActView	function
+Player	SetMobileVibrate	function
+Player	GetSkinSeatInfos	function
+Player	GetMiniCurrency	function
+Player	OpenFriendChatPage	function
+Player	ClearMotion	function
+Player	SetSettingAbility	function
+Player	OpenMiniShopPage	function
+Player	RemovePlayer	function
+Player	OpenMiniShopWarehousePage	function
+Player	GetHorseRealID	function
+Player	GetPersonInfo	function
+Player	GetBlockAtlasInfo	function
+Player	EnterGunState	function
+Player	LevelGunState	function
+Player	KickPlayer	function
+Player	SetCrawl	function
+Player	SetCameraMountObj	function
+Player	SetCameraMountPos	function
+Player	SetCameraPosTransformBy	function
+Player	GetAimPos	function
+Player	ReviveToPos	function
+Player	HasFriend	function
+Player	OpenDevGoodsBuyDialog	function
+Player	GetRentCloudServerOwner	function
+Player	RotateCameraToActor	function
+Player	GetScreenSpacePos	function
+Player	RotateMainModel	function
+Player	SetCameraFovTransformBy	function
+Player	OpenMiniShopItemPage	function
+Player	SetSettingEnable	function
+Player	GetSkinlist	function
+Player	GetClientInfo	function
+Player	SetCameraFovTransformTo	function
+Player	RotateCamera	function
+Player	SetShotcutIndex	function
+Player	OpenUIView	function
+Player	GetFirstInviter	function
+Player	OpenBoxByPos	function
+Player	GetCurToolID	function
+Player	GetHostUin	function
+Player	SetCameraPosTransformTo	function
+Player	SetCameraRotTransformTo	function
+Player	CheckActionAttrState	function
+Player	IsEquipByResID	function
+Player	IsHandWeaponSpellEnhancementActive	function
+Player	SetCameraRotTransformBy	function
+Player	StandReportEvent	function
+Player	GetPlayerCostStatic	function
+Player	GetMiniVipLevel	function
+Player	HideUIView	function
+Player	OpenShopTryOnView	function
+Player	OpenShopSkinBuyDialog	function
+Player	MountActor	function
+Player	GetNickname	function
+Player	NotifyGameInfo2Self	function
+Player	ShakeCamera	function
+Player	StopShakeCamera	function
+Player	SetCameraAttrState	function
+Player	SetCameraRotMode	function
+Player	ResetCameraAttr	function
+Player	ItemSkillCDEnter	function
+Player	ItemSkillCDDone	function
+Player	SetGameResults	function
+Player	SetGameWin	function
+Player	SetRevivePoint	function
+Player	UseItem	function
+Player	ForceOpenBoxUI	function
+Player	GetFriendList	function
+Player	ChangeViewMode	function
+Player	OpenShopGiveGiftView	function
+Player	PauseMusic	function
+Player	GetCurShotcut	function
+Player	GetShotcutIndex	function
+Player	SetItemAttAction	function
+Player	SendFriendApply	function
+Player	PlayAdvertising	function
+Player	OpenInnerView	function
+Player	HasHandheldGun	function
+Player	GunGetMagazine	function
+Player	ChangeViewModeForMod	function
+Player	SetGunActionState	function
+Player	GetAimDir	function
+Player	GetViewMode	function
+Player	PlayMusic	function
+Player	StopMusic	function
+Player	OpenDevGoodsBuyDetailedDialog	function
+Player	OpenDevStore	function
+Player	OpenDevStoreTab	function
+Player	OpenDevGoodsPage	function
+Player	GetRevivePoint	function
+Player	GetRayOriginPos	function
+#COUNT	Player	99
+{
+  "returns": [
+    "Player\tSetSkillCD\tfunction\nPlayer\tGetScreenSpacePosV2\tfunction\nPlayer\tChangPlayerMoveType\tfunction\nPlayer\tAddMagazine\tfunction\nPlayer\tGetVisibleRange\tfunction\nPlayer\tSetVisibleRange\tfunction\nPlayer\tSetCameraShake\tfunction\nPlayer\tOpenActView\tfunction\nPlayer\tSetMobileVibrate\tfunction\nPlayer\tGetSkinSeatInfos\tfunction\nPlayer\tGetMiniCurrency\tfunction\nPlayer\tOpenFriendChatPage\tfunction\nPlayer\tClearMotion\tfunction\nPlayer\tSetSettingAbility\tfunction\nPlayer\tOpenMiniShopPage\tfunction\nPlayer\tRemovePlayer\tfunction\nPlayer\tOpenMiniShopWarehousePage\tfunction\nPlayer\tGetHorseRealID\tfunction\nPlayer\tGetPersonInfo\tfunction\nPlayer\tGetBlockAtlasInfo\tfunction\nPlayer\tEnterGunState\tfunction\nPlayer\tLevelGunState\tfunction\nPlayer\tKickPlayer\tfunction\nPlayer\tSetCrawl\tfunction\nPlayer\tSetCameraMountObj\tfunction\nPlayer\tSetCameraMountPos\tfunction\nPlayer\tSetCameraPosTransformBy\tfunction\nPlayer\tGetAimPos\tfunction\nPlayer\tReviveToPos\tfunction\nPlayer\tHasFriend\tfunction\nPlayer\tOpenDevGoodsBuyDialog\tfunction\nPlayer\tGetRentCloudServerOwner\tfunction\nPlayer\tRotateCameraToActor\tfunction\nPlayer\tGetScreenSpacePos\tfunction\nPlayer\tRotateMainModel\tfunction\nPlayer\tSetCameraFovTransformBy\tfunction\nPlayer\tOpenMiniShopItemPage\tfunction\nPlayer\tSetSettingEnable\tfunction\nPlayer\tGetSkinlist\tfunction\nPlayer\tGetClientInfo\tfunction\nPlayer\tSetCameraFovTransformTo\tfunction\nPlayer\tRotateCamera\tfunction\nPlayer\tSetShotcutIndex\tfunction\nPlayer\tOpenUIView\tfunction\nPlayer\tGetFirstInviter\tfunction\nPlayer\tOpenBoxByPos\tfunction\nPlayer\tGetCurToolID\tfunction\nPlayer\tGetHostUin\tfunction\nPlayer\tSetCameraPosTransformTo\tfunction\nPlayer\tSetCameraRotTransformTo\tfunction\nPlayer\tCheckActionAttrState\tfunction\nPlayer\tIsEquipByResID\tfunction\nPlayer\tIsHandWeaponSpellEnhancementActive\tfunction\nPlayer\tSetCameraRotTransformBy\tfunction\nPlayer\tStandReportEvent\tfunction\nPlayer\tGetPlayerCostStatic\tfunction\nPlayer\tGetMiniVipLevel\tfunction\nPlayer\tHideUIView\tfunction\nPlayer\tOpenShopTryOnView\tfunction\nPlayer\tOpenShopSkinBuyDialog\tfunction\nPlayer\tMountActor\tfunction\nPlayer\tGetNickname\tfunction\nPlayer\tNotifyGameInfo2Self\tfunction\nPlayer\tShakeCamera\tfunction\nPlayer\tStopShakeCamera\tfunction\nPlayer\tSetCameraAttrState\tfunction\nPlayer\tSetCameraRotMode\tfunction\nPlayer\tResetCameraAttr\tfunction\nPlayer\tItemSkillCDEnter\tfunction\nPlayer\tItemSkillCDDone\tfunction\nPlayer\tSetGameResults\tfunction\nPlayer\tSetGameWin\tfunction\nPlayer\tSetRevivePoint\tfunction\nPlayer\tUseItem\tfunction\nPlayer\tForceOpenBoxUI\tfunction\nPlayer\tGetFriendList\tfunction\nPlayer\tChangeViewMode\tfunction\nPlayer\tOpenShopGiveGiftView\tfunction\nPlayer\tPauseMusic\tfunction\nPlayer\tGetCurShotcut\tfunction\nPlayer\tGetShotcutIndex\tfunction\nPlayer\tSetItemAttAction\tfunction\nPlayer\tSendFriendApply\tfunction\nPlayer\tPlayAdvertising\tfunction\nPlayer\tOpenInnerView\tfunction\nPlayer\tHasHandheldGun\tfunction\nPlayer\tGunGetMagazine\tfunction\nPlayer\tChangeViewModeForMod\tfunction\nPlayer\tSetGunActionState\tfunction\nPlayer\tGetAimDir\tfunction\nPlayer\tGetViewMode\tfunction\nPlayer\tPlayMusic\tfunction\nPlayer\tStopMusic\tfunction\nPlayer\tOpenDevGoodsBuyDetailedDialog\tfunction\nPlayer\tOpenDevStore\tfunction\nPlayer\tOpenDevStoreTab\tfunction\nPlayer\tOpenDevGoodsPage\tfunction\nPlayer\tGetRevivePoint\tfunction\nPlayer\tGetRayOriginPos\tfunction\n#COUNT\tPlayer\t99"
+  ]
+}
+
+## Actor
+Actor	StopSoundEffectById	function
+Actor	GetActorDir	function
+Actor	GetFaceYaw	function
+Actor	GetActorFacade	function
+Actor	ChangeCustomModel	function
+Actor	ActorHurt	function
+Actor	GetTeam	function
+Actor	GetItemId	function
+Actor	SetFacePitch	function
+Actor	GetFacePitch	function
+Actor	TryMoveToActor	function
+Actor	EmitByShooter	function
+Actor	EmitByShooterTarget	function
+Actor	EmitByShooterTargetPos	function
+Actor	SetFaceDirection	function
+Actor	GetActorMovementMode	function
+Actor	DisMountActor	function
+Actor	SetMountActorAttr	function
+Actor	PickupActor	function
+Actor	TryPickupActorForward	function
+Actor	DropActor	function
+Actor	EscapePickup	function
+Actor	WhitList_StopSkill	function
+Actor	AddHp	function
+Actor	GetFaceDirection	function
+Actor	PlayBodyEffectById	function
+Actor	PlayBodyParticleById	function
+Actor	GetObjType	function
+Actor	RandomFacadeID	function
+Actor	SetAttr	function
+Actor	GetBoundSzie	function
+Actor	GetEyeHeight	function
+Actor	IsExist	function
+Actor	ClearActorWithId	function
+Actor	GetDropItemNum	function
+Actor	SetImmuneType	function
+Actor	KillSelf	function
+Actor	ChangActorMoveType	function
+Actor	SetFaceYaw	function
+Actor	PlayAnim	function
+Actor	FindNearestBlock	function
+Actor	GetAttr	function
+Actor	RecoverinitialModel	function
+Actor	TriggerSkillCall	function
+Actor	GetCmpBaseState	function
+Actor	SetActorPermissions	function
+Actor	GetActorPermissions	function
+Actor	SetActionAttrState	function
+Actor	SetNickName	function
+Actor	SetPosition	function
+Actor	ShowNickName	function
+Actor	SetTeam	function
+Actor	PlaySoundEffectById	function
+Actor	PauseSoundEffectById	function
+Actor	SetBodyEffectScale	function
+Actor	SetBodyParticleTransform	function
+Actor	StopBodyEffectById	function
+Actor	GetTags	function
+Actor	TryMoveToPos	function
+Actor	IsPlayer	function
+Actor	MountActor	function
+Actor	GetMotion	function
+Actor	GetNickName	function
+Actor	PlayHandAnim	function
+Actor	PlayAnimByObj	function
+Actor	GetPosition	function
+Actor	GetDefID	function
+Actor	GetRidingActorObjId	function
+Actor	GetActionAttrState	function
+Actor	AppendSpeed	function
+Actor	GetMaxHP	function
+Actor	RotateFaceToActor	function
+Actor	GetCurMapId	function
+Actor	GetObjWorldId	function
+Actor	GetDropItemInstanceId	function
+Actor	HasActor	function
+Actor	GetBtreeVarValue	function
+Actor	SetAblePick	function
+Actor	GetEntityFacade	function
+Actor	GetPickupObjID	function
+Actor	SetBeHurtTarget	function
+Actor	Jump	function
+Actor	PickupItem	function
+Actor	CompareMainModel	function
+Actor	SetBtreeVarValue	function
+Actor	IncreasesAttr	function
+Actor	HasTags	function
+Actor	AddTags	function
+Actor	RemoveTags	function
+Actor	ClearTags	function
+Actor	SetCmpBaseState	function
+#COUNT	Actor	91
+{
+  "returns": [
+    "Actor\tStopSoundEffectById\tfunction\nActor\tGetActorDir\tfunction\nActor\tGetFaceYaw\tfunction\nActor\tGetActorFacade\tfunction\nActor\tChangeCustomModel\tfunction\nActor\tActorHurt\tfunction\nActor\tGetTeam\tfunction\nActor\tGetItemId\tfunction\nActor\tSetFacePitch\tfunction\nActor\tGetFacePitch\tfunction\nActor\tTryMoveToActor\tfunction\nActor\tEmitByShooter\tfunction\nActor\tEmitByShooterTarget\tfunction\nActor\tEmitByShooterTargetPos\tfunction\nActor\tSetFaceDirection\tfunction\nActor\tGetActorMovementMode\tfunction\nActor\tDisMountActor\tfunction\nActor\tSetMountActorAttr\tfunction\nActor\tPickupActor\tfunction\nActor\tTryPickupActorForward\tfunction\nActor\tDropActor\tfunction\nActor\tEscapePickup\tfunction\nActor\tWhitList_StopSkill\tfunction\nActor\tAddHp\tfunction\nActor\tGetFaceDirection\tfunction\nActor\tPlayBodyEffectById\tfunction\nActor\tPlayBodyParticleById\tfunction\nActor\tGetObjType\tfunction\nActor\tRandomFacadeID\tfunction\nActor\tSetAttr\tfunction\nActor\tGetBoundSzie\tfunction\nActor\tGetEyeHeight\tfunction\nActor\tIsExist\tfunction\nActor\tClearActorWithId\tfunction\nActor\tGetDropItemNum\tfunction\nActor\tSetImmuneType\tfunction\nActor\tKillSelf\tfunction\nActor\tChangActorMoveType\tfunction\nActor\tSetFaceYaw\tfunction\nActor\tPlayAnim\tfunction\nActor\tFindNearestBlock\tfunction\nActor\tGetAttr\tfunction\nActor\tRecoverinitialModel\tfunction\nActor\tTriggerSkillCall\tfunction\nActor\tGetCmpBaseState\tfunction\nActor\tSetActorPermissions\tfunction\nActor\tGetActorPermissions\tfunction\nActor\tSetActionAttrState\tfunction\nActor\tSetNickName\tfunction\nActor\tSetPosition\tfunction\nActor\tShowNickName\tfunction\nActor\tSetTeam\tfunction\nActor\tPlaySoundEffectById\tfunction\nActor\tPauseSoundEffectById\tfunction\nActor\tSetBodyEffectScale\tfunction\nActor\tSetBodyParticleTransform\tfunction\nActor\tStopBodyEffectById\tfunction\nActor\tGetTags\tfunction\nActor\tTryMoveToPos\tfunction\nActor\tIsPlayer\tfunction\nActor\tMountActor\tfunction\nActor\tGetMotion\tfunction\nActor\tGetNickName\tfunction\nActor\tPlayHandAnim\tfunction\nActor\tPlayAnimByObj\tfunction\nActor\tGetPosition\tfunction\nActor\tGetDefID\tfunction\nActor\tGetRidingActorObjId\tfunction\nActor\tGetActionAttrState\tfunction\nActor\tAppendSpeed\tfunction\nActor\tGetMaxHP\tfunction\nActor\tRotateFaceToActor\tfunction\nActor\tGetCurMapId\tfunction\nActor\tGetObjWorldId\tfunction\nActor\tGetDropItemInstanceId\tfunction\nActor\tHasActor\tfunction\nActor\tGetBtreeVarValue\tfunction\nActor\tSetAblePick\tfunction\nActor\tGetEntityFacade\tfunction\nActor\tGetPickupObjID\tfunction\nActor\tSetBeHurtTarget\tfunction\nActor\tJump\tfunction\nActor\tPickupItem\tfunction\nActor\tCompareMainModel\tfunction\nActor\tSetBtreeVarValue\tfunction\nActor\tIncreasesAttr\tfunction\nActor\tHasTags\tfunction\nActor\tAddTags\tfunction\nActor\tRemoveTags\tfunction\nActor\tClearTags\tfunction\nActor\tSetCmpBaseState\tfunction\n#COUNT\tActor\t91"
+  ]
+}
+
+## World
+World	SetSkyBoxMaps	function
+World	SetSkyBoxFilterAnim	function
+World	SetSkyBoxAttr	function
+World	SetSkyBoxAttrWithNoTime	function
+World	SetSkyBoxSwitch	function
+World	SetSkyBoxFilter	function
+World	GetDateFromTime	function
+World	GetDirRayDetection	function
+World	GetPlayerTotal	function
+World	GetTimeFromDateString	function
+World	GetSpawnPoint	function
+World	GetRayLength	function
+World	GetDateStringFromTime	function
+World	SetSkyBoxColor	function
+World	CalcDirectionByAngle	function
+World	GetRayBlock	function
+World	CalcDirectionByYawDirection	function
+World	RandomWeatherID	function
+World	CalcDistance	function
+World	StopSoundEffectOnPos	function
+World	SpawnProjectile	function
+World	GetLocalDate	function
+World	SpawnCreature	function
+World	PlayParticleEffect	function
+World	StopParticleEffectOnPos	function
+World	StopParticleOnPos	function
+World	SetParticleEffectScale	function
+World	SetParticleTransform	function
+World	PlaySoundEffectOnPos	function
+World	GetLocalDateString	function
+World	GetServerDate	function
+World	SetSkyBoxMapsAnim	function
+World	SetSkyBoxColorAnim	function
+World	GetBiomeGroup	function
+World	GetServerDateString	function
+World	SetSpawnPoint	function
+World	DespawnActor	function
+World	PauseSoundEffectOnPos	function
+World	GetDay	function
+World	PlayParticle	function
+World	PixelMapAddMarker	function
+World	PixelMapRefreshMarker	function
+World	PixelMapDelMarker	function
+World	PixelMapAddTexture	function
+World	PixelMapRefreshTexture	function
+World	PixelMapDelTexture	function
+World	SpawnProjectileByDir	function
+World	CanMobSpawnOnPosXZ	function
+World	GetCurMapId	function
+World	CalcDirectionByPos2Pos	function
+World	SetWorldCreateMobRule	function
+World	GetWorldCreateMobRule	function
+World	SetMobSpawnDensity	function
+World	SetInnerViewEnable	function
+World	SetMidJoin	function
+World	GetGameMode	function
+World	FindCanSpawnMobPosList	function
+World	FindNearestPlayerByPos	function
+World	IsDaytime	function
+World	GetBiomeType	function
+World	FindEcosystem	function
+World	GetLightByPos	function
+World	FindNearActorListByObjType	function
+World	GetHostWorldId	function
+World	SetLightByPos	function
+World	AddGameTimes	function
+World	AddGravity	function
+World	IsChunkLoaded	function
+World	SetPlantGrowRate	function
+World	GetGravity	function
+World	SetGravity	function
+World	EmitByPositionTarget	function
+World	EmitByPositionTargetPos	function
+World	EmitByPosition	function
+World	SetChunkRectAlwaysLoaded	function
+World	GetAllPlayers	function
+World	SetGroupWeather	function
+World	GetGroupWeather	function
+World	CalcDirectionByYawAngle	function
+World	CalcDirectionByCoord	function
+World	GetHours	function
+World	RandomParticleEffectID	function
+World	RandomSoundID	function
+World	SetHours	function
+World	SetTimeVanishingSpeed	function
+World	SetSkyBoxTemplate	function
+#COUNT	World	86
+{
+  "returns": [
+    "World\tSetSkyBoxMaps\tfunction\nWorld\tSetSkyBoxFilterAnim\tfunction\nWorld\tSetSkyBoxAttr\tfunction\nWorld\tSetSkyBoxAttrWithNoTime\tfunction\nWorld\tSetSkyBoxSwitch\tfunction\nWorld\tSetSkyBoxFilter\tfunction\nWorld\tGetDateFromTime\tfunction\nWorld\tGetDirRayDetection\tfunction\nWorld\tGetPlayerTotal\tfunction\nWorld\tGetTimeFromDateString\tfunction\nWorld\tGetSpawnPoint\tfunction\nWorld\tGetRayLength\tfunction\nWorld\tGetDateStringFromTime\tfunction\nWorld\tSetSkyBoxColor\tfunction\nWorld\tCalcDirectionByAngle\tfunction\nWorld\tGetRayBlock\tfunction\nWorld\tCalcDirectionByYawDirection\tfunction\nWorld\tRandomWeatherID\tfunction\nWorld\tCalcDistance\tfunction\nWorld\tStopSoundEffectOnPos\tfunction\nWorld\tSpawnProjectile\tfunction\nWorld\tGetLocalDate\tfunction\nWorld\tSpawnCreature\tfunction\nWorld\tPlayParticleEffect\tfunction\nWorld\tStopParticleEffectOnPos\tfunction\nWorld\tStopParticleOnPos\tfunction\nWorld\tSetParticleEffectScale\tfunction\nWorld\tSetParticleTransform\tfunction\nWorld\tPlaySoundEffectOnPos\tfunction\nWorld\tGetLocalDateString\tfunction\nWorld\tGetServerDate\tfunction\nWorld\tSetSkyBoxMapsAnim\tfunction\nWorld\tSetSkyBoxColorAnim\tfunction\nWorld\tGetBiomeGroup\tfunction\nWorld\tGetServerDateString\tfunction\nWorld\tSetSpawnPoint\tfunction\nWorld\tDespawnActor\tfunction\nWorld\tPauseSoundEffectOnPos\tfunction\nWorld\tGetDay\tfunction\nWorld\tPlayParticle\tfunction\nWorld\tPixelMapAddMarker\tfunction\nWorld\tPixelMapRefreshMarker\tfunction\nWorld\tPixelMapDelMarker\tfunction\nWorld\tPixelMapAddTexture\tfunction\nWorld\tPixelMapRefreshTexture\tfunction\nWorld\tPixelMapDelTexture\tfunction\nWorld\tSpawnProjectileByDir\tfunction\nWorld\tCanMobSpawnOnPosXZ\tfunction\nWorld\tGetCurMapId\tfunction\nWorld\tCalcDirectionByPos2Pos\tfunction\nWorld\tSetWorldCreateMobRule\tfunction\nWorld\tGetWorldCreateMobRule\tfunction\nWorld\tSetMobSpawnDensity\tfunction\nWorld\tSetInnerViewEnable\tfunction\nWorld\tSetMidJoin\tfunction\nWorld\tGetGameMode\tfunction\nWorld\tFindCanSpawnMobPosList\tfunction\nWorld\tFindNearestPlayerByPos\tfunction\nWorld\tIsDaytime\tfunction\nWorld\tGetBiomeType\tfunction\nWorld\tFindEcosystem\tfunction\nWorld\tGetLightByPos\tfunction\nWorld\tFindNearActorListByObjType\tfunction\nWorld\tGetHostWorldId\tfunction\nWorld\tSetLightByPos\tfunction\nWorld\tAddGameTimes\tfunction\nWorld\tAddGravity\tfunction\nWorld\tIsChunkLoaded\tfunction\nWorld\tSetPlantGrowRate\tfunction\nWorld\tGetGravity\tfunction\nWorld\tSetGravity\tfunction\nWorld\tEmitByPositionTarget\tfunction\nWorld\tEmitByPositionTargetPos\tfunction\nWorld\tEmitByPosition\tfunction\nWorld\tSetChunkRectAlwaysLoaded\tfunction\nWorld\tGetAllPlayers\tfunction\nWorld\tSetGroupWeather\tfunction\nWorld\tGetGroupWeather\tfunction\nWorld\tCalcDirectionByYawAngle\tfunction\nWorld\tCalcDirectionByCoord\tfunction\nWorld\tGetHours\tfunction\nWorld\tRandomParticleEffectID\tfunction\nWorld\tRandomSoundID\tfunction\nWorld\tSetHours\tfunction\nWorld\tSetTimeVanishingSpeed\tfunction\nWorld\tSetSkyBoxTemplate\tfunction\n#COUNT\tWorld\t86"
+  ]
+}
+
+## Block
+Block	SetBlockColor	function
+Block	SetBlockDir	function
+Block	GetBlockDefName	function
+Block	GetBlockDefDesc	function
+Block	SetBlockAll	function
+Block	IsSolidBlock	function
+Block	IsLiquidBlock	function
+Block	IsAirBlock	function
+Block	PlayCrackEffect	function
+Block	GetBlockID	function
+Block	GetBlockDropItemType	function
+Block	PlaceBlock	function
+Block	GetBlockPowerStatus	function
+Block	UnbindBluePrintRegion	function
+Block	BluePrintSetUploadInteral	function
+Block	ReplaceBlock	function
+Block	UnloadObsBluePrint	function
+Block	StopPlaceObsBluePrint	function
+Block	SetBlockData	function
+Block	CaptureAndUploadScreenshot	function
+Block	GetFacade	function
+Block	PlaceBluePrint	function
+Block	DeleteBluePrint	function
+Block	CreateObsBluePrint	function
+Block	SaveBluePrintRegionData	function
+Block	BluePrintSaveAsNewId	function
+Block	SetBlockTextureColor	function
+Block	GetBluePrintBlockInfo	function
+Block	LoadObsBluePrint	function
+Block	GetObsBluePrintStatus	function
+Block	GetBlockDropExp	function
+Block	GetObsBluePrintPos	function
+Block	PlayDestroyEffect	function
+Block	GetBlockSettingAttState	function
+Block	PlayAnim	function
+Block	DestroyBlock	function
+Block	SetBlockSettingAttState	function
+Block	GetBlockData	function
+Block	GetBlockDir	function
+Block	GetBlockSwitchStatus	function
+Block	SetBlockSwitchStatus	function
+Block	RandomBlockID	function
+Block	ReplaceBluePrint	function
+Block	SetBlockSwichState	function
+#COUNT	Block	44
+{
+  "returns": [
+    "Block\tSetBlockColor\tfunction\nBlock\tSetBlockDir\tfunction\nBlock\tGetBlockDefName\tfunction\nBlock\tGetBlockDefDesc\tfunction\nBlock\tSetBlockAll\tfunction\nBlock\tIsSolidBlock\tfunction\nBlock\tIsLiquidBlock\tfunction\nBlock\tIsAirBlock\tfunction\nBlock\tPlayCrackEffect\tfunction\nBlock\tGetBlockID\tfunction\nBlock\tGetBlockDropItemType\tfunction\nBlock\tPlaceBlock\tfunction\nBlock\tGetBlockPowerStatus\tfunction\nBlock\tUnbindBluePrintRegion\tfunction\nBlock\tBluePrintSetUploadInteral\tfunction\nBlock\tReplaceBlock\tfunction\nBlock\tUnloadObsBluePrint\tfunction\nBlock\tStopPlaceObsBluePrint\tfunction\nBlock\tSetBlockData\tfunction\nBlock\tCaptureAndUploadScreenshot\tfunction\nBlock\tGetFacade\tfunction\nBlock\tPlaceBluePrint\tfunction\nBlock\tDeleteBluePrint\tfunction\nBlock\tCreateObsBluePrint\tfunction\nBlock\tSaveBluePrintRegionData\tfunction\nBlock\tBluePrintSaveAsNewId\tfunction\nBlock\tSetBlockTextureColor\tfunction\nBlock\tGetBluePrintBlockInfo\tfunction\nBlock\tLoadObsBluePrint\tfunction\nBlock\tGetObsBluePrintStatus\tfunction\nBlock\tGetBlockDropExp\tfunction\nBlock\tGetObsBluePrintPos\tfunction\nBlock\tPlayDestroyEffect\tfunction\nBlock\tGetBlockSettingAttState\tfunction\nBlock\tPlayAnim\tfunction\nBlock\tDestroyBlock\tfunction\nBlock\tSetBlockSettingAttState\tfunction\nBlock\tGetBlockData\tfunction\nBlock\tGetBlockDir\tfunction\nBlock\tGetBlockSwitchStatus\tfunction\nBlock\tSetBlockSwitchStatus\tfunction\nBlock\tRandomBlockID\tfunction\nBlock\tReplaceBluePrint\tfunction\nBlock\tSetBlockSwichState\tfunction\n#COUNT\tBlock\t44"
+  ]
+}
+
+## Backpack
+Backpack	GetInstIdByGridIndex	function
+Backpack	PlayShortCutIxParticle	function
+Backpack	MoveGridItem	function
+Backpack	StopShortCutItemEffect	function
+Backpack	GetItemNum	function
+Backpack	ClearAllPack	function
+Backpack	GetAllBackPackInstanceIds	function
+Backpack	GetGunInstIdInBackpack	function
+Backpack	GetGridInfos	function
+Backpack	LoadGridInfos	function
+Backpack	DecodeGridInfo	function
+Backpack	GetGridItemName	function
+Backpack	CalcSpaceNumForItem	function
+Backpack	ClearPack	function
+Backpack	GetGridItemID	function
+Backpack	SwapGridItem	function
+Backpack	CreateItem	function
+Backpack	DiscardItemByID	function
+Backpack	AddItem	function
+Backpack	SetGridItem	function
+Backpack	RemoveGridItem	function
+Backpack	EnoughSpaceForItem	function
+Backpack	ActEquipUpByResID	function
+Backpack	ActEquipOffByEquipID	function
+Backpack	ActDestructEquip	function
+Backpack	GetItemNumByBackpackBar	function
+Backpack	StopShortCutIxEffect	function
+Backpack	RemoveGridItemByItemID	function
+Backpack	HasItemByBackpackBar	function
+Backpack	PlayShortCutItemEffect	function
+Backpack	PlayShortCutItemParticle	function
+Backpack	PlayShortCutIxEffect	function
+Backpack	GetGridGunInfo	function
+Backpack	CreateGunInBackpack	function
+Backpack	CreateItemInstInBackpack	function
+Backpack	EncodeTableGridInfo	function
+Backpack	SetGridsLock	function
+Backpack	ClearGrids	function
+Backpack	DiscardItem	function
+Backpack	SetBackPackNum	function
+Backpack	IsLock	function
+Backpack	GetGridAttr	function
+Backpack	SetGridAttr	function
+Backpack	GetBackpackBarEmptyGridList	function
+#COUNT	Backpack	44
+{
+  "returns": [
+    "Backpack\tGetInstIdByGridIndex\tfunction\nBackpack\tPlayShortCutIxParticle\tfunction\nBackpack\tMoveGridItem\tfunction\nBackpack\tStopShortCutItemEffect\tfunction\nBackpack\tGetItemNum\tfunction\nBackpack\tClearAllPack\tfunction\nBackpack\tGetAllBackPackInstanceIds\tfunction\nBackpack\tGetGunInstIdInBackpack\tfunction\nBackpack\tGetGridInfos\tfunction\nBackpack\tLoadGridInfos\tfunction\nBackpack\tDecodeGridInfo\tfunction\nBackpack\tGetGridItemName\tfunction\nBackpack\tCalcSpaceNumForItem\tfunction\nBackpack\tClearPack\tfunction\nBackpack\tGetGridItemID\tfunction\nBackpack\tSwapGridItem\tfunction\nBackpack\tCreateItem\tfunction\nBackpack\tDiscardItemByID\tfunction\nBackpack\tAddItem\tfunction\nBackpack\tSetGridItem\tfunction\nBackpack\tRemoveGridItem\tfunction\nBackpack\tEnoughSpaceForItem\tfunction\nBackpack\tActEquipUpByResID\tfunction\nBackpack\tActEquipOffByEquipID\tfunction\nBackpack\tActDestructEquip\tfunction\nBackpack\tGetItemNumByBackpackBar\tfunction\nBackpack\tStopShortCutIxEffect\tfunction\nBackpack\tRemoveGridItemByItemID\tfunction\nBackpack\tHasItemByBackpackBar\tfunction\nBackpack\tPlayShortCutItemEffect\tfunction\nBackpack\tPlayShortCutItemParticle\tfunction\nBackpack\tPlayShortCutIxEffect\tfunction\nBackpack\tGetGridGunInfo\tfunction\nBackpack\tCreateGunInBackpack\tfunction\nBackpack\tCreateItemInstInBackpack\tfunction\nBackpack\tEncodeTableGridInfo\tfunction\nBackpack\tSetGridsLock\tfunction\nBackpack\tClearGrids\tfunction\nBackpack\tDiscardItem\tfunction\nBackpack\tSetBackPackNum\tfunction\nBackpack\tIsLock\tfunction\nBackpack\tGetGridAttr\tfunction\nBackpack\tSetGridAttr\tfunction\nBackpack\tGetBackpackBarEmptyGridList\tfunction\n#COUNT\tBackpack\t44"
+  ]
+}
+
+## CustomUI
+CustomUI	SetColor	function
+CustomUI	RotateElement	function
+CustomUI	SmoothRotateTo	function
+CustomUI	SmoothScaleByEx	function
+CustomUI	SmoothScaleTo	function
+CustomUI	SmoothMoveTo	function
+CustomUI	HideElement	function
+CustomUI	ShowElement	function
+CustomUI	DeleteElement	function
+CustomUI	ChangeParent	function
+CustomUI	SetProgressBarResId	function
+CustomUI	SetProgressBarData	function
+CustomUI	SetScale	function
+CustomUI	RemovePositionBandBlock	function
+CustomUI	SetPositionBandBlock	function
+CustomUI	RemovePositionBindActor	function
+CustomUI	SetPositionBindActor	function
+CustomUI	SetRelationPosition	function
+CustomUI	SetRelationSize	function
+CustomUI	CreateElement	function
+CustomUI	SetUrlIcon	function
+CustomUI	GetItemIcon	function
+CustomUI	SetPosition	function
+CustomUI	GetMonsterIcon	function
+CustomUI	PlayElementAnim	function
+CustomUI	StopAnim	function
+CustomUI	GetRoleIcon	function
+CustomUI	SetSpineAnimID	function
+CustomUI	GetScreenSize	function
+CustomUI	GetProgressBarValue	function
+CustomUI	GetShortcutIcon	function
+CustomUI	TurnSliderToPos	function
+CustomUI	SetSliderBarImg	function
+CustomUI	GetUIViewAttrValue	function
+CustomUI	SetSliderDir	function
+CustomUI	SetLoaderModelAct	function
+CustomUI	SetLoaderModelPosition	function
+CustomUI	GetElementAttrValue	function
+CustomUI	SetLoaderModelDir	function
+CustomUI	SetLoaderModelScale	function
+CustomUI	SetLoaderModel	function
+CustomUI	SetFontSize	function
+CustomUI	SmoothRotateBy	function
+CustomUI	SmoothScaleBy	function
+CustomUI	SmoothMoveBy	function
+CustomUI	CloneElement	function
+CustomUI	GetBlockIcon	function
+CustomUI	GetStatusIcon	function
+CustomUI	SetAlpha	function
+CustomUI	GetMonsterObjIcon	function
+CustomUI	SetSysSettingBtnVisible	function
+CustomUI	SetTexture	function
+CustomUI	SetText	function
+CustomUI	SetMoveState	function
+CustomUI	SetBeaconMargin	function
+CustomUI	SetBeaconRadius	function
+CustomUI	SetBeaconClampType	function
+CustomUI	SetBeaconOffset	function
+CustomUI	SetBeaconObjId	function
+CustomUI	SetBeaconBandPos	function
+CustomUI	SetBeaconMapType	function
+CustomUI	SetSize	function
+CustomUI	SetState	function
+CustomUI	SmoothIncreaseProgress	function
+CustomUI	SmoothChangeProgress	function
+CustomUI	GetRoleHeadIcon	function
+CustomUI	SetFloatDamageTxt	function
+CustomUI	SetProgressBarValue	function
+#COUNT	CustomUI	68
+{
+  "returns": [
+    "CustomUI\tSetColor\tfunction\nCustomUI\tRotateElement\tfunction\nCustomUI\tSmoothRotateTo\tfunction\nCustomUI\tSmoothScaleByEx\tfunction\nCustomUI\tSmoothScaleTo\tfunction\nCustomUI\tSmoothMoveTo\tfunction\nCustomUI\tHideElement\tfunction\nCustomUI\tShowElement\tfunction\nCustomUI\tDeleteElement\tfunction\nCustomUI\tChangeParent\tfunction\nCustomUI\tSetProgressBarResId\tfunction\nCustomUI\tSetProgressBarData\tfunction\nCustomUI\tSetScale\tfunction\nCustomUI\tRemovePositionBandBlock\tfunction\nCustomUI\tSetPositionBandBlock\tfunction\nCustomUI\tRemovePositionBindActor\tfunction\nCustomUI\tSetPositionBindActor\tfunction\nCustomUI\tSetRelationPosition\tfunction\nCustomUI\tSetRelationSize\tfunction\nCustomUI\tCreateElement\tfunction\nCustomUI\tSetUrlIcon\tfunction\nCustomUI\tGetItemIcon\tfunction\nCustomUI\tSetPosition\tfunction\nCustomUI\tGetMonsterIcon\tfunction\nCustomUI\tPlayElementAnim\tfunction\nCustomUI\tStopAnim\tfunction\nCustomUI\tGetRoleIcon\tfunction\nCustomUI\tSetSpineAnimID\tfunction\nCustomUI\tGetScreenSize\tfunction\nCustomUI\tGetProgressBarValue\tfunction\nCustomUI\tGetShortcutIcon\tfunction\nCustomUI\tTurnSliderToPos\tfunction\nCustomUI\tSetSliderBarImg\tfunction\nCustomUI\tGetUIViewAttrValue\tfunction\nCustomUI\tSetSliderDir\tfunction\nCustomUI\tSetLoaderModelAct\tfunction\nCustomUI\tSetLoaderModelPosition\tfunction\nCustomUI\tGetElementAttrValue\tfunction\nCustomUI\tSetLoaderModelDir\tfunction\nCustomUI\tSetLoaderModelScale\tfunction\nCustomUI\tSetLoaderModel\tfunction\nCustomUI\tSetFontSize\tfunction\nCustomUI\tSmoothRotateBy\tfunction\nCustomUI\tSmoothScaleBy\tfunction\nCustomUI\tSmoothMoveBy\tfunction\nCustomUI\tCloneElement\tfunction\nCustomUI\tGetBlockIcon\tfunction\nCustomUI\tGetStatusIcon\tfunction\nCustomUI\tSetAlpha\tfunction\nCustomUI\tGetMonsterObjIcon\tfunction\nCustomUI\tSetSysSettingBtnVisible\tfunction\nCustomUI\tSetTexture\tfunction\nCustomUI\tSetText\tfunction\nCustomUI\tSetMoveState\tfunction\nCustomUI\tSetBeaconMargin\tfunction\nCustomUI\tSetBeaconRadius\tfunction\nCustomUI\tSetBeaconClampType\tfunction\nCustomUI\tSetBeaconOffset\tfunction\nCustomUI\tSetBeaconObjId\tfunction\nCustomUI\tSetBeaconBandPos\tfunction\nCustomUI\tSetBeaconMapType\tfunction\nCustomUI\tSetSize\tfunction\nCustomUI\tSetState\tfunction\nCustomUI\tSmoothIncreaseProgress\tfunction\nCustomUI\tSmoothChangeProgress\tfunction\nCustomUI\tGetRoleHeadIcon\tfunction\nCustomUI\tSetFloatDamageTxt\tfunction\nCustomUI\tSetProgressBarValue\tfunction\n#COUNT\tCustomUI\t68"
+  ]
+}
+
+## GameObject
+GameObject	FindObject	function
+GameObject	CreatePrefab	function
+GameObject	FindPlanet	function
+GameObject	Destroy	function
+GameObject	CreatePrefabInst	function
+GameObject	FindBlockObject	function
+GameObject	GetObjectPrefab	function
+GameObject	GetObjInstanceID	function
+GameObject	FindUIObject	function
+#COUNT	GameObject	9
+{
+  "returns": [
+    "GameObject\tFindObject\tfunction\nGameObject\tCreatePrefab\tfunction\nGameObject\tFindPlanet\tfunction\nGameObject\tDestroy\tfunction\nGameObject\tCreatePrefabInst\tfunction\nGameObject\tFindBlockObject\tfunction\nGameObject\tGetObjectPrefab\tfunction\nGameObject\tGetObjInstanceID\tfunction\nGameObject\tFindUIObject\tfunction\n#COUNT\tGameObject\t9"
+  ]
+}
+
+## Mini
+Mini	String	table
+Mini	Number	table
+Mini	Bool	table
+Mini	PathPoint	table
+Mini	ThrowItem	table
+Mini	UiState	table
+Mini	Action	table
+Mini	UIProject	table
+Mini	Vec2	table
+Mini	SkeletonPoint	table
+Mini	PlayerType	table
+Mini	ModelAction	table
+Mini	ColorGrandient	table
+Mini	SkyBoxFilter	table
+Mini	SkyBox	table
+Mini	ComponentType	table
+Mini	Prefab	table
+Mini	CustomMsg	table
+Mini	Material	table
+Mini	CustomData	table
+Mini	Player	table
+Mini	GroupView	table
+Mini	Block	table
+Mini	Object	table
+Mini	Scale	table
+Mini	Entity	table
+Mini	Buff	table
+Mini	Role	table
+Mini	Emitter	table
+Mini	Effect	table
+Mini	Area	table
+Mini	DropItem	table
+Mini	Creature	table
+Mini	Mob	table
+Mini	UiElement	table
+Mini	Rotation	table
+Mini	Enum	table
+Mini	Model	table
+Mini	Sound	table
+Mini	LineAnimation	table
+Mini	Picture	table
+Mini	EntityType	table
+Mini	Blueprint	table
+Mini	CreatureType	table
+Mini	CheckList	table
+Mini	Color	table
+Mini	Tag	table
+Mini	Array	table
+Mini	MobType	table
+Mini	Item	table
+Mini	BiomeType	table
+Mini	Vec3	table
+#COUNT	Mini	52
+{
+  "returns": [
+    "Mini\tString\ttable\nMini\tNumber\ttable\nMini\tBool\ttable\nMini\tPathPoint\ttable\nMini\tThrowItem\ttable\nMini\tUiState\ttable\nMini\tAction\ttable\nMini\tUIProject\ttable\nMini\tVec2\ttable\nMini\tSkeletonPoint\ttable\nMini\tPlayerType\ttable\nMini\tModelAction\ttable\nMini\tColorGrandient\ttable\nMini\tSkyBoxFilter\ttable\nMini\tSkyBox\ttable\nMini\tComponentType\ttable\nMini\tPrefab\ttable\nMini\tCustomMsg\ttable\nMini\tMaterial\ttable\nMini\tCustomData\ttable\nMini\tPlayer\ttable\nMini\tGroupView\ttable\nMini\tBlock\ttable\nMini\tObject\ttable\nMini\tScale\ttable\nMini\tEntity\ttable\nMini\tBuff\ttable\nMini\tRole\ttable\nMini\tEmitter\ttable\nMini\tEffect\ttable\nMini\tArea\ttable\nMini\tDropItem\ttable\nMini\tCreature\ttable\nMini\tMob\ttable\nMini\tUiElement\ttable\nMini\tRotation\ttable\nMini\tEnum\ttable\nMini\tModel\ttable\nMini\tSound\ttable\nMini\tLineAnimation\ttable\nMini\tPicture\ttable\nMini\tEntityType\ttable\nMini\tBlueprint\ttable\nMini\tCreatureType\ttable\nMini\tCheckList\ttable\nMini\tColor\ttable\nMini\tTag\ttable\nMini\tArray\ttable\nMini\tMobType\ttable\nMini\tItem\ttable\nMini\tBiomeType\ttable\nMini\tVec3\ttable\n#COUNT\tMini\t52"
+  ]
+}
+
+## ObjType
+ObjType	Block	number
+ObjType	Actor	number
+ObjType	StatusEffectInst	number
+ObjType	StatusEffect	number
+ObjType	DropItem	number
+ObjType	Area	number
+ObjType	Furnace	number
+ObjType	Crafting	number
+ObjType	BiomeEdit	number
+ObjType	Empty	number
+ObjType	Player	number
+ObjType	Mob	number
+ObjType	Entity	number
+ObjType	Status	number
+ObjType	UI	number
+ObjType	Planet	number
+ObjType	Pos	number
+ObjType	Projectile	number
+ObjType	Item	number
+ObjType	BlockMaterial	number
+ObjType	World	number
+#COUNT	ObjType	21
+{
+  "returns": [
+    "ObjType\tBlock\tnumber\nObjType\tActor\tnumber\nObjType\tStatusEffectInst\tnumber\nObjType\tStatusEffect\tnumber\nObjType\tDropItem\tnumber\nObjType\tArea\tnumber\nObjType\tFurnace\tnumber\nObjType\tCrafting\tnumber\nObjType\tBiomeEdit\tnumber\nObjType\tEmpty\tnumber\nObjType\tPlayer\tnumber\nObjType\tMob\tnumber\nObjType\tEntity\tnumber\nObjType\tStatus\tnumber\nObjType\tUI\tnumber\nObjType\tPlanet\tnumber\nObjType\tPos\tnumber\nObjType\tProjectile\tnumber\nObjType\tItem\tnumber\nObjType\tBlockMaterial\tnumber\nObjType\tWorld\tnumber\n#COUNT\tObjType\t21"
+  ]
+}
+
+## RoleAttr
+RoleAttr	MaxHp	number
+RoleAttr	ViewDis	number
+RoleAttr	ViewDis1	number
+RoleAttr	Atk	number
+RoleAttr	PunchArmor1	number
+RoleAttr	RangeArmor1	number
+RoleAttr	StarNum1	number
+RoleAttr	MaxOxygen	number
+RoleAttr	FlySpeed1	number
+RoleAttr	AttackDis	number
+RoleAttr	RunSpeed	number
+RoleAttr	LevelExp1	number
+RoleAttr	RangeArmor	number
+RoleAttr	CurHp	number
+RoleAttr	CurHunger	number
+RoleAttr	LevelExp	number
+RoleAttr	MaxStrength	number
+RoleAttr	StarNum	number
+RoleAttr	MaxHunger	number
+RoleAttr	HpRecover	number
+RoleAttr	Gravity	number
+RoleAttr	CurStrength	number
+RoleAttr	AmanaMax	number
+RoleAttr	Amana	number
+RoleAttr	JumpPower	number
+RoleAttr	SwinSpeed	number
+RoleAttr	WalkSpeed	number
+RoleAttr	AttackDis1	number
+RoleAttr	CurOxygen	number
+RoleAttr	FlySpeed	number
+RoleAttr	PunchArmor	number
+#COUNT	RoleAttr	31
+{
+  "returns": [
+    "RoleAttr\tMaxHp\tnumber\nRoleAttr\tViewDis\tnumber\nRoleAttr\tViewDis1\tnumber\nRoleAttr\tAtk\tnumber\nRoleAttr\tPunchArmor1\tnumber\nRoleAttr\tRangeArmor1\tnumber\nRoleAttr\tStarNum1\tnumber\nRoleAttr\tMaxOxygen\tnumber\nRoleAttr\tFlySpeed1\tnumber\nRoleAttr\tAttackDis\tnumber\nRoleAttr\tRunSpeed\tnumber\nRoleAttr\tLevelExp1\tnumber\nRoleAttr\tRangeArmor\tnumber\nRoleAttr\tCurHp\tnumber\nRoleAttr\tCurHunger\tnumber\nRoleAttr\tLevelExp\tnumber\nRoleAttr\tMaxStrength\tnumber\nRoleAttr\tStarNum\tnumber\nRoleAttr\tMaxHunger\tnumber\nRoleAttr\tHpRecover\tnumber\nRoleAttr\tGravity\tnumber\nRoleAttr\tCurStrength\tnumber\nRoleAttr\tAmanaMax\tnumber\nRoleAttr\tAmana\tnumber\nRoleAttr\tJumpPower\tnumber\nRoleAttr\tSwinSpeed\tnumber\nRoleAttr\tWalkSpeed\tnumber\nRoleAttr\tAttackDis1\tnumber\nRoleAttr\tCurOxygen\tnumber\nRoleAttr\tFlySpeed\tnumber\nRoleAttr\tPunchArmor\tnumber\n#COUNT\tRoleAttr\t31"
+  ]
+}
+
+## TriggerEvent
+TriggerEvent	ActorPickupActor	string
+TriggerEvent	UIHide	string
+TriggerEvent	UIShow	string
+TriggerEvent	PlayerAnimFinish	string
+TriggerEvent	PlayerCloseInnerView	string
+TriggerEvent	PlayerOpenInnerView	string
+TriggerEvent	MiniMapIconClick	string
+TriggerEvent	MinitimerChange	string
+TriggerEvent	UIContainerRelease	string
+TriggerEvent	UIContainerActivity	string
+TriggerEvent	UIContainerPress	string
+TriggerEvent	UISpineComplete	string
+TriggerEvent	UIGridClick	string
+TriggerEvent	UILostFocus	string
+TriggerEvent	ActorClickActor	string
+TriggerEvent	ActorRemoveBuff	string
+TriggerEvent	ActorAddBuff	string
+TriggerEvent	ActorChangeMotion	string
+TriggerEvent	ActorAreaOut	string
+TriggerEvent	ActorAreaIn	string
+TriggerEvent	ActorChangeAttr	string
+TriggerEvent	UIButtonLongPress	string
+TriggerEvent	UIButtonTouchEnd	string
+TriggerEvent	UIButtonTouchBegin	string
+TriggerEvent	UIButtonClick	string
+TriggerEvent	ActorAttackHit	string
+TriggerEvent	ActorAttack	string
+TriggerEvent	ObjBeTouched	string
+TriggerEvent	ActorBeHurt	string
+TriggerEvent	BlockBeTouched	string
+TriggerEvent	PlayerTouchBlock	string
+TriggerEvent	MobBeInteract	string
+TriggerEvent	PayMapShopOrder	string
+TriggerEvent	MissileCollideToAreaObj	string
+TriggerEvent	MissileCollideToEntity	string
+TriggerEvent	MissileCollideToDropItem	string
+TriggerEvent	MissileCollideToMissile	string
+TriggerEvent	MissileCollideToMob	string
+TriggerEvent	MissileCollideToPlayer	string
+TriggerEvent	MobCollideToAreaObj	string
+TriggerEvent	MobCollideToEntity	string
+TriggerEvent	MobCollideToDropItem	string
+TriggerEvent	MobCollideToMissile	string
+TriggerEvent	MobCollideToMob	string
+TriggerEvent	MobCollideToPlayer	string
+TriggerEvent	PlayerCollideToAreaObj	string
+TriggerEvent	PlayerCollideToEntity	string
+TriggerEvent	PlayerCollideToDropItem	string
+TriggerEvent	PlayerCollideToMissile	string
+TriggerEvent	PlayerCollideToMob	string
+TriggerEvent	PlayerCollideToPlayer	string
+TriggerEvent	ProjectileHitBlock	string
+TriggerEvent	ProjectileHitAreaObj	string
+TriggerEvent	ProjectileHitEntity	string
+TriggerEvent	ProjectileHitProj	string
+TriggerEvent	ProjectileHitItem	string
+TriggerEvent	ProjectileHitMob	string
+TriggerEvent	ProjectileHitPlayer	string
+TriggerEvent	DropItemPickup	string
+TriggerEvent	ActorCollide	string
+TriggerEvent	ActorProjectileHit	string
+TriggerEvent	AreaObjCollideToAreaObj	string
+TriggerEvent	AreaObjCollideToEntity	string
+TriggerEvent	AreaObjCollideToDropItem	string
+TriggerEvent	AreaObjCollideToMissile	string
+TriggerEvent	AreaObjCollideToMob	string
+TriggerEvent	AreaObjCollideToPlayer	string
+TriggerEvent	EntityCollideToAreaObj	string
+TriggerEvent	EntityCollideToEntity	string
+TriggerEvent	EntityCollideToDropItem	string
+TriggerEvent	EntityCollideToMissile	string
+TriggerEvent	EntityCollideToMob	string
+TriggerEvent	EntityCollideToPlayer	string
+TriggerEvent	DropItemCollideToAreaObj	string
+TriggerEvent	DropItemCollideToEntity	string
+TriggerEvent	DropItemCollideToDropItem	string
+TriggerEvent	DropItemCollideToMissile	string
+TriggerEvent	DropItemCollideToMob	string
+TriggerEvent	DropItemCollideToPlayer	string
+TriggerEvent	BuildPlace	string
+TriggerEvent	BuildReport	string
+TriggerEvent	BuildBaseZombieSpawn	string
+TriggerEvent	TLEventActorSpawn	string
+TriggerEvent	ObsBluePrintLoaded	string
+TriggerEvent	BiomeActorSpawn	string
+TriggerEvent	ObsBluePrintBuildEnd	string
+TriggerEvent	MobModelChange	string
+TriggerEvent	GameAnyPlayerLeaveGame	string
+TriggerEvent	GameAnyPlayerDefeat	string
+TriggerEvent	GameHour	string
+TriggerEvent	PlayerLeavePlanet	string
+TriggerEvent	PlayerEnterPlanet	string
+TriggerEvent	PlayerModelChange	string
+TriggerEvent	PlayerSaveSkinSeat	string
+TriggerEvent	TeleportMatchRsp	string
+TriggerEvent	PlayerHandholdChanged	string
+TriggerEvent	AtorPlayAnim	string
+TriggerEvent	PlayerUseBullet	string
+TriggerEvent	PlayerGunAction	string
+TriggerEvent	AreaObjCreate	string
+TriggerEvent	BlockChangeDir	string
+TriggerEvent	PlayerHandholdPermissionChanged	string
+TriggerEvent	MobAttrStateChange	string
+TriggerEvent	PlayerAttrStateChange	string
+TriggerEvent	TaskUpdate	string
+TriggerEvent	ItemTipsOpen	string
+TriggerEvent	MainTaskCheck	string
+TriggerEvent	MainTaskGain	string
+TriggerEvent	ItemDiscardItem	string
+TriggerEvent	PlayerEquipRemItem	string
+TriggerEvent	PlayerEquipAddItem	string
+TriggerEvent	PlayerBackPackRemItem	string
+TriggerEvent	PlayerBackPackAddItem	string
+TriggerEvent	PlayerShortcutRemItem	string
+TriggerEvent	PlayerShortcutAddItem	string
+TriggerEvent	PlayerInvateFriend	string
+TriggerEvent	ItemAddDuration	string
+TriggerEvent	ItemDamage	string
+TriggerEvent	PlayerChangeCoin	string
+TriggerEvent	PlayerBeHurt	string
+TriggerEvent	PlayerUseGiftPack	string
+TriggerEvent	CheckSummoner	string
+TriggerEvent	PlayerRemoveBuff	string
+TriggerEvent	TimelineStop	string
+TriggerEvent	PlayerInputKeyClick	string
+TriggerEvent	PlayerInputKeyUp	string
+TriggerEvent	TimelineStart	string
+TriggerEvent	PlayerInputKeyDown	string
+TriggerEvent	BuildActorSpawn	string
+TriggerEvent	PlayerInputContent	string
+TriggerEvent	PlotEnd	string
+TriggerEvent	PlayerEquipOn	string
+TriggerEvent	PlayerDiscardItem	string
+TriggerEvent	PlotBegin	string
+TriggerEvent	PlayerSelectShortcut	string
+TriggerEvent	PlayerEquipChange	string
+TriggerEvent	PlayerBackPackChange	string
+TriggerEvent	PlayerAreaOut	string
+TriggerEvent	PlayerAreaIn	string
+TriggerEvent	PlayerPickUpItem	string
+TriggerEvent	PlayerCollide	string
+TriggerEvent	PlayerMotionStateChangeEnd	string
+TriggerEvent	ParticleObjectOnCreate	string
+TriggerEvent	PlayerDismountActor	string
+TriggerEvent	WeatherChanged	string
+TriggerEvent	PlayerClickEntity	string
+TriggerEvent	PlayerClickDropItem	string
+TriggerEvent	PlayerClickProjectile	string
+TriggerEvent	PlayerClickMob	string
+TriggerEvent	PlayerClickPlayer	string
+TriggerEvent	PlayerClickBlock	string
+TriggerEvent	PlayerClickActor	string
+TriggerEvent	PlayerChargeItemEnd	string
+TriggerEvent	PlayerChargeItemBegin	string
+TriggerEvent	PlayerConsumeItem	string
+TriggerEvent	PlayerAddItem	string
+TriggerEvent	PlayerUseItem	string
+TriggerEvent	ParticlePlayerOnCreate	string
+TriggerEvent	PlayerMoveOneBlockSize	string
+TriggerEvent	PlayerDamageActor	string
+TriggerEvent	PlayerAttackHit	string
+TriggerEvent	PlayerAttack	string
+TriggerEvent	AreaObjAreaOut	string
+TriggerEvent	PlayerChangeAttr	string
+TriggerEvent	PlayerRevive	string
+TriggerEvent	PlayerDie	string
+TriggerEvent	EntityAreaOut	string
+TriggerEvent	EntityAreaIn	string
+TriggerEvent	MobDismountActor	string
+TriggerEvent	MobMountActor	string
+TriggerEvent	MobMotionStateChange	string
+TriggerEvent	MobDie	string
+TriggerEvent	BuildZombieSpawn	string
+TriggerEvent	MobProjectileHit	string
+TriggerEvent	MobRemoveBuff	string
+TriggerEvent	MobAddBuff	string
+TriggerEvent	BlockChunkExtraBuild	string
+TriggerEvent	MobAreaOut	string
+TriggerEvent	BlockDropModReward	string
+TriggerEvent	MobCollide	string
+TriggerEvent	CityReport	string
+TriggerEvent	MobCreate	string
+TriggerEvent	BuildBaseActorSpawn	string
+TriggerEvent	MobBeat	string
+TriggerEvent	ObsBluePrintUnLoaded	string
+TriggerEvent	MobAttack	string
+TriggerEvent	ObsBluePrintBuildBegin	string
+TriggerEvent	BluePrintBuildBegin	string
+TriggerEvent	PlanetCreated	string
+TriggerEvent	GameAnyPlayerEnterGame	string
+TriggerEvent	GameAnyPlayerVictory	string
+TriggerEvent	GameStart	string
+TriggerEvent	ComputerSendOrderEvent	string
+TriggerEvent	BlockTrigger	string
+TriggerEvent	BackpackItemTakeOut	string
+TriggerEvent	BackpackItemPutIn	string
+TriggerEvent	BackpackItemChange	string
+TriggerEvent	FurnaceEnd	string
+TriggerEvent	FurnaceBegin	string
+TriggerEvent	BlockContainerPutIn	string
+TriggerEvent	CraftEnd	string
+TriggerEvent	BlockDigCancel	string
+TriggerEvent	BlockDigEnd	string
+TriggerEvent	BlockDigBegin	string
+TriggerEvent	ItemExpend	string
+TriggerEvent	BlockRemove	string
+TriggerEvent	BlockPlaceBy	string
+TriggerEvent	BlockAdd	string
+TriggerEvent	ItemCreate	string
+TriggerEvent	DropItemAreaOut	string
+TriggerEvent	DropItemAreaIn	string
+TriggerEvent	BlockDestroyBy	string
+TriggerEvent	EntityCreate	string
+TriggerEvent	PlayerPlayAction	string
+TriggerEvent	PlayerDefeatActor	string
+TriggerEvent	MissileAreaIn	string
+TriggerEvent	BlockContainerTakeOut	string
+TriggerEvent	BlockContainerChange	string
+TriggerEvent	BlockChangeColor	string
+TriggerEvent	PlayerTouchObj	string
+TriggerEvent	UIBtnClick	string
+TriggerEvent	ParticlePosOnCreate	string
+TriggerEvent	AreaObjAreaIn	string
+TriggerEvent	PlayerShortcutChange	string
+TriggerEvent	PlayerMountActor	string
+TriggerEvent	PlayerMotionStateChange	string
+TriggerEvent	QQMusicPlayBegin	string
+TriggerEvent	DeveloperBuyItem	string
+TriggerEvent	CaptureAndUploadScreenshot	string
+TriggerEvent	UIGLoader3DTouchClick	string
+TriggerEvent	ItemPickup	string
+TriggerEvent	ItemDestroy	string
+TriggerEvent	ItemDisappear	string
+TriggerEvent	PlayerEquipOff	string
+TriggerEvent	MissileCreate	string
+TriggerEvent	PlayerNewInputContent	string
+TriggerEvent	PlayerInputKeyOnPress	string
+TriggerEvent	UIGLoader3DTouchBegin	string
+TriggerEvent	UIGLoader3DTouchEnd	string
+TriggerEvent	UIGLoader3DLongPress	string
+TriggerEvent	UIScrollPaneTouchBegin	string
+TriggerEvent	UIScrollPaneTouchEnd	string
+TriggerEvent	UIScrollPaneScrollEnd	string
+TriggerEvent	PlayerAddBuff	string
+TriggerEvent	PlayerLevelModelUpgrade	string
+TriggerEvent	ActorDamage	string
+TriggerEvent	ActorDie	string
+TriggerEvent	ActorBeat	string
+TriggerEvent	MissileAreaOut	string
+TriggerEvent	ActorCreate	string
+TriggerEvent	MobBeHurt	string
+TriggerEvent	MobAttackHit	string
+TriggerEvent	MobDamage	string
+TriggerEvent	MobChangeAttr	string
+TriggerEvent	MobAreaIn	string
+TriggerEvent	MobChangeMotion	string
+TriggerEvent	MobBeClick	string
+TriggerEvent	ParticleMobOnCreate	string
+TriggerEvent	ParticleProjectileOnCreate	string
+TriggerEvent	GroupWeatherChanged	string
+TriggerEvent	ParticleItemOnCreate	string
+TriggerEvent	ParticleEntityOnCreate	string
+#COUNT	TriggerEvent	262
+exec_lua: ok
+- returns: 1 item(s)
+
+preview:
+{
+  "returns": [
+    "TriggerEvent\tActorPickupActor\tstring\nTriggerEvent\tUIHide\tstring\nTriggerEvent\tUIShow\tstring\nTriggerEvent\tPlayerAnimFinish\tstring\nTriggerEvent\tPlayerCloseInnerView\tstring\nTriggerEvent\tPlayerOpenInnerView\tstring\nTriggerEvent\tMiniMapIconClick\tstring\nTriggerEvent\tMinitimerChange\tstring\nTriggerEvent\tUIContainerRelease\tstring\nTriggerEvent\tUIContainerActivity\tstring\nTriggerEvent\tUIContainerPress\tstring\nTriggerEvent\tUISpineComplete\tstring\nTriggerEvent\tUIGridClick\tstring\nTriggerEvent\tUILostFocus\tstring\nTriggerEvent\tActorClickActor\tstring\nTriggerEvent\tActorRemoveBuff\tstring\nTriggerEvent\tActorAddBuff\tstring\nTriggerEvent\tActorChangeMotion\tstring\nTriggerEvent\tActorAreaOut\tstring\nTriggerEvent\tActorAreaIn\tstring\nTriggerEvent\tActorChangeAttr\tstring\nTriggerEvent\tUIButtonLongPress\tstring\nTriggerEvent\tUIButtonTouchEnd\tstring\nTriggerEvent\tUIButtonTouchBegin\tstring\nTriggerEvent\tUIButtonClick\tstring\nTriggerEvent\tActorAttackHit\tstring\nTriggerEvent\tActorAttack\tstring\nTriggerEvent\tObjBeTouched\tstring\nTriggerEvent\tActorBeHurt\tstring\nTriggerEvent\tBlockBeTouched\tstring\nTriggerEvent\tPlayerTouchBlock\…
+full payload: structuredContent
+
+## KeyCode
+KeyCode	F	string
+KeyCode	Right	string
+KeyCode	E	string
+KeyCode	Ctrl	string
+KeyCode	B	string
+KeyCode	D	string
+KeyCode	LeftButton	string
+KeyCode	S	string
+KeyCode	Number9	string
+KeyCode	A	string
+KeyCode	Alt	string
+KeyCode	H	string
+KeyCode	RightButton	string
+KeyCode	Number0	string
+KeyCode	Number8	string
+KeyCode	Number5	string
+KeyCode	I	string
+KeyCode	Number7	string
+KeyCode	L	string
+KeyCode	Screen	string
+KeyCode	J	string
+KeyCode	Number6	string
+KeyCode	Number4	string
+KeyCode	Number3	string
+KeyCode	G	string
+KeyCode	Number2	string
+KeyCode	Number1	string
+KeyCode	Shift	string
+KeyCode	R	string
+KeyCode	Space	string
+KeyCode	C	string
+KeyCode	M	string
+KeyCode	O	string
+KeyCode	P	string
+KeyCode	T	string
+KeyCode	X	string
+KeyCode	Y	string
+KeyCode	Z	string
+KeyCode	V	string
+KeyCode	U	string
+KeyCode	Q	string
+KeyCode	N	string
+KeyCode	Left	string
+KeyCode	Up	string
+KeyCode	K	string
+KeyCode	W	string
+KeyCode	Down	string
+#COUNT	KeyCode	47
+{
+  "returns": [
+    "KeyCode\tF\tstring\nKeyCode\tRight\tstring\nKeyCode\tE\tstring\nKeyCode\tCtrl\tstring\nKeyCode\tB\tstring\nKeyCode\tD\tstring\nKeyCode\tLeftButton\tstring\nKeyCode\tS\tstring\nKeyCode\tNumber9\tstring\nKeyCode\tA\tstring\nKeyCode\tAlt\tstring\nKeyCode\tH\tstring\nKeyCode\tRightButton\tstring\nKeyCode\tNumber0\tstring\nKeyCode\tNumber8\tstring\nKeyCode\tNumber5\tstring\nKeyCode\tI\tstring\nKeyCode\tNumber7\tstring\nKeyCode\tL\tstring\nKeyCode\tScreen\tstring\nKeyCode\tJ\tstring\nKeyCode\tNumber6\tstring\nKeyCode\tNumber4\tstring\nKeyCode\tNumber3\tstring\nKeyCode\tG\tstring\nKeyCode\tNumber2\tstring\nKeyCode\tNumber1\tstring\nKeyCode\tShift\tstring\nKeyCode\tR\tstring\nKeyCode\tSpace\tstring\nKeyCode\tC\tstring\nKeyCode\tM\tstring\nKeyCode\tO\tstring\nKeyCode\tP\tstring\nKeyCode\tT\tstring\nKeyCode\tX\tstring\nKeyCode\tY\tstring\nKeyCode\tZ\tstring\nKeyCode\tV\tstring\nKeyCode\tU\tstring\nKeyCode\tQ\tstring\nKeyCode\tN\tstring\nKeyCode\tLeft\tstring\nKeyCode\tUp\tstring\nKeyCode\tK\tstring\nKeyCode\tW\tstring\nKeyCode\tDown\tstring\n#COUNT\tKeyCode\t47"
+  ]
+}
+
+## Event
+#MISSING	Event	nil
+{
+  "returns": [
+    "#MISSING\tEvent\tnil"
+  ]
+}
+
+## Scene
+#MISSING	Scene	nil
+{
+  "returns": [
+    "#MISSING\tScene\tnil"
+  ]
+}
+
+## Camera
+#MISSING	Camera	nil
+{
+  "returns": [
+    "#MISSING\tCamera\tnil"
+  ]
+}
+
+## UI
+#MISSING	UI	nil
+{
+  "returns": [
+    "#MISSING\tUI\tnil"
+  ]
+}
+
+## Item
+Item	SetObjData	function
+Item	GetObjData	function
+Item	GetTags	function
+Item	RandomProjectileID	function
+Item	GetItemDesc	function
+Item	RandomItemID	function
+Item	GetItemName	function
+Item	GetGunBaseDesc	function
+Item	GetCustomGunAttr	function
+Item	GetItemModelComp	function
+Item	SetObjDataByGrid	function
+Item	GetObjDataByGrid	function
+Item	GetEquipItemGridID	function
+Item	ModifyGunAttribute	function
+Item	GetGunAttribute	function
+Item	GetGunPrefabAttribute	function
+Item	GetItemIdByInstanceId	function
+Item	GetResIdByInstanceId	function
+Item	AddSubModelPart	function
+Item	DeleteSubModelPart	function
+Item	ReplaceSubModelPart	function
+Item	SetStringCustomData	function
+Item	CreateGunInWorld	function
+Item	CreateItemInstInBackpack	function
+Item	CreateItemInstInWorld	function
+Item	SetArrayCustomData	function
+Item	GetStringCustomData	function
+Item	GetBoolCustomData	function
+Item	GetNumberCustomData	function
+Item	GetObjCustomData	function
+Item	GetArrayCustomData	function
+Item	GetCraftIDNum	function
+Item	GetCraftMaterialAndNum	function
+Item	GetItemInstFacade	function
+Item	CreateBindItemInBackpack	function
+Item	SetObjCustomData	function
+Item	SetNumberCustomData	function
+Item	FreshPowerEquipOrGunForPlayer	function
+Item	GetFacade	function
+Item	IsBindItem	function
+Item	GetGridAttr	function
+Item	GetAttr	function
+Item	LevelUpEquipOrGunForPlayer	function
+Item	GetCraftDef	function
+Item	EmpowerEquipOrGunForPlayer	function
+Item	SetBoolCustomData	function
+#COUNT	Item	46
+{
+  "returns": [
+    "Item\tSetObjData\tfunction\nItem\tGetObjData\tfunction\nItem\tGetTags\tfunction\nItem\tRandomProjectileID\tfunction\nItem\tGetItemDesc\tfunction\nItem\tRandomItemID\tfunction\nItem\tGetItemName\tfunction\nItem\tGetGunBaseDesc\tfunction\nItem\tGetCustomGunAttr\tfunction\nItem\tGetItemModelComp\tfunction\nItem\tSetObjDataByGrid\tfunction\nItem\tGetObjDataByGrid\tfunction\nItem\tGetEquipItemGridID\tfunction\nItem\tModifyGunAttribute\tfunction\nItem\tGetGunAttribute\tfunction\nItem\tGetGunPrefabAttribute\tfunction\nItem\tGetItemIdByInstanceId\tfunction\nItem\tGetResIdByInstanceId\tfunction\nItem\tAddSubModelPart\tfunction\nItem\tDeleteSubModelPart\tfunction\nItem\tReplaceSubModelPart\tfunction\nItem\tSetStringCustomData\tfunction\nItem\tCreateGunInWorld\tfunction\nItem\tCreateItemInstInBackpack\tfunction\nItem\tCreateItemInstInWorld\tfunction\nItem\tSetArrayCustomData\tfunction\nItem\tGetStringCustomData\tfunction\nItem\tGetBoolCustomData\tfunction\nItem\tGetNumberCustomData\tfunction\nItem\tGetObjCustomData\tfunction\nItem\tGetArrayCustomData\tfunction\nItem\tGetCraftIDNum\tfunction\nItem\tGetCraftMaterialAndNum\tfunction\nItem\tGetItemInstFacade\tfunction\nItem\tCreateBindItemInBackpack\tfunction\nItem\tSetObjCustomData\tfunction\nItem\tSetNumberCustomData\tfunction\nItem\tFreshPowerEquipOrGunForPlayer\tfunction\nItem\tGetFacade\tfunction\nItem\tIsBindItem\tfunction\nItem\tGetGridAttr\tfunction\nItem\tGetAttr\tfunction\nItem\tLevelUpEquipOrGunForPlayer\tfunction\nItem\tGetCraftDef\tfunction\nItem\tEmpowerEquipOrGunForPlayer\tfunction\nItem\tSetBoolCustomData\tfunction\n#COUNT\tItem\t46"
+  ]
+}
+
+## Math
+#MISSING	Math	nil
+{
+  "returns": [
+    "#MISSING\tMath\tnil"
+  ]
+}
+
+## Vec3
+#MISSING	Vec3	nil
+{
+  "returns": [
+    "#MISSING\tVec3\tnil"
+  ]
+}
+
+## Vec2
+#MISSING	Vec2	nil
+{
+  "returns": [
+    "#MISSING\tVec2\tnil"
+  ]
+}

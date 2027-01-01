@@ -1,6 +1,6 @@
--- modgen/testmod.lua — MWCE 1.8.0 「mwtest」测试模组（种子版）
+-- modgen/testmod.lua — MWCE 1.9.0 「mwtest」测试模组（调试控制台）
 -- 作用：在试玩态给 AI/工具一条「聊天框 → 测试模组 → 调试日志」的双向通道，
---       并提供最常用的测试环境命令（改时间 / 锁天气 / 锁刷怪 / 传送到高空造平台 / 状态回读）。
+--       并提供常用测试环境命令（时间/天气/刷怪锁/空降平台/放方块/填方块/查询/参数覆盖/状态回读）。
 --
 -- 聊天契约（wire format，数字全部用字母代替，绕开游戏对数字的敏感拦截）：
 --   请求（玩家聊天框）：  mw <seq> <cmd> [args...]
@@ -22,6 +22,10 @@
 --   sky [size] [alt] [block] 在玩家当前 x/z 上空 alt 处造 size×size 平台并传送上去（默认 5 / 150）
 --                            block: auto（默认，沿用脚下方块，空则草方块 100）| grass(100) | brown(101) | 数字 id
 --   echo <token>             原样回显（验通道）
+--   block <x> <y> <z>        查询方块 id
+--   place <block> <x> <y> <z> 放一个方块并回读（was=原 id, now=放后 id）
+--   fill <block> <x1> <y1> <z1> <x2> <y2> <z2>  批量填方块（闭区间，体积上限 512）
+--   param set <k> <v> | get <k> | list | clear   测试参数注册表（TEST_PARAMS 覆盖记录）
 
 local Script = {}
 
@@ -29,6 +33,7 @@ local DEC = { a = "0", b = "1", c = "2", d = "3", e = "4", f = "5", g = "6", h =
 local DIG = { ["0"] = "a", ["1"] = "b", ["2"] = "c", ["3"] = "d", ["4"] = "e", ["5"] = "f", ["6"] = "g", ["7"] = "h", ["8"] = "i", ["9"] = "j" }
 
 local mobBackup = nil
+local testParams = {}
 
 local function enc(v)
   local s = tostring(v)
@@ -207,6 +212,75 @@ local function run_cmd(cmd, args, rest)
     return build_sky(size, alt, args[3])
   elseif cmd == "echo" then
     return "text=" .. tostring(rest or "")
+  elseif cmd == "block" then
+    local x = tonumber(dec(args[1] or ""))
+    local y = tonumber(dec(args[2] or ""))
+    local z = tonumber(dec(args[3] or ""))
+    if not (x and y and z) then return nil, "bad_arg" end
+    local id = Block:GetBlockID(x, y, z)
+    return "id=~" .. enc(id) .. " pos=~" .. enc(x) .. "," .. enc(y) .. "," .. enc(z)
+  elseif cmd == "place" then
+    local bid = tonumber(dec(args[1] or ""))
+    local x = tonumber(dec(args[2] or ""))
+    local y = tonumber(dec(args[3] or ""))
+    local z = tonumber(dec(args[4] or ""))
+    if not (bid and x and y and z) then return nil, "bad_arg" end
+    local was = Block:GetBlockID(x, y, z)
+    local okc, err = pcall(function() Block:PlaceBlock(bid, x, y, z) end)
+    local now = Block:GetBlockID(x, y, z)
+    local ok = (okc and now == bid) or false
+    return "ok=" .. tostring(ok) .. " was=~" .. enc(was) .. " now=~" .. enc(now)
+      .. " pos=~" .. enc(x) .. "," .. enc(y) .. "," .. enc(z)
+      .. (ok and "" or (" err=" .. tostring(err or "readback_mismatch")))
+  elseif cmd == "fill" then
+    local bid = tonumber(dec(args[1] or ""))
+    local x1 = tonumber(dec(args[2] or "")); local y1 = tonumber(dec(args[3] or "")); local z1 = tonumber(dec(args[4] or ""))
+    local x2 = tonumber(dec(args[5] or "")); local y2 = tonumber(dec(args[6] or "")); local z2 = tonumber(dec(args[7] or ""))
+    if not (bid and x1 and y1 and z1 and x2 and y2 and z2) then return nil, "bad_arg" end
+    local xa, xb = math.min(x1, x2), math.max(x1, x2)
+    local ya, yb = math.min(y1, y2), math.max(y1, y2)
+    local za, zb = math.min(z1, z2), math.max(z1, z2)
+    local total = (xb - xa + 1) * (yb - ya + 1) * (zb - za + 1)
+    if total > 512 then return nil, "too_large_" .. tostring(total) .. "_max_512" end
+    local placed, failed = 0, 0
+    for bx = xa, xb do
+      for by = ya, yb do
+        for bz = za, zb do
+          local okc = pcall(function() Block:PlaceBlock(bid, bx, by, bz) end)
+          if okc and Block:GetBlockID(bx, by, bz) == bid then placed = placed + 1 else failed = failed + 1 end
+        end
+      end
+    end
+    return "placed=~" .. enc(placed) .. " failed=~" .. enc(failed) .. " total=~" .. enc(total)
+  elseif cmd == "param" then
+    local sub = args[1] or ""
+    if sub == "set" then
+      local k, vt = args[2], args[3]
+      if not (k and vt) then return nil, "bad_arg" end
+      local v = tonumber(dec(vt)) or vt
+      local old = testParams[k]
+      testParams[k] = v
+      local vtxt = type(v) == "number" and ("~" .. enc(v)) or tostring(v)
+      return "key=" .. tostring(k) .. " old=" .. (old == nil and "none" or (type(old) == "number" and ("~" .. enc(old)) or tostring(old)))
+        .. " value=" .. vtxt
+    elseif sub == "get" then
+      local k = args[2]
+      if not k then return nil, "bad_arg" end
+      if testParams[k] == nil then return "key=" .. tostring(k) .. " value=none" end
+      local v = testParams[k]
+      return "key=" .. tostring(k) .. " value=" .. (type(v) == "number" and ("~" .. enc(v)) or tostring(v))
+    elseif sub == "list" then
+      local keys, n = {}, 0
+      for k in pairs(testParams) do keys[#keys + 1] = tostring(k); n = n + 1 end
+      table.sort(keys)
+      return "count=~" .. enc(n) .. " keys=" .. (#keys > 0 and table.concat(keys, ",") or "-")
+    elseif sub == "clear" then
+      local n = 0
+      for _ in pairs(testParams) do n = n + 1 end
+      testParams = {}
+      return "cleared=~" .. enc(n)
+    end
+    return nil, "bad_arg"
   end
   return nil, "unknown_cmd"
 end
@@ -253,7 +327,7 @@ function Script:OnStart()
   local g = World:GetBiomeGroup(math.floor(x), math.floor(z))
   logline("[MWTEST] BOOT uin=" .. tostring(u) .. " pos=" .. tostring(x) .. "," .. tostring(y) .. "," .. tostring(z)
     .. " hours=" .. tostring(World:GetHours()) .. " daytime=" .. tostring(World:IsDaytime())
-    .. " biomegroup=" .. tostring(g) .. " version=1.8.0")
+    .. " biomegroup=" .. tostring(g) .. " version=1.9.0")
   local evs = {
     "PlayerClickBlock", "PlayerUseItem", "BlockPlaceBy",
     "UIButtonClick", "UIButtonTouchBegin", "UIButtonTouchEnd", "UIBtnClick", "UIButtonLongPress", "UIGridClick",

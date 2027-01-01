@@ -1,0 +1,20 @@
+{
+  "name": "click_block",
+  "title": "高空点击方块测试台",
+  "description": "在玩家当前 x/z 上空 alt 处造 size×size 平台，把目标方块放在平台中心前方 2 格（相对 0,-1,2），玩家站在平台中心；可选时间/天气/刷怪锁/预开 UI/TEST_PARAMS 覆盖。",
+  "kind": "click",
+  "target_offset": [0, -1, 2],
+  "stand_offset": [0, 0, 0],
+  "suggested_expect_log": ["[MWTEST] EV PlayerClickBlock"],
+  "params": {
+    "block": {"type": "int", "default": 100, "min": 1, "desc": "目标方块数字 id（默认 100 草方块；可填 modgen world id-map 得到的自定义方块 id）"},
+    "fill": {"type": "int", "default": 0, "min": 0, "max": 16, "desc": "额外并排放几个同类方块（默认 0，最多 16）"},
+    "ground": {"type": "str", "default": "grass", "desc": "平台方块：auto / grass / brown / 数字 id"},
+    "size": {"type": "int", "default": 7, "min": 3, "max": 15, "desc": "平台边长（奇数，3~15）"},
+    "alt": {"type": "int", "default": 150, "min": 20, "max": 250, "desc": "平台高度 y（绝对值，默认 150）"},
+    "time": {"type": "optional_int", "default": null, "min": 0, "max": 23, "desc": "可选：设定小时 0~23"},
+    "weather": {"type": "optional_int", "default": null, "min": 1, "max": 6, "desc": "可选：设定当前群组天气 1~6"},
+    "moblock": {"type": "bool", "default": true, "desc": "是否锁刷怪（默认 true）"},
+    "ui": {"type": "str", "default": "", "desc": "可选：预打开 UI 工程 uiid（留空=不开；开了 UI 会影响准星点击，建议只做 UI 检查时用）"}
+  }
+}

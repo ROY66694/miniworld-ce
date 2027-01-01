@@ -284,3 +284,31 @@ return Script
 - **一条命令发指令并等回执（1.4.1 修复轮）**：`modgen chat <cmd> [args...] [--seq N] [--timeout 8.0] [--dry-run]` —— 内部 `chat_contract.build_chat`（数字参数才 alpha 编码、非数字词原样、含空白报 ValueError）→ `mwctl` 打字发送 → 轮询日志等 `[MWTEST] RSP <seq>` → `decode_chat`；返回值 `ok/seq/chat/send/waited_s/status/data/raw(/error/dry_run)`。实测 `modgen chat ping` → `data.pos=212.5,72.06,800.5, hours=8, daytime=true, weather=1, aim=none`；`modgen chat echo hi` → `data.text=hi`；`modgen chat time 23` → `raw="ok=true hours=~cd daytime=false"`、`data={ok=true,hours=23,daytime=false}`；`modgen chat --dry-run sky 5 150` → `chat="mw hiaeaf sky f bfa"`。
 - **UI 按钮点击事件（缺口2 已证实）**：`TriggerEvent.UIButtonClick`（= `UI.Button.NewClick`）在**官方绑定的界面脚本**（UI 编辑器顶栏「脚本」按钮创建的 ScriptDev）里注册后，`OnUIButtonClick(event)` 能收到：`event.uielement = "<uiid>_4"`、`event.CoustomUI/CustomUI/selectuiid = uiid`、`event.eventType/msgStr = "UI.Button.NewClick"`、`event.btnelenemt`（原样拼写）、`event.eventobjid = 玩家 uin`、`event.eventworldid = 0`。`fgui act op=click target={"ref":"<按钮ref>"}` 的 simulateClick 就能触发（不用真鼠标）。注意：MCP `create_component(component_scope="ui")` 建的 ScriptDev 不绑定 UI（打开 UI 不跑）；且 UI 编辑器「脚本」按钮会自动打开 VisualCode 并自动保存模板，**会覆盖 MCP 写入的代码** → 先关 VisualCode（closeBtn）再 `modgen ui-script save --script-id ...`，详见 NOTES ㉗。
 - `weather` / `moblock` / `sky` 都会改世界状态：`weather` 改完要改回 1；`moblock on` 后记得 `moblock off`（`mobBackup` 只在同一脚本实例内存里，重进试玩就没了）。
+
+---
+
+## 9. 全量 UGC API 沙箱扫描
+
+> 真机只读扫描（`exec_lua(mode=ugc)` 枚举命名空间里的函数/常量/表）。2026-12-29 首扫、2027-01-01 用 `scripts/probe_ugc_surface.py` 在《冰封末日》试玩态复扫，两次计数完全一致。
+> 原始归档：`references/ugc_surface_20270101.txt`（完整逐项清单）· `references/ugc_surface_20270101.json`（同内容 JSON，含 ts/url/namespaces）。扫描只读、不写世界、不发聊天。
+
+| 命名空间 | 数量 | 说明 |
+|---|---|---|
+| _G | 1 | 只有全局表自身（编辑器 global 层才有 `World` 等） |
+| Player | 99 | 相机/商店/好友/视图/输入等；已实测 `GetHostUin/GetAimPos/GetRayOriginPos/GetAimDir/OpenUIView/HideUIView` |
+| Actor | 91 | 位置/朝向/属性/音效动画/标签等；已实测 `GetPosition/SetPosition/GetFaceYaw/GetFacePitch` |
+| World | 86 | 时间/天气/刷怪规则/天空盒/粒子/射线等 |
+| Block | 44 | 方块读写/蓝图/开关/特效等；已实测 `PlaceBlock/GetBlockID/IsAirBlock`（`PlaceBlock` 实测 `blockid` 在前） |
+| Backpack | 44 | 背包格/物品增删/装备/快捷栏 |
+| CustomUI | 68 | 运行期 UI 节点文本/位置/尺寸/颜色/进度条/平滑动画 |
+| GameObject | 9 | `CreatePrefab/FindObject/Destroy/FindUIObject` 等 |
+| Mini | 52 | 类型与枚举表（`Number/String/Vec3/Mob/Block/...`） |
+| ObjType | 21 | 对象类型常量（`Block/Actor/Player/Mob/UI/...`） |
+| RoleAttr | 31 | 属性键（`CurHp/MaxHp/Atk/RunSpeed/CurHunger/...`） |
+| TriggerEvent | 262 | 全部可监听事件（`PlayerClickBlock/UIButtonClick/FurnaceBegin/FurnaceEnd/...`） |
+| KeyCode | 47 | 键位常量（`W/A/S/D/Number0..9/Space/Shift/...`） |
+| Item | 46 | 物品/枪械/自定义数据读写 |
+
+扫描时以下命名在 `exec_lua(mode=ugc)` 下为 `nil`（不要臆造）：`Event`、`Scene`、`Camera`、`UI`、`Math`、`Vec3`、`Vec2`。
+
+复现：`python scripts\probe_ugc_surface.py --out references\ugc_surface_YYYYMMDD`（需游戏已注入 mwrc 且处于可执行 `exec_lua` 的状态；只读）。扫描脚本会把每个命名空间的 `函数名/类型` 逐行 + `#COUNT` 写进归档；需要查某个不常见的 API 是否真实存在时先 grep 归档，再写最小 print 脚本实测，别直接假设它可用。

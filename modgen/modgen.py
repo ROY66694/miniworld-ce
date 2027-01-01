@@ -3123,6 +3123,638 @@ async def cmd_testenv(b, args):
     return out
 
 
+_ENV_PRESETS = None
+
+
+def _env_presets_module():
+    """加载 tools/env_presets.py（声明式测试工位；仓库布局与安装布局都在 <PKG>/tools 下）。"""
+    global _ENV_PRESETS
+    if _ENV_PRESETS is not None:
+        return _ENV_PRESETS
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in (os.path.join("..", "tools", "env_presets.py"),
+                os.path.join("..", "scripts", "env_presets.py")):
+        p = os.path.normpath(os.path.join(here, rel))
+        if os.path.isfile(p):
+            spec = importlib.util.spec_from_file_location("mwce_env_presets", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _ENV_PRESETS = mod
+            return mod
+    raise RuntimeError("找不到 tools/env_presets.py（安装包不完整？）")
+
+
+def _workbench_backup_path():
+    p = os.environ.get("MWCE_WORKBENCH_BACKUP")
+    if p:
+        return p
+    la = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(la, "MWCE", "logs", "workbench_last.json")
+
+
+def _workbench_read_backup():
+    p = _workbench_backup_path()
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f), p
+    except Exception:
+        return None, p
+
+
+def _workbench_write_backup(path, data):
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True, None
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, str(e)[:200])
+
+
+def _wb_preview_steps(cc, steps):
+    """dry-run：给可发聊天指令的步骤补上编码后的 chat 预览（坐标占位符步骤只留 args）。"""
+    out = []
+    for i, st in enumerate(steps, 1):
+        item = dict(st)
+        cmd = st.get("cmd")
+        args = list(st.get("args") or [])
+        if cmd and not any("<" in str(a) for a in args):
+            try:
+                item["chat"] = cc.build_chat(i, cmd, *args)
+            except Exception as e:
+                item["chat_error"] = str(e)
+        out.append(item)
+    return out
+
+
+async def _workbench_up(b, args, timeout=None):
+    """workbench up：按预设造工位并保存备份；含 TEST_PARAMS 覆盖登记。"""
+    ep = _env_presets_module()
+    cc = _chat_contract()
+    name = getattr(args, "preset", None)
+    timeout = float(timeout or getattr(args, "timeout", 8.0) or 8.0)
+    out = {"ok": False, "action": "workbench", "subaction": "up", "preset": name,
+           "steps": [], "changed": []}
+    if not name:
+        out["error_kind"] = "usage_error"
+        out["error"] = "用法：modgen workbench up <preset> [--param k=v ...] [--test-param KEY=VALUE ...]"
+        out["hint"] = "可用预设：`modgen workbench list`"
+        return out
+    try:
+        ov = ep.parse_param_pairs(getattr(args, "param", None))
+        preset, params = ep.resolve_preset(name, ov)
+        tps = ep.parse_test_params(getattr(args, "test_param", None))
+    except Exception as e:
+        out["error_kind"] = "invalid_param"
+        out["error"] = str(e)
+        out["hint"] = "用 `modgen workbench show %s` 看可用参数与默认值" % name
+        return out
+
+    dry = bool(getattr(args, "dry_run", False))
+    if dry or b is None:
+        plan = ep.plan_preview(preset, params, tps)
+        plan["steps"] = _wb_preview_steps(cc, plan["steps"])
+        out.update({"ok": True, "dry_run": True, "params": params, "plan": plan,
+                    "layout": plan["layout"], "steps": plan["steps"],
+                    "relaxed_params": plan["relaxed_params"]})
+        out["summary"] = "dry-run：预设 %s 将执行 %d 步（未连游戏）" % (name, len(plan["steps"]))
+        if plan["relaxed_params"]:
+            out["relaxed_notice"] = "本次计划使用 TEST_PARAMS 放宽: " + ", ".join(
+                "%s=%s" % (x["key"], x["value"]) for x in plan["relaxed_params"])
+        return out
+
+    # --- 确认真实游戏里部署了 mwtest ---
+    try:
+        comps = await list_components(b)
+    except Exception as e:
+        out["error_kind"] = "list_components_failed"
+        out["error"] = "读取组件列表失败: %s: %s" % (type(e).__name__, str(e)[:200])
+        return out
+    has_test = any(c.get("display_name") == "mwtest" for c in (comps or []))
+    out["mwtest_deployed"] = bool(has_test)
+    if not has_test:
+        tpath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testmod.lua")
+        out["error_kind"] = "mwtest_not_deployed"
+        out["error"] = "当前世界没有部署 mwtest 测试模组，workbench 不会自动添加组件"
+        out["hint"] = ("先部署：`modgen run --script %s --name mwtest --keep-playing --timeout 8 --log-tag MWTEST`"
+                       "（部署后留在试玩态再跑 workbench）" % tpath)
+        return out
+
+    seq_base = (int(time.time() * 1000) % 500000) * 2 + 100
+    seq_i = [0]
+
+    def next_seq():
+        seq_i[0] += 1
+        return seq_base + seq_i[0]
+
+    # --- ping 基线 ---
+    rp = await _chat_send_words(b, ["ping"], seq=next_seq(), timeout=timeout)
+    okp = bool(rp.get("ok"))
+    if not okp:
+        out["stage"] = "ping"
+        out["error_kind"] = "mwtest_no_response"
+        out["error"] = "mwtest 没有应答 ping：%s" % (rp.get("error") or "")
+        out["hint"] = ("确认游戏在试玩态、mwtest 在当前试玩里启动（重新 run --script ... --name mwtest --keep-playing），"
+                       "并确认聊天框可用（mwctl type/enter）")
+        return out
+    baseline = rp.get("data") or {}
+    out["baseline"] = baseline
+    pos_parts = _testenv_pos_parts(baseline.get("pos"))
+    if not pos_parts:
+        out["stage"] = "ping"
+        out["error_kind"] = "bad_baseline_pos"
+        out["error"] = "ping 没有返回可用坐标：%r" % (baseline.get("pos"),)
+        return out
+    try:
+        cx = int(math.floor(float(pos_parts[0])))
+        cz = int(math.floor(float(pos_parts[2])))
+        top = int(params.get("alt", 150))
+    except Exception as e:
+        out["error_kind"] = "bad_baseline_pos"
+        out["error"] = "解析基线坐标失败: %s" % e
+        return out
+
+    plan = ep.build_plan(preset, params, center=[cx, top, cz], test_params=tps)
+
+    # --- 备份：若上一轮工位还没 down，保留它的 original 基线 ---
+    old_bk, bk_path = _workbench_read_backup()
+    out["backup_path"] = bk_path
+    keep_orig = None
+    old_locked = False
+    old_tps = {}
+    if old_bk and not old_bk.get("restored_at"):
+        keep_orig = old_bk.get("original") or old_bk.get("baseline")
+        old_locked = bool(old_bk.get("moblock_locked"))
+        old_tps = dict(old_bk.get("test_params") or {})
+    original = keep_orig or baseline
+    merged_tps = dict(old_tps)
+    merged_tps.update(tps)
+    record = {"saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+              "baseline": baseline, "original": original, "preset": name,
+              "params": params, "layout": plan["layout"], "placed": [],
+              "moblock_locked": old_locked, "test_params": merged_tps,
+              "changed": [], "ui_opened": None}
+
+    async def do_cmd(cmd, cargs):
+        r = await _chat_send_words(b, [cmd] + list(cargs), seq=next_seq(), timeout=timeout)
+        ok = bool(r.get("ok"))
+        data = r.get("data") if ok else None
+        step = {"op": cmd, "cmd": cmd, "args": list(cargs), "ok": ok, "seq": r.get("seq"),
+                "chat": r.get("chat")}
+        if ok:
+            step["data"] = data
+        else:
+            step["error"] = r.get("error") or "mwtest 无应答"
+            if r.get("status"):
+                step["status"] = r.get("status")
+        out["steps"].append(step)
+        return ok, r, data, step
+
+    # 先写一次备份，保证中途失败也可 down
+    okw, errw = _workbench_write_backup(bk_path, record)
+    out["backup_saved"] = bool(okw)
+    if not okw:
+        out["backup_error"] = errw
+
+    for st in plan["steps"]:
+        op = st.get("op")
+        if op == "ui_open":
+            uiid = st["args"][0]
+            rr = await open_ui_view(b, uiid)
+            step = {"op": op, "ok": bool(rr.get("ok")), "uiid": uiid, "detail": rr.get("detail")}
+            if not rr.get("ok"):
+                step["error"] = rr.get("detail") or rr.get("error") or "OpenUIView 失败"
+            out["steps"].append(step)
+            if not step["ok"]:
+                out["stage"] = "ui_open"
+                out["error_kind"] = "workbench_step_failed"
+                out["error"] = "预打开 UI 失败: %s" % step["error"]
+                out["hint"] = "确认 UI 工程 uiid 属于当前世界；前面步骤已生效，可 `modgen workbench down` 还原"
+                record["changed"] = list(out["changed"])
+                _workbench_write_backup(bk_path, record)
+                return out
+            record["ui_opened"] = uiid
+            out["changed"].append("ui_open %s" % uiid)
+            continue
+
+        cmd = st.get("cmd")
+        cargs = list(st.get("args") or [])
+        ok, r, data, step = await do_cmd(cmd, cargs)
+        if ok and op == "place":
+            want = int(params["block"])
+            now = (data or {}).get("now")
+            if now is not None and str(now) != str(want):
+                ok = False
+                step["ok"] = False
+                step["error"] = "place 回读不一致：期望 id=%s，实际 %s" % (want, now)
+        if ok and op == "sky":
+            placed = (data or {}).get("placed")
+            if placed is not None and str(placed) == "0":
+                ok = False
+                step["ok"] = False
+                step["error"] = "sky 平台没有放下任何方块（placed=0，可能上方被占）"
+        if ok:
+            out["changed"].append("%s %s" % (cmd, " ".join(cargs)))
+            if op == "place" and data is not None:
+                record["placed"].append({
+                    "pos": [int(cargs[1]), int(cargs[2]), int(cargs[3])], "block": int(cargs[0]),
+                    "before": data.get("was"), "after": data.get("now")})
+            if op == "moblock" and cargs and cargs[0] == "on":
+                record["moblock_locked"] = True
+            if op == "moblock" and cargs and cargs[0] == "off":
+                record["moblock_locked"] = False
+        else:
+            out["stage"] = op or cmd
+            out["error_kind"] = "workbench_step_failed"
+            out["error"] = "workbench 步骤失败: %s %s -> %s" % (cmd, " ".join(cargs), step.get("error") or "")
+            out["hint"] = "前面已生效的步骤见 steps/changed；可 `modgen workbench down` 还原到基线"
+            record["changed"] = list(out["changed"])
+            _workbench_write_backup(bk_path, record)
+            return out
+
+    record["changed"] = list(out["changed"])
+    okw2, errw2 = _workbench_write_backup(bk_path, record)
+    out["backup_updated"] = bool(okw2)
+    if not okw2:
+        out["backup_update_error"] = errw2
+
+    rf = await _chat_send_words(b, ["ping"], seq=next_seq(), timeout=timeout)
+    okf = bool(rf.get("ok"))
+    if okf:
+        out["final"] = rf.get("data")
+    else:
+        out.setdefault("warnings", []).append("末尾复核 ping 失败: %s" % (rf.get("error") or ""))
+
+    out["ok"] = True
+    out["params"] = params
+    out["layout"] = plan["layout"]
+    out["placed"] = record["placed"]
+    out["relaxed_params"] = plan["relaxed_params"]
+    if plan["relaxed_params"]:
+        out["relaxed_notice"] = "本次运行使用 TEST_PARAMS 放宽: " + ", ".join(
+            "%s=%s" % (x["key"], x["value"]) for x in plan["relaxed_params"])
+    target = plan["layout"].get("target")
+    out["summary"] = ("工位 %s 就绪：%s；目标方块=%s%s；还原用 `modgen workbench down`"
+                      % (name, ", ".join(out["changed"]) or "无", target or "无",
+                         "；TEST_PARAMS 放宽 %d 项" % len(plan["relaxed_params"]) if plan["relaxed_params"] else ""))
+    return out
+
+
+async def _workbench_down(b, args=None, timeout=None):
+    """workbench down / --restore：按备份还原玩家位置/时间/天气/刷怪锁并清 TEST_PARAMS。"""
+    ep = _env_presets_module()
+    cc = _chat_contract()
+    timeout = float(timeout or getattr(args, "timeout", 8.0) or 8.0)
+    dry = bool(getattr(args, "dry_run", False))
+    out = {"ok": False, "action": "workbench", "subaction": "down", "steps": [], "changed": []}
+    bk, bk_path = _workbench_read_backup()
+    out["backup_path"] = bk_path
+    if not bk:
+        out["error_kind"] = "no_workbench_backup"
+        out["error"] = "没有找到工位备份文件: %s" % bk_path
+        out["hint"] = "先 `modgen workbench up <preset>` 或 `modgen workbench run <preset>`"
+        return out
+    if bk.get("restored_at") and not dry:
+        out["error_kind"] = "already_restored"
+        out["error"] = "上一轮工位已在 %s 还原；若要重新造工位用 workbench up/run" % bk.get("restored_at")
+        out["hint"] = "备份仍保留在 backup_path，可用 --dry-run 查看上次还原计划"
+        return out
+    orig = bk.get("original") or bk.get("baseline") or {}
+    acts = []
+    if bk.get("moblock_locked"):
+        acts.append(("moblock", ["off"]))
+    pos = _testenv_pos_parts(orig.get("pos"))
+    if pos:
+        acts.append(("tp", pos))
+    if orig.get("hours") is not None:
+        acts.append(("time", [str(orig["hours"])]))
+    if orig.get("weather") is not None:
+        acts.append(("weather", [str(orig["weather"])]))
+    acts.append(("param", ["clear"]))
+    out["preset"] = bk.get("preset")
+    out["relaxed_params"] = [{"key": k, "value": v} for k, v in (bk.get("test_params") or {}).items()]
+
+    seq_base = (int(time.time() * 1000) % 500000) * 2 + 100
+    seq_i = [0]
+
+    def next_seq():
+        seq_i[0] += 1
+        return seq_base + seq_i[0]
+
+    if dry or b is None:
+        out["ok"] = True
+        out["dry_run"] = True
+        out["plan"] = [{"cmd": c, "args": list(a), "chat": cc.build_chat(next_seq(), c, *a)} for c, a in acts]
+        out["note"] = "dry-run：不连游戏，只生成还原指令计划"
+        return out
+
+    try:
+        comps = await list_components(b)
+    except Exception as e:
+        out["error_kind"] = "list_components_failed"
+        out["error"] = "读取组件列表失败: %s: %s" % (type(e).__name__, str(e)[:200])
+        return out
+    has_test = any(c.get("display_name") == "mwtest" for c in (comps or []))
+    out["mwtest_deployed"] = bool(has_test)
+    if not has_test:
+        out["error_kind"] = "mwtest_not_deployed"
+        out["error"] = "当前世界没有部署 mwtest 测试模组，无法通过聊天通道还原工位"
+        out["hint"] = "重新部署 mwtest 后再执行 workbench down；原始基线仍在备份里"
+        return out
+
+    rp = await _chat_send_words(b, ["ping"], seq=next_seq(), timeout=timeout)
+    if not rp.get("ok"):
+        out["stage"] = "ping"
+        out["error_kind"] = "mwtest_no_response"
+        out["error"] = "mwtest 没有应答 ping：%s" % (rp.get("error") or "")
+        return out
+    out["baseline_before_down"] = rp.get("data") or {}
+
+    for cmd, cargs in acts:
+        r = await _chat_send_words(b, [cmd] + list(cargs), seq=next_seq(), timeout=timeout)
+        step = {"cmd": cmd, "args": list(cargs), "ok": bool(r.get("ok")), "seq": r.get("seq"),
+                "chat": r.get("chat")}
+        if r.get("ok"):
+            step["data"] = r.get("data")
+            out["changed"].append("%s %s" % (cmd, " ".join(cargs)))
+        else:
+            step["error"] = r.get("error") or "mwtest 无应答"
+            out.setdefault("warnings", []).append("%s %s 还原失败: %s" % (cmd, " ".join(cargs), step["error"]))
+        out["steps"].append(step)
+
+    bk["restored_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    bk["moblock_locked"] = False
+    bk["last_restore"] = {"changed": list(out["changed"]), "warnings": out.get("warnings", [])}
+    okw, errw = _workbench_write_backup(bk_path, bk)
+    out["backup_updated"] = bool(okw)
+    if not okw:
+        out["backup_update_error"] = errw
+
+    rf = await _chat_send_words(b, ["ping"], seq=next_seq(), timeout=timeout)
+    if rf.get("ok"):
+        out["final"] = rf.get("data")
+    else:
+        out.setdefault("warnings", []).append("还原后复核 ping 失败: %s" % (rf.get("error") or ""))
+    out["ok"] = all(s.get("ok") for s in out["steps"])
+    if bk.get("placed"):
+        out["leftover_platform"] = {
+            "note": "高空平台/目标方块留在高空（避免误写回地面）；玩家/时间/天气/刷怪锁/TEST_PARAMS 已还原",
+            "placed": bk.get("placed"), "layout": bk.get("layout")}
+    out["summary"] = ("已还原 %s（%s）" % (bk.get("preset"), ", ".join(out["changed"]) or "无动作"))
+    return out
+
+
+async def cmd_workbench(b, args):
+    """v1.9.0 声明式测试工位：list / show / up / run / down。"""
+    ep = _env_presets_module()
+    action = getattr(args, "action", None)
+    out = {"ok": False, "action": "workbench", "subaction": action}
+    if action == "list":
+        items = []
+        for p in ep.list_presets():
+            v = ep.default_view(p)
+            v["defaults"] = {k: spec.get("default") for k, spec in (p.get("params") or {}).items()}
+            items.append(v)
+        out.update({"ok": True, "count": len(items), "presets": items,
+                    "usage": "modgen workbench show <preset>；modgen workbench up <preset> [--param k=v]；modgen workbench run <preset> [--param k=v] [--expect-log X] [--shot]；modgen workbench down"})
+        return out
+    if action == "show":
+        name = getattr(args, "preset", None)
+        if not name:
+            out["error_kind"] = "usage_error"
+            out["error"] = "用法：modgen workbench show <preset>"
+            return out
+        try:
+            preset = ep.get_preset(name)
+            _, params = ep.resolve_preset(name, {})
+        except Exception as e:
+            out["error_kind"] = "unknown_preset"
+            out["error"] = str(e)
+            return out
+        out.update({"ok": True, "preset": ep.default_view(preset), "defaults": params,
+                    "example": "modgen workbench up %s" % name})
+        return out
+    if action == "down":
+        return await _workbench_down(b, args)
+    if action == "up":
+        return await _workbench_up(b, args)
+    if action == "run":
+        name = getattr(args, "preset", None)
+        if not name:
+            out["error_kind"] = "usage_error"
+            out["error"] = "用法：modgen workbench run <preset> [--param k=v] [--test-param K=V] [--expect-log X] [--shot]"
+            return out
+        if getattr(args, "dry_run", False) or b is None:
+            up = await _workbench_up(None, args)
+            up["subaction"] = "run"
+            if up.get("ok"):
+                layout = up.get("layout") or {}
+                up["run_plan"] = {
+                    "click": ("modgen auto: ensure-play → world click-block %s → expect-log → shot → down"
+                              % (layout.get("target") or "无目标方块")),
+                    "target": layout.get("target"),
+                    "after_run": "down（自动还原；--keep 可保留工位）",
+                }
+            return up
+        up = await _workbench_up(b, args, timeout=getattr(args, "timeout", 8.0))
+        out.update({"preset": name, "up": up, "relaxed_params": up.get("relaxed_params", []),
+                    "relaxed_notice": up.get("relaxed_notice")})
+        if not up.get("ok"):
+            out["ok"] = False
+            out["error_kind"] = up.get("error_kind") or "workbench_up_failed"
+            out["error"] = up.get("error") or "workbench up 失败"
+            out["hint"] = up.get("hint")
+            return out
+        layout = up.get("layout") or {}
+        target = layout.get("target")
+        keep = bool(getattr(args, "keep", False))
+        core_ok = True
+        if target:
+            if not getattr(args, "no_ensure_play", False) and not layout.get("ui"):
+                ok_ep, o_ep = _mwctl("ensure-play", quiet=True, timeout=30)
+                out["ensure_play"] = {"ok": bool(ok_ep), "detail": (o_ep or "")[:200]}
+            click_args = argparse.Namespace(
+                cmd="world", coordinates=target, no_aim=False, dry_run=False,
+                rounds=int(getattr(args, "rounds", 8)),
+                deg_per_px=float(getattr(args, "deg_per_px", 0.165)),
+                steps=int(getattr(args, "steps", 8)),
+                max_step=int(getattr(args, "max_step", 160)),
+                settle=float(getattr(args, "settle", 0.35)),
+                move_to=None, stand_offset=None,
+                button=getattr(args, "button", None),
+                safe=bool(getattr(args, "safe", False)),
+                allow_vdesk_left=bool(getattr(args, "allow_vdesk_left", False)),
+                wait=float(getattr(args, "wait", 0.8)),
+                expect_log=list(getattr(args, "expect_log", None) or []),
+                shot=getattr(args, "shot", None))
+            click_out = await cmd_world_click_block(b, click_args)
+            out["click"] = click_out
+            if click_out.get("shot"):
+                out["shot"] = click_out.get("shot")
+            core_ok = bool(click_out.get("ok"))
+        else:
+            shot_tag = getattr(args, "shot", None)
+            if shot_tag:
+                ok_s, sdata, serr = _mwctl_snap_json(shot_tag)
+                shot = _play_shot_payload(shot_tag, ok_s, sdata, serr)
+                out["shot"] = shot
+                core_ok = bool(shot.get("ok"))
+            else:
+                core_ok = True
+        if keep:
+            out["down"] = {"skipped": True, "note": "--keep：保留工位，稍后手动 `modgen workbench down`"}
+            down_ok = True
+        else:
+            down = await _workbench_down(b, args, timeout=getattr(args, "timeout", 8.0))
+            out["down"] = down
+            down_ok = bool(down.get("ok"))
+        out["ok"] = bool(up.get("ok") and core_ok and down_ok)
+        if not out["ok"]:
+            if not core_ok and not out.get("error_kind"):
+                out["error_kind"] = (out.get("click") or {}).get("error_kind") or "workbench_run_failed"
+                out["error"] = (out.get("click") or {}).get("error") or "工位已造好但点击/断言/截图失败"
+                out["hint"] = (out.get("click") or {}).get("hint") or "看 out.click；工位还原结果见 out.down"
+            elif not down_ok and not out.get("error_kind"):
+                out["error_kind"] = down.get("error_kind") or "workbench_down_failed"
+                out["error"] = down.get("error") or "测试完成但工位还原失败"
+                out["hint"] = "看 out.down；可稍后重试 `modgen workbench down`"
+        out["summary"] = "workbench run %s：%s" % (name, "OK" if out["ok"] else "失败（见 error/click/down）")
+        return out
+    out["error_kind"] = "usage_error"
+    out["error"] = "用法：modgen workbench list | show <preset> | up <preset> | run <preset> | down"
+    return out
+
+
+def _tp_numeric(s):
+    return bool(re.fullmatch(r"-?\d+(?:\.\d+)?", str(s)))
+
+
+def _tp_encode_value(v):
+    """TEST_PARAMS 值编码：纯数字 -> n + alpha（nbf=15）；其它词原样（不能含空白）。"""
+    s = str(v)
+    if _tp_numeric(s):
+        out = []
+        for ch in s:
+            if ch.isdigit():
+                out.append(chr(ord("a") + int(ch)))
+            elif ch == "-":
+                out.append("k")
+            elif ch == ".":
+                out.append("l")
+        return "n" + "".join(out)
+    if not s or re.search(r"\s", s):
+        return None
+    return s
+
+
+def _tp_build_chat(seq, sub, key=None, value=None):
+    cc = _chat_contract()
+    parts = ["mwp", cc.encode_number(seq), str(sub)]
+    if key is not None:
+        k = str(key)
+        if not k or re.search(r"\s", k):
+            raise ValueError("TEST_PARAMS key 不能为空或含空白：%r" % key)
+        parts.append(k)
+    if value is not None:
+        ev = _tp_encode_value(value)
+        if ev is None:
+            raise ValueError("TEST_PARAMS value 不能含空白：%r" % (value,))
+        parts.append(ev)
+    return " ".join(parts)
+
+
+async def cmd_testparams(b, args):
+    """v1.9.0：TEST_PARAMS 条件降级——发 mwp set/list/clear 给模组内嵌的 test_params.lua 并等 [TEST] RSP。"""
+    action = getattr(args, "action", None)
+    out = {"ok": False, "action": "testparams", "subaction": action}
+    key = getattr(args, "key", None)
+    value = getattr(args, "value", None)
+    if action == "set" and (key is None or value is None):
+        out["error_kind"] = "usage_error"
+        out["error"] = "用法：modgen testparams set <key> <value>"
+        return out
+    if action == "list" and (key or value):
+        out["error_kind"] = "usage_error"
+        out["error"] = "用法：modgen testparams list"
+        return out
+    seq = getattr(args, "seq", None)
+    if seq is None:
+        seq = int(time.time() * 1000) % 90000 + 1000
+    try:
+        if action == "set":
+            chat = _tp_build_chat(seq, "set", key, value)
+        elif action == "clear":
+            chat = _tp_build_chat(seq, "clear", key if key else None, None)
+        else:
+            chat = _tp_build_chat(seq, "list")
+    except Exception as e:
+        out["error_kind"] = "invalid_param"
+        out["error"] = str(e)
+        return out
+    cc = _chat_contract()
+    enc_seq = cc.encode_number(seq)
+    out.update({"seq": seq, "key": key, "value": value, "chat": chat})
+    if getattr(args, "dry_run", False):
+        out["ok"] = True
+        out["dry_run"] = True
+        out["hint"] = "把这段 chat 发到游戏聊天框（或省略 --dry-run 让 modgen 真发并等 [TEST] RSP）"
+        return out
+
+    ok_send, detail = send_chat_text(chat)
+    out["send"] = {"ok": bool(ok_send), "detail": detail}
+    if not ok_send:
+        out["error_kind"] = "send_failed"
+        out["error"] = "聊天发送失败（mwctl type 失败）: %s" % detail
+        return out
+    timeout = float(getattr(args, "timeout", 8.0) or 8.0)
+    t0 = time.time()
+    deadline = t0 + timeout
+    marker = "[TEST] RSP " + enc_seq + " "
+    rsp_line = None
+    while True:
+        try:
+            lg = await b.call("read_debug_log", {"limit": 500})
+            entries = flatten_log(lg)
+        except ToolError as e:
+            out["error_kind"] = "read_log_failed"
+            out["error"] = "read_debug_log 失败: %s" % e.message[:200]
+            return out
+        for e in entries:
+            msg = e.get("message") or ""
+            if marker in msg:
+                rsp_line = msg[msg.index(marker):].strip()
+        if rsp_line:
+            break
+        if time.time() >= deadline:
+            break
+        await asyncio.sleep(0.4)
+    out["waited_s"] = round(time.time() - t0, 2)
+    if not rsp_line:
+        out["error_kind"] = "testparams_no_response"
+        out["error"] = "等了 %ss 没等到 [TEST] RSP %s（模组脚本内嵌 test_params.lua 并调用 TP:attach(self) 了吗？）" % (timeout, enc_seq)
+        out["hint"] = "把 modgen/test_params.lua 内容放进模组脚本，初始化 MWCE_TestParams({...}) 并 TP:attach(self)；也可先用 modgen testparams set <key> <value> --dry-run 看聊天文本"
+        return out
+    out["rsp_line"] = rsp_line
+    tail = rsp_line[len(marker):].strip()
+    if tail.startswith("OK"):
+        out["ok"] = True
+        body = tail[2:].strip()
+        out["data"] = {}
+        for tok in body.split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                out["data"][k] = v
+        out["rsp"] = body
+    else:
+        out["error_kind"] = "testparams_err"
+        out["error"] = tail
+        out["status"] = "ERR"
+    return out
+
+
 async def cmd_delete(b, args):
     comps = await list_components(b)
     uiid = args.uiid
@@ -5714,6 +6346,45 @@ def build_parser():
     te.add_argument("--dry-run", action="store_true", help="不碰游戏：只输出每条要发的聊天指令（restore 时读取备份生成计划）")
     add_out(te)
 
+    wb = sub.add_parser("workbench", help="v1.9.0：声明式测试工位 env presets——list/show/up/run/down（AI 只声明预设+参数，工具造平台/方块/站位/开UI/点方块/断言/复位）")
+    wb.add_argument("action", choices=["list", "show", "up", "run", "down"],
+                    help="list 列预设；show 看参数；up 造工位；run=up+点方块/断言/截图+自动 down；down 还原")
+    wb.add_argument("preset", nargs="?", default=None, metavar="PRESET",
+                    help="预设名，如 click_block / empty_sky（列表见 workbench list）")
+    wb.add_argument("--param", action="append", default=None, metavar="K=V",
+                    help="预设参数（可多次），如 --param block=400003 --param size=7 --param ui=<uiid>")
+    wb.add_argument("--test-param", dest="test_param", action="append", default=None, metavar="KEY=VALUE",
+                    help="TEST_PARAMS 条件降级覆盖（可多次）；写进 relaxed_params 报告，down 时随 param clear 清除")
+    wb.add_argument("--timeout", type=float, default=8.0, help="每条 mwtest 指令等 RSP 的秒数（默认 8）")
+    wb.add_argument("--dry-run", action="store_true", help="不碰游戏：只输出预设展开的计划（list/show 之外也可离线看）")
+    wb.add_argument("--keep", action="store_true", help="run 结束后不复位工位（便于继续排查；之后手动 workbench down）")
+    wb.add_argument("--expect-log", dest="expect_log", action="append", default=None, metavar="SUBSTR",
+                    help="run 点方块后要求出现在调试日志里的子串（可多次=AND）")
+    wb.add_argument("--button", choices=["left", "right"], default=None,
+                    help="run 点方块用的鼠标键；不写=自动（vdesk 默认 right，Console 默认 left）")
+    wb.add_argument("--safe", action="store_true", help="run 禁止左键点击")
+    wb.add_argument("--allow-vdesk-left", dest="allow_vdesk_left", action="store_true",
+                    help="run 明确允许 vdesk 捕获态左键（有挖方块风险）")
+    wb.add_argument("--shot", nargs="?", const="workbench_run", default=None, metavar="TAG",
+                    help="run 结束时 mwctl snap 截图（省略 TAG 默认 workbench_run）")
+    wb.add_argument("--rounds", type=int, default=8, help="run 瞄准最多轮数（默认 8）")
+    wb.add_argument("--deg-per-px", dest="deg_per_px", type=float, default=0.165)
+    wb.add_argument("--steps", type=int, default=8)
+    wb.add_argument("--max-step", dest="max_step", type=int, default=160)
+    wb.add_argument("--settle", type=float, default=0.35)
+    wb.add_argument("--wait", type=float, default=0.8, help="run 点击后等日志的秒数（默认 0.8）")
+    wb.add_argument("--no-ensure-play", dest="no_ensure_play", action="store_true",
+                    help="run 点方块前不自动执行 mwctl ensure-play")
+    add_out(wb)
+
+    tp = sub.add_parser("testparams", help="v1.9.0：TEST_PARAMS 条件降级——给模组内嵌的 test_params.lua 发 mwp set/list/clear 并等 [TEST] RSP")
+    tp.add_argument("action", choices=["set", "list", "clear"], help="set <key> <value> / list / clear [key]")
+    tp.add_argument("key", nargs="?", default=None, help="参数名（set/clear 用）")
+    tp.add_argument("value", nargs="?", default=None, help="参数值（set 用；数字自动 alpha 编码）")
+    tp.add_argument("--timeout", type=float, default=8.0, help="等 [TEST] RSP 秒数（默认 8）")
+    tp.add_argument("--dry-run", action="store_true", help="不发送，只输出 mwp 聊天文本")
+    add_out(tp)
+
     ck = sub.add_parser("check")
     ck.add_argument("--script", required=True)
     add_out(ck)
@@ -6659,7 +7330,14 @@ async def main(argv):
         _zh_exc = None
 
     try:
-        if args.cmd == "world":
+        offline_wb = (args.cmd == "workbench" and
+                      (getattr(args, "action", None) in ("list", "show") or getattr(args, "dry_run", False)))
+        offline_tp = (args.cmd == "testparams" and getattr(args, "dry_run", False))
+        if offline_wb:
+            out = await cmd_workbench(None, args)
+        elif offline_tp:
+            out = await cmd_testparams(None, args)
+        elif args.cmd == "world":
             if not getattr(args, "world_cmd", None):
                 ap.print_help()
                 return 0
@@ -6697,6 +7375,10 @@ async def main(argv):
                         out = await cmd_chat(b, args)
                     elif args.cmd == "testenv":
                         out = await cmd_testenv(b, args)
+                    elif args.cmd == "workbench":
+                        out = await cmd_workbench(b, args)
+                    elif args.cmd == "testparams":
+                        out = await cmd_testparams(b, args)
                     elif args.cmd == "list":
                         out = await cmd_list(b, args)
                     elif args.cmd == "check":
@@ -6795,7 +7477,7 @@ async def main(argv):
     # exit code
     if isinstance(out, dict) and out.get("error_kind") in ("not_connected", "internal_error"):
         return 1
-    if args.cmd in ("run", "closed-loop", "play", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script", "chat", "testenv"):
+    if args.cmd in ("run", "closed-loop", "play", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script", "chat", "testenv", "workbench", "testparams"):
         if isinstance(out, dict) and out.get("ok"):
             return 0
         if isinstance(out, dict) and out.get("need_fix"):

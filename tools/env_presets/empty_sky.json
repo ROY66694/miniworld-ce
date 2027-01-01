@@ -1,0 +1,17 @@
+{
+  "name": "empty_sky",
+  "title": "空白高空平台",
+  "description": "只造高空平台并传送，不放目标方块；适合计时、天气、环境锁、脚本冒烟等不需要点击方块的测试。",
+  "kind": "sky",
+  "target_offset": null,
+  "stand_offset": [0, 0, 0],
+  "suggested_expect_log": [],
+  "params": {
+    "ground": {"type": "str", "default": "grass", "desc": "平台方块：auto / grass / brown / 数字 id"},
+    "size": {"type": "int", "default": 7, "min": 3, "max": 15, "desc": "平台边长（奇数，3~15）"},
+    "alt": {"type": "int", "default": 150, "min": 20, "max": 250, "desc": "平台高度 y（绝对值，默认 150）"},
+    "time": {"type": "optional_int", "default": null, "min": 0, "max": 23, "desc": "可选：设定小时 0~23"},
+    "weather": {"type": "optional_int", "default": null, "min": 1, "max": 6, "desc": "可选：设定当前群组天气 1~6"},
+    "moblock": {"type": "bool", "default": true, "desc": "是否锁刷怪（默认 true）"}
+  }
+}
