@@ -1799,7 +1799,8 @@ async def cmd_world_click_block(b, args):
     v1.5.0：支持 --move-to/--stand-offset；瞄准被挡时把 blocked_by 提到顶层并给出明确遮挡信息。
     v1.8.0（P0-3）：vdesk 捕获态下默认交互改右键；显式左键默认拒绝（--allow-vdesk-left 才放行），
     --safe 禁左键；点击后至少 1s 复查目标方块，非空气变空气则 block_broken=true；支持 --shot TAG。"""
-    tx, ty, tz = getattr(args, "coords", None) or getattr(args, "target", None)
+    tx, ty, tz = (getattr(args, "coords", None) or getattr(args, "coordinates", None)
+                  or getattr(args, "target", None))
     target = [int(tx), int(ty), int(tz)]
     try:
         si = session_info()
@@ -1936,28 +1937,51 @@ async def cmd_world_click_block(b, args):
         out["hint"] = ("vdesk 捕获态优先用 --button right 交互；方块可用 `modgen world set %d %d %d <prefab UUID/名字>` "
                        "或 `modgen world restore --op <op>` 恢复" % (tx, ty, tz))
     if expects:
-        try:
-            lg = await b.call("read_debug_log", {"limit": 500})
-            flat = flatten_log(lg)
-            buf = _log_buffer_state(lg, flat)
-            texts = [entry_text(e) for e in flat]
-        except Exception as exc:
+        async def _read_expects():
+            try:
+                lg = await b.call("read_debug_log", {"limit": 500})
+                flat = flatten_log(lg)
+                buf_ = _log_buffer_state(lg, flat)
+                texts_ = [entry_text(e) for e in flat]
+            except Exception as exc:
+                return None, [], [], [], "读调试日志失败: %s" % str(exc)[:200]
+            matched_, missing_ = [], []
+            for need in expects:
+                hits = [t for t in texts_ if need in t]
+                if hits:
+                    matched_.append({"expect": need, "hit": True, "count": len(hits),
+                                     "sample": hits[-1][:220]})
+                else:
+                    missing_.append(need)
+            return buf_, matched_, missing_, texts_, None
+
+        buf, matched, missing, texts, lerr = await _read_expects()
+        if lerr:
             out["stage"] = "log"
-            out["error"] = "读调试日志失败: %s" % str(exc)[:200]
+            out["error"] = lerr
             out["hint"] = "确认游戏里调试日志「全量监控」开着"
             await maybe_shot()
             return out
         out.update(buf)
-        matched, missing = [], []
-        for need in expects:
-            hits = [t for t in texts if need in t]
-            if hits:
-                matched.append({"expect": need, "hit": True, "count": len(hits),
-                                "sample": hits[-1][:220]})
-            else:
-                missing.append(need)
         out["matched_logs"] = matched
         out["missing_logs"] = missing
+        # v1.9.2：vdesk 捕获态右键偶发丢事件（clicked=true 但日志一条都没有）；
+        # 仅当空日志且用默认右键时补点一次，避免对已触发的机器重复交互。
+        if (missing and not block_broken and vdesk and btn == "right"
+                and int(out.get("total_messages") or 0) == 0):
+            time.sleep(0.35)
+            okc2, oc2 = _mwctl(*cargv, quiet=True)
+            out["click_retry"] = {"attempted": True, "clicked": bool(okc2),
+                                  "detail": (oc2 or "")[:160]}
+            if okc2:
+                time.sleep(max(wait_s, 0.5))
+                buf2, matched2, missing2, texts2, lerr2 = await _read_expects()
+                if not lerr2:
+                    buf, matched, missing, texts = buf2, matched2, missing2, texts2
+                    out.update(buf)
+                    out["matched_logs"] = matched
+                    out["missing_logs"] = missing
+                    out["click_retry"]["matched"] = len(matched)
         if missing:
             ok = False
             out["stage"] = "expect-log"
@@ -1974,6 +1998,11 @@ async def cmd_world_click_block(b, args):
                     aim0.get("landing_foot_block_id"),)
             out["hint"] = hint
             out["logs_tail"] = [t[:200] for t in texts[-12:]]
+        else:
+            out.pop("error", None)
+            out.pop("hint", None)
+            out.pop("stage", None)
+            out.pop("logs_tail", None)
     out["ok"] = ok
     await maybe_shot()
     return out
@@ -3253,6 +3282,9 @@ async def _workbench_up(b, args, timeout=None):
                 "%s=%s" % (x["key"], x["value"]) for x in plan["relaxed_params"])
         return out
 
+    # v1.9.2：真机实测捕获态下聊天注入更容易丢消息；先释放准星（run 会在点击前重新 ensure-play）
+    _release_cursor_if_captured(b)
+
     # --- 确认真实游戏里部署了 mwtest ---
     try:
         comps = await list_components(b)
@@ -3278,7 +3310,7 @@ async def _workbench_up(b, args, timeout=None):
         return seq_base + seq_i[0]
 
     # --- ping 基线 ---
-    rp = await _chat_send_words(b, ["ping"], seq=next_seq(), timeout=timeout)
+    rp = await _workbench_chat(b, ["ping"], next_seq(), timeout)
     okp = bool(rp.get("ok"))
     if not okp:
         out["stage"] = "ping"
@@ -3326,7 +3358,7 @@ async def _workbench_up(b, args, timeout=None):
               "changed": [], "ui_opened": None}
 
     async def do_cmd(cmd, cargs):
-        r = await _chat_send_words(b, [cmd] + list(cargs), seq=next_seq(), timeout=timeout)
+        r = await _workbench_chat(b, [cmd] + list(cargs), next_seq(), timeout)
         ok = bool(r.get("ok"))
         data = r.get("data") if ok else None
         step = {"op": cmd, "cmd": cmd, "args": list(cargs), "ok": ok, "seq": r.get("seq"),
@@ -3480,6 +3512,42 @@ async def _workbench_up(b, args, timeout=None):
     return out
 
 
+def _release_cursor_if_captured(b=None):
+    """v1.9.2：真机实测捕获态下聊天注入更容易丢消息；仅在 captured=True 时切换为自由光标
+    （mwctl cursor release 是切换键，重复按会把光标重新捕获，必须先看 info）。
+    单测里的 _FakeBridge 带 mwce_fake=True，不触发真实 mwctl。"""
+    if b is not None and getattr(b, "mwce_fake", False):
+        return False, ""
+    try:
+        _, info = _mwctl("info", quiet=True, timeout=15)
+        info = info or ""
+        # 真机输出格式：`光标: (x,y)  捕获(captured): True  clip=...`；兼容无「捕获」前缀的旧格式
+        if "captured): True" in info or "captured: True" in info:
+            return _mwctl("cursor", "release", quiet=True)
+    except Exception:
+        pass
+    return False, ""
+
+
+async def _workbench_chat(b, words, seq, timeout):
+    """v1.9.2：workbench 专用聊天调用——真机偶发首次 Enter/type 丢失（聊天框没开或刚点完方块失焦），
+    每次发送前若处于捕获态先按 ~ 释放（mwctl cursor release 是切换键）；无回执时 0.6s 后重发一次。"""
+    _release_cursor_if_captured(b)
+    r = await _chat_send_words(b, words, seq=seq, timeout=timeout)
+    if (not r.get("ok") and r.get("waited_s") is not None and not r.get("rsp_line")
+            and not r.get("status")):
+        log("[workbench] %s 首次无应答，0.6s 后重发一次" % " ".join(map(str, words)))
+        _release_cursor_if_captured(b)
+        await asyncio.sleep(0.6)
+        r2 = await _chat_send_words(b, words, seq=seq, timeout=timeout)
+        if r2.get("ok") or r2.get("rsp_line") or r2.get("status"):
+            r2["retried_after_timeout"] = True
+            return r2
+        r["retry_attempted"] = True
+        r["retry_error"] = r2.get("error")
+    return r
+
+
 async def _workbench_down(b, args=None, timeout=None):
     """workbench down / --restore：按备份还原玩家位置/时间/天气/刷怪锁/预开的 UI，并清 TEST_PARAMS（mwtest param + 被测脚本 mwp）。"""
     ep = _env_presets_module()
@@ -3543,6 +3611,9 @@ async def _workbench_down(b, args=None, timeout=None):
         out["note"] = "dry-run：不连游戏，只生成还原指令计划"
         return out
 
+    # v1.9.2：down 常在 click-block 的捕获态之后立刻跑，先释放准星再发聊天，避免 Enter 被游戏吞掉
+    _release_cursor_if_captured(b)
+
     try:
         comps = await list_components(b)
     except Exception as e:
@@ -3557,7 +3628,7 @@ async def _workbench_down(b, args=None, timeout=None):
         out["hint"] = "重新部署 mwtest 后再执行 workbench down；原始基线仍在备份里"
         return out
 
-    rp = await _chat_send_words(b, ["ping"], seq=next_seq(), timeout=timeout)
+    rp = await _workbench_chat(b, ["ping"], next_seq(), timeout)
     if not rp.get("ok"):
         out["stage"] = "ping"
         out["error_kind"] = "mwtest_no_response"
@@ -3597,7 +3668,7 @@ async def _workbench_down(b, args=None, timeout=None):
             out["steps"].append(step)
             continue
         cmd, cargs = a["cmd"], list(a["args"])
-        r = await _chat_send_words(b, [cmd] + cargs, seq=next_seq(), timeout=timeout)
+        r = await _workbench_chat(b, [cmd] + cargs, next_seq(), timeout)
         step = {"cmd": cmd, "args": cargs, "ok": bool(r.get("ok")), "seq": r.get("seq"),
                 "chat": r.get("chat")}
         if r.get("ok"):
@@ -3624,7 +3695,7 @@ async def _workbench_down(b, args=None, timeout=None):
     if not okw:
         out["backup_update_error"] = errw
 
-    rf = await _chat_send_words(b, ["ping"], seq=next_seq(), timeout=timeout)
+    rf = await _workbench_chat(b, ["ping"], next_seq(), timeout)
     if rf.get("ok"):
         out["final"] = rf.get("data")
     else:
@@ -3713,7 +3784,7 @@ async def cmd_workbench(b, args):
                 ok_ep, o_ep = _mwctl("ensure-play", quiet=True, timeout=30)
                 out["ensure_play"] = {"ok": bool(ok_ep), "detail": (o_ep or "")[:200]}
             click_args = argparse.Namespace(
-                cmd="world", coordinates=target, no_aim=False, dry_run=False,
+                cmd="world", coords=target, coordinates=target, target=target, no_aim=False, dry_run=False,
                 rounds=int(getattr(args, "rounds", 8)),
                 deg_per_px=float(getattr(args, "deg_per_px", 0.165)),
                 steps=int(getattr(args, "steps", 8)),
@@ -3805,42 +3876,53 @@ def _tp_build_chat(seq, sub, key=None, value=None):
     return " ".join(parts)
 
 
-async def _tp_rpc(b, seq, chat, timeout=8.0):
-    """v1.9.1：发送一条 mwp 聊天并轮询 [TEST] RSP <enc_seq>；cmd_testparams 与 workbench 共用。"""
+async def _tp_rpc(b, seq, chat, timeout=8.0, retries=1):
+    """v1.9.1：发送一条 mwp 聊天并轮询 [TEST] RSP <enc_seq>；cmd_testparams 与 workbench 共用。
+    v1.9.2：真机发现聊天注入偶发丢消息（type 成功但游戏没收到 PlayerInputContent），
+    首次无回执时 0.6s 后用同一 seq 重发一次（set/list/clear 都幂等）。"""
     enc_seq = _chat_contract().encode_number(seq)
     timeout = float(timeout or 8.0)
     out = {"ok": False, "seq": seq, "chat": chat}
-    ok_send, detail = send_chat_text(chat)
-    out["send"] = {"ok": bool(ok_send), "detail": detail}
-    if not ok_send:
-        out["error_kind"] = "send_failed"
-        out["error"] = "聊天发送失败（mwctl type 失败）: %s" % detail
-        return out
-    t0 = time.time()
-    deadline = t0 + timeout
     marker = "[TEST] RSP " + enc_seq + " "
     rsp_line = None
-    while True:
-        try:
-            lg = await b.call("read_debug_log", {"limit": 500})
-            entries = flatten_log(lg)
-        except ToolError as e:
-            out["error_kind"] = "read_log_failed"
-            out["error"] = "read_debug_log 失败: %s" % e.message[:200]
+    attempts = 0
+    t0 = time.time()
+    while attempts <= int(retries or 0) and rsp_line is None:
+        attempts += 1
+        ok_send, detail = send_chat_text(chat)
+        out["send"] = {"ok": bool(ok_send), "detail": detail}
+        if not ok_send:
+            out["error_kind"] = "send_failed"
+            out["error"] = "聊天发送失败（mwctl type 失败）: %s" % detail
             return out
-        for e in entries:
-            msg = e.get("message") or ""
-            if marker in msg:
-                rsp_line = msg[msg.index(marker):].strip()
-        if rsp_line:
-            break
-        if time.time() >= deadline:
-            break
-        await asyncio.sleep(0.4)
+        deadline = time.time() + timeout
+        while True:
+            try:
+                lg = await b.call("read_debug_log", {"limit": 500})
+                entries = flatten_log(lg)
+            except ToolError as e:
+                out["error_kind"] = "read_log_failed"
+                out["error"] = "read_debug_log 失败: %s" % e.message[:200]
+                return out
+            for e in entries:
+                msg = e.get("message") or ""
+                if marker in msg:
+                    rsp_line = msg[msg.index(marker):].strip()
+            if rsp_line:
+                break
+            if time.time() >= deadline:
+                break
+            await asyncio.sleep(0.4)
+        if rsp_line is None and attempts <= int(retries or 0):
+            log("[tp_rpc] %s 首次无回执，0.6s 后重发一次" % chat)
+            await asyncio.sleep(0.6)
     out["waited_s"] = round(time.time() - t0, 2)
+    if attempts > 1:
+        out["attempts"] = attempts
     if not rsp_line:
         out["error_kind"] = "testparams_no_response"
-        out["error"] = "等了 %ss 没等到 [TEST] RSP %s（模组脚本内嵌 test_params.lua 并调用 TP:attach(self) 了吗？）" % (timeout, enc_seq)
+        out["error"] = "等了 %ss 没等到 [TEST] RSP %s（模组脚本内嵌 test_params.lua 并调用 TP:attach(self) 了吗？）" % (
+            round(timeout * attempts, 2), enc_seq)
         out["hint"] = "把 modgen/test_params.lua 内容放进模组脚本，初始化 MWCE_TestParams({...}) 并 TP:attach(self)；也可先用 modgen testparams set <key> <value> --dry-run 看聊天文本"
         return out
     out["rsp_line"] = rsp_line

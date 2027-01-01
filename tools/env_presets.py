@@ -176,15 +176,16 @@ def build_plan(preset, params, center=None, test_params=None):
                               "args": [str(block), str(p[0]), str(p[1]), str(p[2])],
                               "note": "附加目标方块 #%d 于 %s" % (i, p)})
 
+    # 先锁刷怪再改时间/天气：否则设成夜晚后、锁刷怪前会有几秒刷怪窗口（真机 1.9.1 实测蝙蝠可能把玩家打死）
+    if params.get("moblock"):
+        steps.append({"op": "moblock", "cmd": "moblock", "args": ["on"],
+                      "note": "锁刷怪（所有群组权重清零；放在改时间/天气前，避免夜间刷怪窗口）"})
     if params.get("time") is not None:
         steps.append({"op": "time", "cmd": "time", "args": [str(params["time"])],
                       "note": "设时间 %s 点" % params["time"]})
     if params.get("weather") is not None:
         steps.append({"op": "weather", "cmd": "weather", "args": [str(params["weather"])],
                       "note": "设当前群组天气 %s" % params["weather"]})
-    if params.get("moblock"):
-        steps.append({"op": "moblock", "cmd": "moblock", "args": ["on"],
-                      "note": "锁刷怪（所有群组权重清零）"})
 
     ui = str(params.get("ui") or "").strip()
     if ui:

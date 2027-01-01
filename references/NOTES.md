@@ -2160,6 +2160,36 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 
 ---
 
+## ㉞ 1.9.2 · 2027-01-01 · 首次真机实测（`modgen_test` 世界部署 mwtest/tp_probe，暴露并修复 5 类缺陷）
+
+> 触发：1.9.1 交付后用户质疑「吭哧吭哧写代码，一点测试都没做」，随后明确权限未受限、不要束手束脚。本轮在 vdesk session 18 启动 `E:\游戏\迷你世界\miniworldLauncher\MicroMiniNew.exe` + mwrc，`mwctl enter-world modgen_test --edit` 进入 owid `83478407011239`（编辑器初始 0 组件），真实部署组件 + 试玩 + 聊天/日志/截图验证。
+
+### 真机验证做了什么
+1. 部署 `mwtest`：`modgen run --script <installed>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8 --log-tag MWTEST` → 真实日志 `[MWTEST] BOOT ... pos=206,71,803 hours=8 ... version=1.9.1`。
+2. 部署探针 `tp_probe`（临时 `%TEMP%\mwce_tp_probe.lua` = `test_params.lua` 全文 + `TP = MWCE_TestParams({fuelNeed=10, freezeChance=1})`；`OnStart` 调 `TP:attach(self)` + print `[TPCHK] READY ok=...`）→ 日志 `[TEST] READY test_params attached`、`[TPCHK] READY ok=true err=nil fuelNeed=10`。
+3. 试玩内真机验证聊天/调试控制台：`modgen chat ping/echo/param set/param list/block`；`modgen chat fill 100 206 150 805 206 150 805` → `placed=1 failed=0 total=1`；`testmod sky/place` 经 workbench 验证；`chat block 206 149 804` → `id=100 pos=206,149,804`。
+4. 真实 `workbench run` 闭环：`run9`～`run12` 连续 4/4 全绿；`up/down` 真实执行（down 还原 moblock/tp/time/weather/param clear/mwp clear），截图结构化字段 `foreground=true`、`frame_age_ms≈33–55`、`shot.path` 完整；夜间 `--param time=23 --param weather=1` 全绿，down 后玩家回到地面 `pos=206,71,803 hours=8`。
+5. 真机过程中踩坑记录：`mwctl click X Y` 在 vdesk 下输出 `screen=design+(312,160)`，与实际 client 偏移还差约 `(+18,+37)`，精确按钮用 `mwctl find ... --click` 或 `vdesk.py click`；死亡界面「重新尝试/继续探险」都要消耗星星/迷你币（当时 0 星），按 Esc 或点「退出房间」（design≈1249,86 → 确认退出≈822,507）退出；角色若死在 150 高空，重进试玩会从高空坠落，进试玩前先在编辑器 `modgen world stand 206 72 803`（实落 206,71,803）拉回地面；`mwctl state` 偶有误判，以 `mwctl info` 的 `captured/state` + 截图为准。
+
+### 真机暴露并修复的缺陷（均先热修安装版同名文件完成复测，现已并入仓库 1.9.2）
+1. **P0 `workbench run` 必然 `internal_error: ExceptionGroup`**（`modgen\modgen.py`）：`cmd_workbench` 构造 `click_args = argparse.Namespace(cmd="world", coordinates=target, ...)`，但 `cmd_world_click_block` 解包 `getattr(args,"coords",None) or getattr(args,"target",None)` 得到 None → `TypeError: cannot unpack non-iterable NoneType object`，被顶层包成 ExceptionGroup（离线 mock 没走真实 click-block 入口）。修复：`cmd_world_click_block` 依次兼容 `coords/coordinates/target`；`click_args` 三字段都填 `coords=coordinates=target=target`。
+2. **P0 `test_params.lua` 的 `TP:set` 永远回 `ERR 1`**：`TP:set` 成功 `return old, value`，被 `handle_chat` 当成 `local old, err = self:set(...)`，新值被当错误 → 真机 `[TEST] RSP iffbh ERR 1`。修复：成功 `return old, nil`。修复后真机 `testparams set fuelNeed 1` → `OK key=fuelNeed old=10 new=1 overridden=true`；`list` → `OK count=1 overrides=fuelNeed=1`；`clear fuelNeed` → `OK cleared=1`。
+3. **P1 `click_block` 目标与平台同层被邻格挡**（`tools\env_presets\click_block.json`）：`target_offset` 原 `[0,-1,2]`（目标 y=149 与平台同层），第二次跑时准星被前方平台草方块 `[206,149,804]` 遮挡：`瞄准被挡：准星连续 3 轮被方块 100 遮挡在坐标 [206, 149, 804]`。修复：`target_offset` 改 `[0,0,2]`（目标放平台顶面 y=150，视线越过平台面），layout target 变 `[100,150,202]`。
+4. **P1 夜间刷怪窗口**（`tools\env_presets.py`）：原顺序 `sky→place×3→time→weather→moblock`，设成夜晚后锁刷怪前蝙蝠把玩家杀在 150 高空平台（死亡界面导致后续 down/聊天失败）。修复：`moblock` 移到 `time/weather` 之前（plan 顺序 `sky→place×3→moblock→time→weather→test_param×2`）。修复后夜间完整 run 通过（up 顺序 `sky > place > moblock > time > weather > test_param`）。
+5. **P1 捕获态聊天丢消息 + `cursor release` 是切换键**（`modgen\modgen.py`）：真机多次出现 `workbench down` 的 ping/tp 或连续聊天步骤无 RSP（日志完全没收到），无条件 `_mwctl("cursor","release")` 会把已 released 的光标重新捕获。修复：新增 `_release_cursor_if_captured(b=None)`，先 `mwctl info`，仅当输出含 `捕获(captured): True` 才 `cursor release`（同时兼容 `captured: True`；fake bridge `mwce_fake=True` 跳过）；新增 `_workbench_chat`：发送前释放，首次超时无 `rsp_line/status` 时等 0.6s 用同 seq 重发一次；`_workbench_up/_workbench_down` 的 ping/命令全部改走它，开头也释放一次；`_tp_rpc` 增加一次发送重试；`cmd_world_click_block` 在 vdesk 捕获态右键无 expects、方块未破坏且 `total_messages==0` 时补点一次（最多 1 次，输出 `click_retry`）。
+6. 备注：修复后的探针脚本 `tp_probe` 及 `mwtest`（1.9.1 内容）保留在 `modgen_test` 世界；最后一次夜间 run 已 down 还原（`workbench_last.json` 有 `restored_at`），玩家 206,71,803，世界残留高空平台（约 206,149,803 中心 size5 草方块 + 目标 206,150,805）。
+
+### 版本 / 测试 / 构建（1.9.2 落版）
+- 版本同步 1.9.2：`SKILL.md`、`README.md`、`references\NOTES.md`、`references\lua-api.md`、`modgen\testmod.lua`（BOOT `version=1.9.2`）、`modgen\test_params.lua`、`installer\build.ps1`、`installer\mwce.iss`、`tools\runlog.py`、`tools\vdesk_viewer.ps1`。
+- 单测：`tests\test_workday_19.py` 更新 workbench 顺序/target y=150/坐标断言并新增 `test_v192_click_block_accepts_coordinates_namespace`、`test_v192_test_params_lua_set_returns_old_nil`、`test_v192_workbench_chat_release_and_retry`；`tests\test_feedback_18.py` 版本断言升 1.9.2。单测还额外抓出 `_release_cursor_if_captured` 对真机实际输出 `捕获(captured): True` 匹配不上的问题（原只查 `captured: True`），已一并修正。
+- 全套单测：`python -W ignore -m unittest discover -s tests` **93 tests OK**（24.0s；1.9.1 基线 90 + 新增 3 项 1.9.2 回归）。
+- 构建：`installer\build.ps1 -Version 1.9.2` → `dist\MWCE-Setup-1.9.2.exe`；静默覆盖安装 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\Users\Roy\AppData\Local\Programs\MWCE"` 退出码 0，pip 重装 `miniworld-mcp 3.2.0` + `mwrc-console 2.0.1` 且 venv 依赖验证通过，`config.local.json` 保留（owid `83478407011239`、vdesk/show_actlog 保持）。
+- 哈希核对：仓库 vs 安装版 15 个关键文件（SKILL/README/NOTES/lua-api/ugc_surface×2/modgen.py/testmod.lua/test_params.lua/env_presets.py+2json/runlog.py/vdesk_viewer.ps1/mwctl.py）SHA256 全部一致（diff_count=0）；user_skills 同步 6 文件一致。
+- 安装版离线冒烟：`workbench list` 2 个预设、`click_block` `target_offset=[0,0,2]` 且描述同步；`workbench run click_block --dry-run --test-param fuelNeed=1` 的 op 顺序 `sky>place>moblock>test_param`、place 目标 `<cx+0>,<top+0>,<cz+2>`、test_param 走 `mwp e set fuelNeed nb`；`testparams set fuelNeed 1 --dry-run` / `list --seq 1234 --dry-run` 正常。
+- 构建/安装校验与 git 推送结果：见交付消息与 git 提交说明（文档本身进包，不把最终 exe 的自指 SHA 写进文档）。
+
+---
+
 ## ㉝ 1.9.1 · 2027-01-01 · 1.9.0 交付后自查修补（TEST_PARAMS 真下发 / down 关 UI 可重试 / sky 复用平台 / 参数校验）
 
 > 触发：用户追问「再检查检查还有没有漏什么东西？」。复查工作日 backlog 与 1.9.0 实现，发现 5 处实现缺口/不一致并修复；不新增范围，真机仍未部署验证。

@@ -1,4 +1,6 @@
--- modgen/test_params.lua — MWCE 1.9.1「TEST_PARAMS 条件降级」标准助手（供模组脚本内嵌/复制使用）
+-- modgen/test_params.lua — MWCE 1.9.2「TEST_PARAMS 条件降级」标准助手（供模组脚本内嵌/复制使用）
+--
+-- v1.9.2 真机修复：TP:set 成功返回 old, nil（原 return old, value 会被 handle_chat 当成 err，永远回 ERR 1）
 --
 -- 设计约定（见 SKILL.md / references/NOTES.md ㉜）：
 --   1. 模组把需要测试放宽的条件/数值集中写成 defaults 表（正式默认值，逻辑照常读 TP:get(key)）；
@@ -61,7 +63,7 @@ function MWCE_TestParams(defaults)
     else
       self.overridden[key] = value
     end
-    return old, value
+    return old, nil
   end
 
   function TP:clear(key)

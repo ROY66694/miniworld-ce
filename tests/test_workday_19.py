@@ -63,6 +63,8 @@ def _run(coro):
 
 
 class _FakeBridge:
+    mwce_fake = True
+
     def __init__(self, call_fn=None):
         self._call_fn = call_fn
         self.call_calls = []
@@ -153,12 +155,12 @@ class Workday19Test(unittest.TestCase):
         preset, params = ep.resolve_preset("click_block", {"block": "400003", "time": "23", "weather": "1", "fill": "2"})
         plan = ep.build_plan(preset, params, center=[100, 150, 200], test_params={"fuelNeed": "1", "chance": "100"})
         ops = [s["op"] for s in plan["steps"]]
-        self.assertEqual(ops, ["sky", "place", "place", "place", "time", "weather", "moblock", "test_param", "test_param"])
+        self.assertEqual(ops, ["sky", "place", "place", "place", "moblock", "time", "weather", "test_param", "test_param"])
         self.assertEqual(plan["steps"][0]["args"], ["7", "150", "grass"])
-        self.assertEqual(plan["steps"][1]["args"], ["400003", "100", "149", "202"])
-        self.assertEqual(plan["steps"][2]["args"], ["400003", "101", "149", "202"])
-        self.assertEqual(plan["steps"][3]["args"], ["400003", "102", "149", "202"])
-        self.assertEqual(plan["layout"]["target"], [100, 149, 202])
+        self.assertEqual(plan["steps"][1]["args"], ["400003", "100", "150", "202"])
+        self.assertEqual(plan["steps"][2]["args"], ["400003", "101", "150", "202"])
+        self.assertEqual(plan["steps"][3]["args"], ["400003", "102", "150", "202"])
+        self.assertEqual(plan["layout"]["target"], [100, 150, 202])
         self.assertEqual(plan["layout"]["stand"], [100, 150, 200])
         self.assertEqual(len(plan["relaxed_params"]), 2)
         self.assertEqual(plan["relaxed_params"][0]["key"], "fuelNeed")
@@ -253,14 +255,14 @@ class Workday19Test(unittest.TestCase):
             out = _run(mg.cmd_workbench(_FakeBridge(), self._up_args()))
         self.assertTrue(out["ok"], out)
         cmds = [x[0] for x in sent]
-        self.assertEqual(cmds, ["ping", "sky", "place", "time", "moblock", "ping"])
-        self.assertEqual(sent[2], ["place", "400003", "100", "149", "202"])
+        self.assertEqual(cmds, ["ping", "sky", "place", "moblock", "time", "ping"])
+        self.assertEqual(sent[2], ["place", "400003", "100", "150", "202"])
         # v1.9.1：--test-param 走 mwp 到被测脚本 test_params.lua（不再发 mwtest param）
         self.assertEqual(len(tps), 1)
         self.assertTrue(tps[0].startswith("mwp ") and tps[0].endswith(" set fuelNeed nb"), tps[0])
         self.assertNotIn(["param", "set", "fuelNeed", "1"], sent)
-        self.assertEqual(out["layout"]["target"], [100, 149, 202])
-        self.assertEqual(out["placed"][0]["pos"], [100, 149, 202])
+        self.assertEqual(out["layout"]["target"], [100, 150, 202])
+        self.assertEqual(out["placed"][0]["pos"], [100, 150, 202])
         self.assertEqual(out["relaxed_params"][0]["key"], "fuelNeed")
         self.assertEqual(out["steps"][-1]["op"], "test_param")
         self.assertTrue(out["steps"][-1]["ok"])
@@ -357,7 +359,9 @@ class Workday19Test(unittest.TestCase):
                 mock.patch.object(mg, "cmd_world_click_block", fake_click):
             o = _run(mg.cmd_workbench(_FakeBridge(), self._up_args(action="run", expect_log=["点击机器"], shot="wb")))
         self.assertTrue(o["ok"], o)
-        self.assertEqual(click_calls[0].coordinates, [100, 149, 202])
+        self.assertEqual(click_calls[0].coordinates, [100, 150, 202])
+        self.assertEqual(click_calls[0].coords, [100, 150, 202])
+        self.assertEqual(click_calls[0].target, [100, 150, 202])
         self.assertEqual(click_calls[0].expect_log, ["点击机器"])
         self.assertEqual(click_calls[0].shot, "wb")
         self.assertTrue(o["ensure_play"]["ok"])
@@ -582,6 +586,67 @@ class Workday19Test(unittest.TestCase):
         self.assertEqual(o3["error_kind"], "testparams_no_response")
         self.assertIn("test_params.lua", o3["hint"])
 
+    # ------------------------------------------------------------ v1.9.2 真机回归
+    def test_v192_click_block_accepts_coordinates_namespace(self):
+        mg = self.mg
+        ns = argparse.Namespace(coords=None, coordinates=[1, 2, 3], target=None,
+                                button="left", safe=True, allow_vdesk_left=False, shot=None,
+                                no_aim=True, dry_run=False, cmd="world", rounds=8,
+                                deg_per_px=0.165, steps=8, max_step=160, settle=0.35, wait=0.8)
+        with mock.patch.object(mg, "session_info", lambda: {"vdesk": False}):
+            out = _run(mg.cmd_world_click_block(_FakeBridge(), ns))
+        self.assertEqual(out["target"], [1, 2, 3])
+        self.assertEqual(out["stage"], "safe-left-refused")
+
+    def test_v192_test_params_lua_set_returns_old_nil(self):
+        p = os.path.join(MODGEN_DIR, "test_params.lua")
+        txt = open(p, encoding="utf-8").read()
+        self.assertIn("\n    return old, nil", txt)
+        self.assertNotIn("\n    return old, value", txt)
+        self.assertIn("OK key=", txt)
+        self.assertIn("overridden=", txt)
+
+    def test_v192_workbench_chat_release_and_retry(self):
+        mg = self.mg
+        calls = []
+
+        def fake_mwctl(*argv, quiet=False, timeout=40):
+            calls.append(list(argv))
+            if argv[:1] == ("info",):
+                return True, "窗口尺寸\n光标: 捕获(captured): True"
+            return True, "released"
+
+        with mock.patch.object(mg, "_mwctl", fake_mwctl):
+            mg._release_cursor_if_captured(_FakeBridge())
+        self.assertEqual(calls, [])  # fake bridge 不触发真实 mwctl
+        with mock.patch.object(mg, "_mwctl", fake_mwctl):
+            mg._release_cursor_if_captured(None)
+        self.assertEqual(calls, [["info"], ["cursor", "release"]])
+
+        calls2 = []
+
+        def fake_mwctl2(*argv, quiet=False, timeout=40):
+            calls2.append(list(argv))
+            if argv[:1] == ("info",):
+                return True, "光标: 捕获(captured): False"
+            return True, ""
+
+        responses = [
+            {"ok": False, "waited_s": 10.0, "error": "等了 10s 没等到"},
+            {"ok": True, "rsp_line": "[MWTEST] RSP x OK", "data": {}},
+        ]
+
+        async def fake_chat(b, words, seq=None, timeout=8.0, dry_run=False):
+            return responses.pop(0)
+
+        with mock.patch.object(mg, "_mwctl", fake_mwctl2), \
+                mock.patch.object(mg, "_chat_send_words", fake_chat), \
+                mock.patch.object(mg.asyncio, "sleep", mock.AsyncMock()):
+            r = _run(mg._workbench_chat(None, ["ping"], 1, 10.0))
+        self.assertTrue(r["ok"])
+        self.assertTrue(r.get("retried_after_timeout"))
+        self.assertEqual(calls2, [["info"], ["info"]])  # 每次发送前都检查一次捕获态
+
     # ------------------------------------------------------------ parser / lua / docs
     def test_parser_workbench_and_testparams(self):
         ap = self.mg.build_parser()
@@ -607,8 +672,8 @@ class Workday19Test(unittest.TestCase):
     def test_testmod_lua_v19_commands(self):
         p = os.path.join(MODGEN_DIR, "testmod.lua")
         txt = open(p, encoding="utf-8").read()
-        self.assertIn("version=1.9.1", txt)
-        self.assertNotIn("version=1.9.0", txt)
+        self.assertIn("version=1.9.2", txt)
+        self.assertNotIn("version=1.9.1", txt)
         self.assertNotIn("version=1.8.0", txt)
         for needle in ['cmd == "place"', 'cmd == "fill"', 'cmd == "block"', 'cmd == "param"',
                        "too_large_", "testParams = {}", "place <block>", "param set <k>",
@@ -641,11 +706,11 @@ class Workday19Test(unittest.TestCase):
         notes = open(os.path.join(ROOT, "references", "NOTES.md"), encoding="utf-8").read()
         la = open(os.path.join(ROOT, "references", "lua-api.md"), encoding="utf-8").read()
         for s in ["modgen workbench", "modgen testparams", "env_presets", "TEST_PARAMS",
-                  "MWCE-Setup-1.9.1.exe", "test_params.lua", "1.9.1", "mwp"]:
+                  "MWCE-Setup-1.9.2.exe", "test_params.lua", "1.9.2", "mwp"]:
             self.assertIn(s, skill, s)
-        for s in ["1.9.1", "workbench", "TEST_PARAMS", "MWCE-Setup-1.9.1.exe", "mwp"]:
+        for s in ["1.9.2", "workbench", "TEST_PARAMS", "MWCE-Setup-1.9.2.exe", "mwp"]:
             self.assertIn(s, readme, s)
-        self.assertIn("1.9.1", notes)
+        self.assertIn("1.9.2", notes)
         self.assertIn("mwp clear", notes)
         for s in ["block <x> <y> <z>", "place <block> <x> <y> <z>", "fill <block>", "mwp", "test_params.lua"]:
             self.assertIn(s, la, s)

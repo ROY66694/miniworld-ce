@@ -2,7 +2,7 @@
 #
 # 用法（仓库根目录或任意位置）：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1
-#   powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.9.1 -KeepStage
+#   powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.9.2 -KeepStage
 #
 # 做的事：
 #   1) installer\*.ps1 与 mwce.iss 统一转成 UTF-8 with BOM（Windows PowerShell 5.1 读中文需要 BOM）
@@ -15,7 +15,7 @@
 # 依赖：Inno Setup 6（winget install -e --id JRSoftware.InnoSetup）；installer\ChineseSimplified.isl 已在仓库里。
 param(
     [string]$RepoDir = '',
-    [string]$Version = '1.9.1',
+    [string]$Version = '1.9.2',
     [string]$Iscc = '',
     [switch]$KeepStage
 )

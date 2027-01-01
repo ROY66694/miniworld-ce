@@ -1,9 +1,9 @@
 {
   "name": "click_block",
   "title": "高空点击方块测试台",
-  "description": "在玩家当前 x/z 上空 alt 处造 size×size 平台，把目标方块放在平台中心前方 2 格（相对 0,-1,2），玩家站在平台中心；可选时间/天气/刷怪锁/预开 UI/TEST_PARAMS 覆盖。",
+  "description": "在玩家当前 x/z 上空 alt 处造 size×size 平台，把目标方块放在平台顶面、中心前方 2 格（相对 0,0,2，与平台同层并高于平台面），玩家站在平台中心；可选时间/天气/刷怪锁/预开 UI/TEST_PARAMS 覆盖。",
   "kind": "click",
-  "target_offset": [0, -1, 2],
+  "target_offset": [0, 0, 2],
   "stand_offset": [0, 0, 0],
   "suggested_expect_log": ["[MWTEST] EV PlayerClickBlock"],
   "params": {
