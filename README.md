@@ -1,4 +1,4 @@
-# 迷你造物引擎 MWCE（miniworld-ce）v1.5.0
+# 迷你造物引擎 MWCE（miniworld-ce）v1.6.0
 
 > MiniWorld Creation Engine · GitHub: https://github.com/ROY66694/miniworld-ce · License: MIT
 
@@ -6,7 +6,7 @@
 > **免责声明**：本应用通过**进程注入**（向《迷你世界》游戏进程手动映射加载 mwrc 注入器并执行 Lua 脚本）实现功能，**可能触发游戏反作弊机制并导致封号等账号处罚**。**介意者勿用**；使用本工具即视为你已了解并自行承担全部风险，作者不对任何账号处罚或损失负责。
 
 《迷你世界》PC 1.61（开发 3.0）的 **AI 模组生成工具链** —— 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 道具 prefab / 模组包（.mod）/ 触发器 / 自定义 UI 界面 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（**正式发布由用户在游戏里手工完成**）。
-2026-12-26 打包（2026-12-27 更新：⑳ 外部反馈 18 条修复 + vdesk 诊断 → ㉑ 安装向导 → ㉒ 主界面 1.0.1 → ㉓ 提示词先查 Skill 1.0.2 → ㉔ 1.1.0《冰封末日》反馈全修 → ㉕ 1.2.0 少看图：ocr-roi / snap / world aim 闭环 / click-block / 测试规范 → ㉖ 1.3.0 运行档案 runlog / 虚拟桌面监视窗（能看能点）/ vdesk 队列通道 / P0 修复 → ㉗ 1.4.0 测试模组 testmod + 聊天联动契约 + `modgen chat` + `run --log-tag` + UI 回调证实 + OCR 修复 → ㉘ 1.5.0 实际使用反馈修复：UI 顶栏脚本卡死红线、autoSizeType/短节点 ID、`run --fresh-ui`、`ensure-play`、click-block 遮挡与站位、日志等待、`ui inspect/style/raw-lua`、state 区分界面脚本）。
+2026-12-26 打包（2026-12-27 更新：⑳ 外部反馈 18 条修复 + vdesk 诊断 → ㉑ 安装向导 → ㉒ 主界面 1.0.1 → ㉓ 提示词先查 Skill 1.0.2 → ㉔ 1.1.0《冰封末日》反馈全修 → ㉕ 1.2.0 少看图：ocr-roi / snap / world aim 闭环 / click-block / 测试规范 → ㉖ 1.3.0 运行档案 runlog / 虚拟桌面监视窗（能看能点）/ vdesk 队列通道 / P0 修复 → ㉗ 1.4.0 测试模组 testmod + 聊天联动契约 + `modgen chat` + `run --log-tag` + UI 回调证实 + OCR 修复 → ㉘ 1.5.0 实际使用反馈修复：UI 顶栏脚本卡死红线、autoSizeType/短节点 ID、`run --fresh-ui`、`ensure-play`、click-block 遮挡与站位、日志等待、`ui inspect/style/raw-lua`、state 区分界面脚本 → ㉙ 1.6.0 反馈收尾：`modgen play` 组合冒烟、`ui add` 默认沿用模板 label autoSizeType、`img-import --node` 短 ID、`logs --follow` 真流式 NDJSON）。
 
 ---
 
@@ -37,9 +37,9 @@
 - Python 3.11 ~ 3.13（建 venv 用）
 - 可选：`minidive3.0mcp`（只有 `modgen.py world …` 子命令需要；路径在 `config.local.json` 的 `minidive_root` 或环境变量 `MINIDIVE_ROOT` 里配，见下方「配置」）
 
-## 一键安装（Windows 安装包 `MWCE-Setup-1.5.0.exe`）
+## 一键安装（Windows 安装包 `MWCE-Setup-1.6.0.exe`）
 
-装好环境最省事的方式：拿 `MWCE-Setup-1.5.0.exe`（发行版或仓库 `dist\`；自己从源码打见文末「构建安装包」），双击按向导走。
+装好环境最省事的方式：拿 `MWCE-Setup-1.6.0.exe`（发行版或仓库 `dist\`；自己从源码打见文末「构建安装包」），双击按向导走。
 
 1. **安装目录**：默认 `%LOCALAPPDATA%\Programs\MWCE`（per-user 可写 —— modgen 运行时要在这里写 `config.local.json`、`modgen\logs\`）。需要管理员权限（写 SYSTEM 计划任务、装 Python、改空密码策略要用）。
 2. **迷你世界目录**：向导自动探测（运行中的游戏进程 / 卸载注册表）并预填，可改、可留空（之后在 `config.local.json` 的 `"game_dir"` 改）。
@@ -53,7 +53,7 @@
    - 桌面快捷方式「MWCE」（打开主界面）/ 开机自启日志窗
 7. 安装末尾自动运行 `installer\install_config.ps1`：写 `config.local.json` → 随机生成 mwrc token（替换占位符 `CHANGE_ME_MWRC_TOKEN`）并同步 `inject\mwrc_connect.json` 与 `%USERPROFILE%\mwrc_inject\mwrc_connect.json` → 把 `InjectorAPC.exe / MwrcLoader_mm.dll / inject.lua / mwrc_connect.json` 放进 `%USERPROFILE%\mwrc_inject` → 建 venv 装依赖并验证 → 结果写到 `<安装目录>\install_result.txt` 并弹窗摘要（有 `[WARN]` 也不影响已完成的项，可按提示补）。
 
-静默安装（脚本 / 批量）：`MWCE-Setup-1.5.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<目录>" /TASKS="vdesk,showlog"`。
+静默安装（脚本 / 批量）：`MWCE-Setup-1.6.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<目录>" /TASKS="vdesk,showlog"`。
 
 ### 卸载
 
@@ -319,6 +319,15 @@ $mg = '<PKG>\modgen\modgen.py'
 7. **2027-01-01 Windows 真机验收（清单 1–7 全过）顺手修掉 8 处**：① `runlog.close_round` 在 Windows 上删仍打开中的 `current.txt` 被 PermissionError 吞掉 → 句柄外再删；② 监视窗会话字段读 `state.json.session_id`（回退 `agent.json.session`）；③ `vdesk.py _send_queue` 读完 `resp\<id>.txt` 即删；④ 监视窗 `Send-AgentCmd` 同样删 resp；⑤ 监视窗接管联锁加 1.7s 自回声窗口（`OwnEchoUntil`），自己连点不再被自己刚发的命令误判「AI 正在操作」；⑥ agent 进程不在（子会话断连/被杀）→ 监视窗立刻写 `<round>\agent_dead` + emit `[vdesk/agent][warn]`，判定立刻红字「卡住：agent … 不在了」不等 30/60s；⑦ `runlog.py status_info` 读 `agent_dead` 立刻判 stuck（末事件去重）；⑧ `vdesk.py viewer` 用 `CREATE_NO_WINDOW` 拉起，不再挂住调用方 shell。单测 `tests\test_runlog.py` 增至 9 项全过。详见 `references\NOTES.md` ㉖⑧。
 8. 安装包：`dist\MWCE-Setup-1.3.0.exe`（3.03 MB，2027-01-01 含上述修复重建；构建会打印 SHA256，具体值记在该次 git 提交说明里——因为文档本身进包，写进 README 会自指对不上）；已静默覆盖安装到本机，安装后文件与仓库哈希一致、`config.local.json` 保留（`vdesk_blank_password=true` 等），并用新装文件 `restart → status → stop` 冒烟通过（session 6 起来又注销、轮次 closed、current.txt 清除、无残留游戏进程）。
 
+## 2027-01-01 更新（㉙：1.6.0 — 1.5.0 反馈收尾：play 组合冒烟 / label 默认样式 / img-import 短 ID / logs 真流式）
+
+1. **`modgen play` 组合冒烟**：编辑器态自动点试玩 → `--fresh-ui` 隐藏残留 UI → `mwctl ensure-play` 切准星 → 可选 `--move-to/--stand-offset` 站位 → `--target X Y Z` 走 `world click-block` + `--expect-log` 断言 → `--shot [TAG]` 截图；默认留在试玩，`--back-to-editor` 才回编辑器；不带 `--target` 也能只做进试玩→清 UI→切准星→(可选)断言→截图，用于 UI/流程冒烟。
+2. **`ui add` 新 label 默认样式 + 百分比 flag 真落地**：加 label（或 `--children` 子树含 label）时先读工程里同类 label，沿用已启用的 `autoSizeType`；找不到模板就回退 3；add 后通过 Lua `SetAutoSizeType` 应用到新增 label 并返回 `default_label_style`；`--no-default-label-style` 可关。真机发现 `ui_node add` 忽略 attrs 里的 `*IsPer` flag（1.5.0 只塞 attrs 实际不生效）→ 现在 add 后再用 Lua `SetPosXIsPer/SetPosYIsPer/SetWidthIsPer/SetHeightIsPer(false)` 真正写入并返回 `auto_percent_applied`；`ui add` 遇编辑器未开返回 hint 不再 traceback。
+3. **`ui img-import --node` 短 ID**：先解析 `_12` → 完整节点 ID，解析失败直接返回错误，不浪费图片入库。
+4. **`modgen logs --follow` 真流式**：新匹配日志立即以 NDJSON 逐行打到 stdout（`{"event":"log","seq":N,"waited":...,"time":...,"level":...,"cmp_name":...,"message":...,"param":...}`），`--timeout` 到后再输出汇总 JSON（含 `streamed` / `stream_format:"ndjson"`）；`mwctl logs` 透传显示。
+5. 新增单测 `tests\test_followup_16.py`（6 项），全套 37 项通过。其余 1.5.0 修复保留不变。
+6. **1.6.0 真机验证（2027-01-01）**：vdesk 子会话启动迷你世界 1.62.12 进 modgen_test 编辑器，实测通过：`ui add` 默认 label autoSizeType（fallback 3 与 template 3 两种来源）、短父 ID、`ui get` 回读/无 warnings、`ui add` 百分比 flag 真写入（`ui get _10` 四项 false）、`ui img-import --node _3` 短 ID 绑定+save、`modgen play --shot` 从编辑器进入试玩→fresh-ui→ensure-play→截图、`modgen play --target ... --stand-offset ...` 调 `world click-block` 命中并点击、`--expect-log` 断言命中、`modgen play --back-to-editor` 回编辑器、`logs --follow --grep` 真流出 3 行 NDJSON（0.74/1.78/2.47s）再出汇总。测后已删测试脚本组件/UI 工程（list/ui list 归零）、确认目标方块未被破坏、停 vdesk 并清掉残留 mwrc/bridge。真机期间修掉 2 个离线没覆盖的问题：`ui_node add` 不认 `*IsPer` flag（改为 add 后 Lua setter），`cmd_world_click_block` 只读 `args.coords` 不认 `--target`（已兼容）。
+
 ## 2027-01-01 更新（㉘：1.5.0 — 实际使用反馈修复轮）
 
 > 来源：另一对话在《冰封末日》中使用 MWCE 1.4.0 的实测反馈。**本节功能只完成代码与离线单测（31 项 OK），尚未实机复核**；安装包与真机冒烟见下方「1.5.0 收尾」。
@@ -361,8 +370,8 @@ $mg = '<PKG>\modgen\modgen.py'
 
 ```powershell
 # 依赖 Inno Setup 6（一次）：winget install -e --id JRSoftware.InnoSetup
-powershell -ExecutionPolicy Bypass -File installer\build.ps1                 # → dist\MWCE-Setup-1.5.0.exe
-powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.5.0  # 改版本号
+powershell -ExecutionPolicy Bypass -File installer\build.ps1                 # → dist\MWCE-Setup-1.6.0.exe
+powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.6.0  # 改版本号
 ```
 
 - `installer\build.ps1` 会：把 `installer\*.ps1` 与 `mwce.iss` 统一转 **UTF-8 with BOM**（Windows PowerShell 5.1 读中文需要）→ 用 PS 5.1 语法解析器自检 3 个 ps1 → `robocopy` 把仓库 stage 到 `installer\build\stage`（排除 `.git / dist / installer / build / decrypted / venv / .venv / __pycache__ / logs / node_modules`、`config.local.json / *.pyc / *.log`）→ 安全检查（stage 里出现 `config.local.json` 或 `vdesk_password_dpapi` 密文直接拒绝打包）→ 调 `ISCC.exe` 编译 → 打印大小 + SHA256。

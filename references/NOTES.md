@@ -2002,3 +2002,47 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 修正 `logs --follow` help 文案为「到 timeout 后统一返回（非流式逐条打印）」后重建安装包并二次静默安装（先确认无 mwrc/game 进程）：exit 0、`venv 依赖验证通过（ok 3.2.0 2.0.1）`；9 个关键文件（SKILL/README/modgen/testmod/mwctl/runlog/vdesk_viewer/NOTES/test_feedback_15）哈希与仓库全部一致；`config.local.json` 保留（脚本提示未勾选空密码回环属既有配置，沿用 `vdesk_blank_password=true`）。
 - 安装后 CLI 冒烟：用安装目录 venv Python 跑 `modgen ui/world/logs/run --help`、`mwctl ensure-play --help`、`mwctl snap --help` 均 exit 0；新子命令/参数都在。`vdesk.py status` 显示无残留会话（vdesk 未启动）。`user_skills\miniworld-ce` 的 SKILL/NOTES/mwctl 已同步为本轮版本。
 
+
+---
+
+## ㉙ 1.6.0 · 2027-01-01 · 1.5.0 反馈收尾（剩余 3 项 + logs 真流式）
+
+> 本轮把 1.5.0「未做」清掉：`modgen play` 组合冒烟、`ui add` 默认沿用模板 label 的 autoSizeType、`img-import --node` 短 ID、`logs --follow` 真流式。离线单测 37 项 + **2027-01-01 真机全程验证**（vdesk 子会话 + 迷你世界 1.62.12 + mwrc；测完已清理测试组件/UI 工程并停 vdesk/mwrc）。
+
+### 新增/修改
+1. **`modgen play` 组合冒烟**（`cmd_play`）：
+   - 状态机：编辑器态（isEditorMode=true）→ fixwin + 清日志 + 点 runModel（8s 未进重试一次，最多 `--enter-timeout` 30s）→ 已在试玩态（false）自动跳过进入；其他状态直接报 stage=state。
+   - 进试玩后：默认 `fresh_ui` 调 `hide_all_ui_views`（`--no-fresh-ui` 关）→ 默认 capture 调 `mwctl ensure-play --timeout/--retries`（`--no-capture` 关）→ 有 `--target X Y Z` 时复用 `cmd_world_click_block`（支持 `--button/--rounds/--steps/--max-step/--settle/--wait/--move-to/--stand-offset/--expect-log`）→ 无 target 时可单独 `--move-to` 传送 + `--expect-log` 清缓存等 `--wait` 后断言。
+   - 结束：`--shot [TAG]`（默认 TAG=play_smoke）调 `mwctl snap --json`；默认留在试玩，`--back-to-editor` 才 `ensure_editor` 退出。返回 steps[]/entered_playtest/fresh_ui/ensure_play/click_block/shot，失败带 stage/error/hint。
+   - 新纯函数 `_match_log_expects`（也在无 target 的 expect 断言里用）。
+2. **`ui add` 默认 label 样式**：新增 `--no-default-label-style`（默认启用）。当 `--type label` 或 `--children` 子树含 label 时：
+   - add 前读 `get_ui_tree`（`_ui_open_tree` 兜底 open_editor），收集已有 label 的 `ui_node get` attrs，`_ui_pick_label_style(rows, fallback=3)` 选第一个 `_hasAutoSizeType=true` 的 `autoSizeType`；没有就回退 3（`source=template|fallback`）。
+   - add 后重新读树，对比 add 前 id 集合找出新增 label；逐个读 attrs，已启用则 skipped，否则走 `UI_ANCHOR_LUA` 的 `node:SetAutoSizeType(N)`，结果写 `default_label_style{autoSizeType,source,from_node_id,from_name,applied_to,skipped,errors}` 并加 note。**注意：改完仍需 `ui save`。**
+   - 纯函数：`_ui_type_name`、`_ui_spec_has_label`、`_ui_pick_label_style`。
+3. **`img-import --node` 短 ID**：在导入图片前先 `_resolve_ui_node_id` 解析；解析失败直接 `{ok:false,stage:"node",error}`，不浪费图片入库；成功则 `ui_set` 用完整 id，返回 `node`（完整）+ `node_input`（原输入）。
+4. **`logs --follow` 真流式**：`_cmd_logs_watch` 每轮发现新条目就 `print(json.dumps({"event":"log","seq":N,"waited":s,..._log_entry_public(e)}, ensure_ascii=False), flush=True)`；结束后主流程仍输出汇总 JSON（新增 `streamed`/`stream_format:"ndjson"`/`stream_note`）。`--wait-new` 非 follow 语义不变。新纯函数 `_log_entry_public`（汇总 entries 与流式事件共用）。
+5. 文档：SKILL §2 顶部新增 v1.6.0 提要、`play` 速查、`ui add`/`img-import`/`logs` 说明；README 新增 ㉙ 段落；版本号升 1.6.0。
+
+### 验证
+- `python -m py_compile modgen\modgen.py scripts\mwctl.py` OK；`python -m unittest discover -s tests` → **Ran 37 tests OK**（新增 `tests\test_followup_16.py` 6 项：spec 含 label、模板优先/fallback 选择、日志断言匹配、日志公共结构、play 摘要）。
+- 安装版 venv Python 跑 `modgen play --help`、`logs --help` 均可解析。
+
+### 1.6.0 真机验证（2027-01-01，vdesk session 16 + modgen_test 世界）
+真机跑下来发现并修掉 2 个离线单测没覆盖的问题：
+- **`ui_node add` 不认 attrs 里的 `*IsPer` flag**：1.5.0 的「ui add 自动关百分比」只把 flag 塞进 attrs，真机 `ui get` 仍是 true。1.6.0 改为 add 后重读树对比新增节点，再用 `UI_ANCHOR_LUA` 调 `node:SetPosXIsPer/SetPosYIsPer/SetWidthIsPer/SetHeightIsPer(false)`，输出 `auto_percent_applied`。修后实测新 label `_10` 四个 flag 全为 False。
+- **`cmd_world_click_block` 只认 `args.coords`**：`modgen play --target` 调它时报 AttributeError；改成 `getattr(args,"coords",None) or getattr(args,"target",None)`。
+- 另：`ui add` 的 `ui_node` 调用加 ToolError 捕获（未 `ui open` 时返回 `{ok:false,error,hint}` 不再抛整段 traceback）。
+
+真机结果：
+1. `ui create --name mwce_t160 --template hud_status_panel`（uiid `7725770242706365351-9303`）→ `ui inspect` 3 个模板 label 都 `_hasAutoSizeType:false`。
+2. `ui add --type label --parent _1`（短父 ID）→ `default_label_style.source=fallback autoSizeType=3`，`applied_to` 新节点 `_9`，`autoSizeType(3)=true`；`ui get _9` 回读 `_hasAutoSizeType:true, autoSizeType:3, horizontalAlign:1, verticalAlign:1, warnings:[]`；`ui save saved:true`。
+3. 再 add label `_10` → `default_label_style.source=template`（取到 `_9` 的 3）；`auto_percent_applied` 四项 flags 写入；`ui get _10` 回读四个 `*IsPer=false` + `autoSizeType:3`。
+4. `ui img-import --png temp.png --name mwce_t160_icon --uiid <U> --node _3` → 成功；`node` 返回完整 `7725770242706365351-9303_3`、`node_input:"_3"`、`resId:"8_s_1422646183_601286166885576713"`、`idSettled:true`、`applied:["resId"]`、`saved:true`。
+5. `modgen play --shot play_smoke`（编辑器态）→ 自动点 runModel（18.49s 内进入，8s 后按原逻辑重试点击一次）→ fresh-ui `HideUIView -> True` → ensure-play `captured=True (0.17s)` → snap 成功；截图确认为试玩/准星态且测试 UI 已隐藏。
+6. `modgen play --target 212 71 800 --stand-offset 0 2 2 --shot play_click --wait 0.5`（已在试玩态自动跳过进入）→ 5 轮瞄准命中方块 100 → click 成功 → snap；从编辑器进入的步骤也验证了。
+7. 临时部署周期 print 脚本（`MWCE_T160_FOLLOW_TICK` 每 0.8s）→ `modgen logs --follow --grep MWCE_T160_FOLLOW_TICK --interval 0.3 --timeout 3` 真流出 3 行 NDJSON（waited 0.74/1.78/2.47s，seq 1/2/3）+ 汇总 JSON（streamed:3, stream_format:"ndjson"）。
+8. `modgen play --target 212 71 800 --stand-offset 0 2 2 --expect-log MWCE_T160_FOLLOW_TICK --wait 0.8 --shot play_expect` → click-block matched_logs count=2，missing=[]，ok:true。
+9. 退出：`modgen play --no-fresh-ui --no-capture --back-to-editor` → clicked m2_EditorBackBtn，1.09s 回编辑器；`modgen delete --uiid <c...>` 删测试脚本组件、`modgen ui delete --uiid <U> --confirm` 删测试 UI 工程；`list` count=0、`ui list` total=0；目标方块 (212,71,800) 复核仍为 id=100；vdesk stop 注销 session 16，残留 mwrc/bridge 进程已停，11460 无监听。
+- 真机遗留：导入的测试图 `mwce_t160_icon` 可能仍在 modgen_test 地图图片库（UI 工程已删；未单独删图库条目）；`%TEMP%\mwce_t160_*` 已清理。
+- 待实机：无（本轮四项主要功能均真机验证）。
+

@@ -1307,7 +1307,7 @@ async def cmd_world_aim(b, args):
 async def cmd_world_click_block(b, args):
     """`modgen world click-block X Y Z`（v1.2.0）：先对准方块 → 对屏幕中心真点一下 → 可选日志断言。
     v1.5.0：支持 --move-to/--stand-offset；瞄准被挡时把 blocked_by 提到顶层并给出明确遮挡信息。"""
-    tx, ty, tz = args.coords
+    tx, ty, tz = getattr(args, "coords", None) or getattr(args, "target", None)
     target = [int(tx), int(ty), int(tz)]
     btn = getattr(args, "button", "left") or "left"
     out = {"ok": False, "target": target, "button": btn, "click_design": list(CENTER_DESIGN)}
@@ -1775,7 +1775,9 @@ def _filter_logs(flat, args):
 
 
 async def _cmd_logs_watch(b, args):
-    """v1.5.0：--wait-new / --follow。先记下当前匹配日志，轮询 read_debug_log，只返回新出现的条目。"""
+    """v1.5.0：--wait-new / --follow。先记下当前匹配日志，轮询 read_debug_log，只返回新出现的条目。
+    v1.6.0：--follow 改为真流式——每发现新条目立刻以 NDJSON 打到 stdout（每行 {"event":"log",...}），
+    结束后再输出最终汇总 JSON（不写 --out 时也这样）。"""
     follow = bool(getattr(args, "follow", False))
     wait_new = bool(getattr(args, "wait_new", False))
     interval = max(0.1, float(getattr(args, "interval", 0.5) or 0.5))
@@ -1788,6 +1790,7 @@ async def _cmd_logs_watch(b, args):
                 "hint": "游戏内调试日志没开：先在调试面板打开「全量监控」并触发一次脚本。"}
     seen = _logs_baseline(_filter_logs(flatten_log(lg), args))
     collected = []
+    streamed = 0
     timed_out = False
     while True:
         remain = timeout - (time.time() - t0)
@@ -1798,13 +1801,19 @@ async def _cmd_logs_watch(b, args):
         try:
             lg = await b.call("read_debug_log", {"limit": 500})
         except ToolError as e:
-            return {"ok": False, "error": e.message[:400]}
+            return {"ok": False, "error": e.message[:400], "streamed": streamed,
+                    "watch": "follow" if follow else "wait-new"}
         filt = _filter_logs(flatten_log(lg), args)
         new = _new_log_entries(seen, filt)
         for e in new:
             sig = _log_entry_sig(e)
             seen[sig] = seen.get(sig, 0) + 1
             collected.append(e)
+            if follow:
+                ev = {"event": "log", "seq": streamed + 1, "waited": round(time.time() - t0, 2)}
+                ev.update(_log_entry_public(e))
+                print(json.dumps(ev, ensure_ascii=False), flush=True)
+                streamed += 1
         if wait_new and not follow and collected:
             break
     tail = int(getattr(args, "tail", 50) or 0)
@@ -1815,10 +1824,12 @@ async def _cmd_logs_watch(b, args):
         "timed_out": timed_out and not collected,
         "waited": round(time.time() - t0, 2),
         "new_count": len(collected), "returned": len(shown),
-        "entries": [{"time": e.get("ts"), "level": e.get("level_name"), "cmp_name": e.get("cmp_name"),
-                     "cmpid": e.get("cmpid"), "script_type": e.get("script_type"),
-                     "message": e.get("message"), "param": e.get("param")} for e in shown],
+        "entries": [_log_entry_public(e) for e in shown],
     }
+    if follow:
+        out["streamed"] = streamed
+        out["stream_format"] = "ndjson"
+        out["stream_note"] = "新日志已逐条实时输出为 NDJSON 行（event=log）；本对象是结束时汇总。"
     if wait_new and not follow and not collected:
         out["error"] = "等了 %.1fs 没有出现新的匹配日志" % timeout
         out["hint"] = "确认游戏在前台未暂停（mwctl focus），或用 --grep/--component 放宽过滤条件。"
@@ -1897,6 +1908,166 @@ async def cmd_run(b, args):
                        log_tags=getattr(args, "log_tag", None),
                        fresh_ui=getattr(args, "fresh_ui", False))
     return rep
+
+
+async def cmd_play(b, args):
+    """v1.6.0：组合冒烟命令。
+    编辑器态自动点「试玩」进入 → fixwin → --fresh-ui 隐藏残留 UI → mwctl ensure-play 切到准星捕获态
+    → （有 --target）可先 --move-to/--stand-offset 换站位，再 world click-block → --expect-log 断言
+    → mwctl snap 截图 → 默认留在试玩；加 --back-to-editor 才退出。
+    已在试玩态（isEditorMode=false）则跳过「进入试玩」，直接做后面的步骤。
+    不带 --target 时只做：进试玩→清 UI→切准星→(可选)传送/等日志断言→截图，可用于 UI/流程冒烟。
+    """
+    t0 = time.time()
+    steps = []
+    out = {"ok": False, "action": "play", "steps": steps}
+    target = [int(v) for v in args.target] if getattr(args, "target", None) else None
+    if target:
+        out["target"] = target
+    move_to = getattr(args, "move_to", None)
+    stand_offset = getattr(args, "stand_offset", None)
+    if stand_offset and not target:
+        out["error"] = "--stand-offset 需要同时给 --target X Y Z（偏移相对目标方块计算）"
+        out["duration_s"] = round(time.time() - t0, 2)
+        return out
+    if move_to and stand_offset:
+        out["error"] = "--move-to 和 --stand-offset 只能给一个"
+        out["duration_s"] = round(time.time() - t0, 2)
+        return out
+
+    async def take_shot():
+        if not getattr(args, "shot", None):
+            return None
+        ok_s, sout = _mwctl("snap", args.shot, "--json", quiet=True)
+        out["shot"] = {"ok": bool(ok_s), "tag": args.shot, "detail": sout}
+        steps.append("snap %s -> %s" % (args.shot, "ok" if ok_s else "FAIL"))
+        return ok_s
+
+    def finish(ok=None):
+        if ok is not None:
+            out["ok"] = bool(ok)
+        out["duration_s"] = round(time.time() - t0, 2)
+        return out
+
+    st = await get_state(b)
+    out["state_before"] = st
+    if st == "true":
+        _mwctl("fixwin", quiet=True)
+        try:
+            await b.call("read_debug_log", {"limit": 1, "clear": True})
+        except ToolError:
+            pass
+        path = await click_node(b, "runModel")
+        steps.append("click runModel -> %s" % path)
+        if not path:
+            out["stage"] = "enter-play"
+            out["error"] = "找不到/点不到编辑器里的试玩按钮（runModel）"
+            return finish(False)
+        enter_t0 = time.time()
+        deadline = enter_t0 + float(getattr(args, "enter_timeout", 30.0) or 30.0)
+        entered, retried = False, False
+        while time.time() < deadline:
+            st2 = await get_state(b)
+            if st2 == "false":
+                entered = True
+                break
+            if not retried and time.time() > enter_t0 + 8:
+                retried = True
+                p2 = await click_node(b, "runModel", quiet=True)
+                steps.append("retry click runModel -> %s" % p2)
+            await asyncio.sleep(0.5)
+        out["entered_playtest"] = entered
+        if not entered:
+            out["stage"] = "enter-play"
+            out["error"] = "点了 runModel 但 %.0fs 内 isEditorMode 没变 false" % float(getattr(args, "enter_timeout", 30.0) or 30.0)
+            return finish(False)
+        _mwctl("fixwin", quiet=True)
+    elif st == "false":
+        out["entered_playtest"] = False
+        out["already_playing"] = True
+    else:
+        out["stage"] = "state"
+        out["error"] = "当前不在编辑器或试玩态（isEditorMode=%s）；先在编辑器里打开世界" % st
+        return finish(False)
+
+    if getattr(args, "fresh_ui", True):
+        fu = await hide_all_ui_views(b)
+        out["fresh_ui"] = fu
+        steps.append("fresh-ui -> ok=%s %s" % (fu.get("ok"), (fu.get("detail") or fu.get("error") or "")[:120]))
+
+    if getattr(args, "capture", True):
+        et = float(getattr(args, "ensure_timeout", 15.0) or 15.0)
+        rt = int(getattr(args, "retries", 4) or 4)
+        ok_ep, ep = _mwctl("ensure-play", "--timeout", str(et), "--retries", str(rt),
+                           quiet=True, timeout=max(40.0, et + 15.0))
+        out["ensure_play"] = {"ok": bool(ok_ep), "detail": ep}
+        steps.append("ensure-play -> %s" % ("ok" if ok_ep else "FAIL"))
+        if not ok_ep:
+            out["stage"] = "ensure-play"
+            out["error"] = "mwctl ensure-play 失败（没切到准星捕获态）: %s" % (ep or "")[:200]
+            out["hint"] = "确认游戏在前台试玩；残留 UI 可加 --fresh-ui，或手动 mwctl ensure-play 看细节"
+            await take_shot()
+            return finish(False)
+
+    if target:
+        cb = await cmd_world_click_block(b, args)
+        out["click_block"] = cb
+        steps.append("click-block %s -> %s%s" % (
+            target, "ok" if cb.get("ok") else "FAIL",
+            (" @" + str(cb.get("stage"))) if cb.get("stage") else ""))
+        if not cb.get("ok"):
+            out["stage"] = cb.get("stage") or "click-block"
+            out["error"] = cb.get("error") or "点方块失败"
+            if cb.get("hint"):
+                out["hint"] = cb.get("hint")
+            if cb.get("blocked_by"):
+                out["blocked_by"] = cb.get("blocked_by")
+            await take_shot()
+            return finish(False)
+    else:
+        if move_to:
+            ok_m, detail = await _set_ugc_player_pos(b, [int(v) for v in move_to])
+            await asyncio.sleep(0.4)
+            out["stand"] = {"ok": bool(ok_m), "move_to": list(move_to), "detail": detail}
+            steps.append("stand %s -> %s" % (list(move_to), "ok" if ok_m else "FAIL"))
+            if not ok_m:
+                out["stage"] = "stand"
+                out["error"] = "传送玩家失败: %s" % detail
+                await take_shot()
+                return finish(False)
+        expects = list(getattr(args, "expect_log", None) or [])
+        if expects:
+            try:
+                await b.call("read_debug_log", {"limit": 1, "clear": True})
+                out["logs_cleared"] = True
+            except Exception as exc:
+                out["logs_cleared"] = False
+                out["logs_clear_error"] = str(exc)[:160]
+            await asyncio.sleep(max(0.0, float(getattr(args, "wait", 0.8) or 0.0)))
+            try:
+                lg = await b.call("read_debug_log", {"limit": 500})
+                texts = [entry_text(e) for e in flatten_log(lg)]
+            except Exception as exc:
+                out["stage"] = "log"
+                out["error"] = "读调试日志失败: %s" % str(exc)[:200]
+                await take_shot()
+                return finish(False)
+            matched, missing = _match_log_expects(texts, expects)
+            out["matched_logs"], out["missing_logs"] = matched, missing
+            if missing:
+                out["stage"] = "expect-log"
+                out["error"] = "没在调试日志里找到: %s" % " | ".join(missing)
+                out["logs_tail"] = [t[:200] for t in texts[-12:]]
+                await take_shot()
+                return finish(False)
+
+    await take_shot()
+    if getattr(args, "back_to_editor", False):
+        ok_b, bsteps = await ensure_editor(b)
+        steps.extend(bsteps)
+        out["back_to_editor"] = ok_b
+    out["ok"] = True
+    return finish(True)
 
 
 async def cmd_chat(b, args):
@@ -2659,6 +2830,72 @@ def _ui_normalize_add_spec(spec, notes=None):
     return spec
 
 
+# ---- v1.6.0：ui add 新 label 默认沿用模板同类 label 的 autoSizeType ----
+UI_LABEL_AUTOSIZE_FALLBACK = 3
+
+
+def _ui_type_name(n):
+    """节点 dict 的类型名归一化（label/texture/...，纯函数）。"""
+    if not isinstance(n, dict):
+        return ""
+    return str(n.get("uiTypeName") or n.get("uiType") or "").strip().lower()
+
+
+def _ui_spec_has_label(spec):
+    """--type / --children 的 JSON 里是否含 label 节点（纯函数）。"""
+    if not isinstance(spec, dict):
+        return False
+    t = str(spec.get("ui_type") or spec.get("type") or spec.get("uiTypeName")
+            or spec.get("uiType") or "").strip().lower()
+    if t == "label":
+        return True
+    return any(_ui_spec_has_label(c) for c in (spec.get("children") or []))
+
+
+def _ui_pick_label_style(rows, fallback=None):
+    """从已有 label 行里挑默认 autoSizeType。优先模板里已启用 autoSizeType 的同类 label；
+    都没有（或读不到 attrs）时回退 fallback。rows: [{node_id,name,attrs}]（纯函数）。"""
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        attrs = r.get("attrs")
+        if not isinstance(attrs, dict):
+            continue
+        has_auto = attrs.get("_hasAutoSizeType", attrs.get("hasAutoSizeType"))
+        av = attrs.get("autoSizeType")
+        if has_auto is True and av is not None:
+            try:
+                val = int(av)
+            except Exception:
+                continue
+            return {"autoSizeType": val, "source": "template",
+                    "from_node_id": r.get("node_id"), "from_name": r.get("name")}
+    if fallback is not None:
+        return {"autoSizeType": int(fallback), "source": "fallback",
+                "from_node_id": None, "from_name": None}
+    return None
+
+
+def _log_entry_public(e):
+    """日志条目 → 对外统一精简结构（summary 与 --follow 流式事件共用，纯函数）。"""
+    return {"time": e.get("ts"), "level": e.get("level_name"), "cmp_name": e.get("cmp_name"),
+            "cmpid": e.get("cmpid"), "script_type": e.get("script_type"),
+            "message": e.get("message"), "param": e.get("param")}
+
+
+def _match_log_expects(texts, expects):
+    """在一组日志文本里按子串断言；返回 (matched, missing)。纯函数。"""
+    matched, missing = [], []
+    for need in list(expects or []):
+        hits = [t for t in texts if need in t]
+        if hits:
+            matched.append({"expect": need, "hit": True, "count": len(hits),
+                            "sample": hits[-1][:220]})
+        else:
+            missing.append(need)
+    return matched, missing
+
+
 def _looks_full_ui_node_id(s):
     s = str(s or "")
     return ("-" in s and "_" in s and len(s) > 16)
@@ -3008,6 +3245,12 @@ async def cmd_ui(b, args):
             ok, steps = await ensure_editor(b)
             if not ok:
                 return {"ok": False, "error": "需要先在编辑器里（当前 state=%s）" % st, "steps": steps}
+        resolved_img_node = None
+        if args.uiid and args.node:
+            # v1.6.0：img-import --node 也接受 _12 短 ID（先解析，避免图片入库后才发现节点找不到）
+            resolved_img_node, nerr = await _resolve_ui_node_id(b, args.uiid, args.node)
+            if nerr:
+                return {"ok": False, "action": "img-import", "stage": "node", "error": nerr}
         before = _parse_img_list(await b.lua(UI_IMG_LIST_LUA))
         if before is None:
             return {"ok": False, "action": "img-import", "stage": "list", "error": "读取地图图片库失败（当前不在世界/编辑器上下文？）"}
@@ -3080,9 +3323,11 @@ async def cmd_ui(b, args):
                "resId": res_id, "width": ent["width"], "height": ent["height"], "size": ent["size"],
                "logicId": logic_id, "idSettled": settled, "settleIters": iters, "tempPng": dst}
         if args.uiid and args.node:
-            r = await b.call("ui_set", {"target": "node", "uiid": args.uiid, "node_id": args.node,
+            nid = resolved_img_node or args.node
+            r = await b.call("ui_set", {"target": "node", "uiid": args.uiid, "node_id": nid,
                                         "props": {"resId": res_id}})
-            out["node"] = args.node
+            out["node"] = nid
+            out["node_input"] = args.node
             out["applied"] = r.get("applied")
             if not args.no_save:
                 sv = await b.call("ui_project", {"action": "save", "uiid": args.uiid})
@@ -3208,6 +3453,9 @@ async def cmd_ui(b, args):
         if args.name:
             a["name"] = args.name
         auto_per_flags = []
+        children_has_label = False
+        attrs_obj = {}
+        children_list = []
         if args.attrs:
             try:
                 attrs_obj = json.loads(args.attrs)
@@ -3224,17 +3472,164 @@ async def cmd_ui(b, args):
             except Exception as exc:
                 return {"ok": False, "error": "--children 不是合法 JSON: %s" % exc}
             if isinstance(child_obj, list):
+                children_list = child_obj
                 for ch in child_obj:
                     _ui_normalize_add_spec(ch, auto_per_flags)
+                    if _ui_spec_has_label(ch):
+                        children_has_label = True
             else:
+                children_list = [child_obj]
                 _ui_normalize_add_spec(child_obj, auto_per_flags)
+                children_has_label = _ui_spec_has_label(child_obj)
             a["children"] = child_obj
-        r = await b.call("ui_node", a)
+
+        # v1.6.0：加 label 时默认沿用模板里同类 label 的 autoSizeType（避免新节点 _hasAutoSizeType:false
+        # 导致 horizontalAlign/verticalAlign 设置成功但渲染仍贴左上角）；读不到模板时回退 3。
+        # 同时记录 add 前节点 id：add 后用来定位新节点并补做 *IsPer（ui_node add 不认这些 flag）。
+        want_label_style = (str(args.type).strip().lower() == "label" or children_has_label)
+        label_style = None
+        before_label_ids = set()
+        need_tree_before = ((want_label_style and not getattr(args, "no_default_label_style", False))
+                            or bool(auto_per_flags))
+        if need_tree_before:
+            t_before, _tn = await _ui_open_tree(b, uiid)
+            rows = []
+            if t_before:
+                nodes_before = _walk_ui_nodes(t_before.get("root") or {})
+                before_label_ids = {str(n.get("id")) for n in nodes_before if n.get("id")}
+                if want_label_style and not getattr(args, "no_default_label_style", False):
+                    for n in nodes_before:
+                        if _ui_type_name(n) != "label":
+                            continue
+                        attrs = {}
+                        try:
+                            g = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": n.get("id")})
+                            attrs = _ui_attrs_of(g)
+                        except ToolError:
+                            pass
+                        rows.append({"node_id": n.get("id"), "name": n.get("name"), "attrs": attrs})
+            if want_label_style and not getattr(args, "no_default_label_style", False):
+                label_style = _ui_pick_label_style(rows, fallback=UI_LABEL_AUTOSIZE_FALLBACK)
+                if label_style is None:
+                    label_style = {"autoSizeType": UI_LABEL_AUTOSIZE_FALLBACK, "source": "fallback",
+                                   "from_node_id": None, "from_name": None}
+
+        try:
+            r = await b.call("ui_node", a)
+        except ToolError as exc:
+            return {"ok": False, "action": "add", "error": "ui_node add 失败: %s" % exc.message[:300],
+                    "hint": "如果提示 UI editor is not open，先 `modgen ui open --uiid %s` 再 add。" % uiid}
         out = {"ok": True, "action": "add", "result": r}
         if auto_per_flags:
             out["auto_percent_flags"] = auto_per_flags
             out["note"] = ("数值型 x/y/width/height 已自动补 *IsPer=false（像素语义）；"
                            "如本来就要百分比定位，请在 attrs 里显式写 *_IsPer:true。")
+        t_after = None
+        new_nodes = []
+        if auto_per_flags or (want_label_style and label_style):
+            t_after, _tn2 = await _ui_open_tree(b, uiid)
+            if t_after:
+                for n in _walk_ui_nodes(t_after.get("root") or {}):
+                    if str(n.get("id")) not in before_label_ids:
+                        new_nodes.append(n)
+
+        if auto_per_flags:
+            # ui_node add 忽略 attrs 里的 *IsPer flag（真机 1.6.0 实测仍为 true）→ add 后用 Lua anchor setter 补
+            specs = []
+            def _push_spec(spec):
+                if not isinstance(spec, dict):
+                    return
+                specs.append(spec)
+                for c in (spec.get("children") or []):
+                    _push_spec(c)
+            root_spec = {"ui_type": args.type, "name": args.name, "attrs": attrs_obj}
+            _push_spec(root_spec)
+            for ch in children_list:
+                _push_spec(ch)
+            # add 后树顺序 = 先根后子树；数量对得上按序配，否则按 name 配
+            pairs = []
+            if len(specs) == len(new_nodes):
+                pairs = list(zip(new_nodes, specs))
+            else:
+                by_name = {}
+                for sp in specs:
+                    nm = sp.get("name")
+                    if nm:
+                        by_name.setdefault(nm, []).append(sp)
+                used = set()
+                for n in new_nodes:
+                    cand = by_name.get(n.get("name")) or []
+                    sp = next((x for x in cand if id(x) not in used), None)
+                    if sp is not None:
+                        used.add(id(sp))
+                        pairs.append((n, sp))
+            applied_flags = []
+            flag_errs = []
+            setter_map = (("posXIsPer", "SetPosXIsPer"), ("posYIsPer", "SetPosYIsPer"),
+                          ("widthIsPer", "SetWidthIsPer"), ("heightIsPer", "SetHeightIsPer"))
+            for n, sp in pairs:
+                sp_attrs = sp.get("attrs") or {}
+                lines = []
+                names = []
+                for key, setter in setter_map:
+                    if isinstance(sp_attrs.get(key), bool):
+                        lines.append('try("%s", function() node:%s(%s) end)' % (
+                            key, setter, "true" if sp_attrs[key] else "false"))
+                        names.append("%s=%s" % (key, sp_attrs[key]))
+                if not lines:
+                    continue
+                nid = n.get("id")
+                try:
+                    txt = await b.lua(UI_ANCHOR_LUA % (lua_str(uiid), lua_str(nid), "\n".join(lines)))
+                    ok_flag = (isinstance(txt, str) and not txt.startswith("ERR") and "=false" not in txt)
+                    if ok_flag:
+                        applied_flags.append({"node_id": nid, "flags": names, "detail": txt[:120]})
+                    else:
+                        flag_errs.append("%s: %s" % (nid, str(txt)[:160]))
+                except ToolError as exc:
+                    flag_errs.append("%s: %s" % (nid, exc.message[:160]))
+            out["auto_percent_applied"] = applied_flags
+            if flag_errs:
+                out["auto_percent_errors"] = flag_errs
+
+        if want_label_style and label_style:
+            applied_labels, skipped_labels, style_errors = [], [], []
+            new_labels = [n for n in new_nodes if _ui_type_name(n) == "label"]
+            if not new_labels:
+                style_errors.append("add 后读不到新增的 label 节点（get_ui_tree 失败或树没刷新）")
+            for n in new_labels:
+                nid = n.get("id")
+                attrs = {}
+                try:
+                    g = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": nid})
+                    attrs = _ui_attrs_of(g)
+                except ToolError:
+                    pass
+                if attrs.get("_hasAutoSizeType") is True:
+                    skipped_labels.append({"node_id": nid, "reason": "already_enabled",
+                                           "autoSizeType": attrs.get("autoSizeType")})
+                    continue
+                av = int(label_style["autoSizeType"])
+                snippet = 'try("autoSizeType(%d)", function() node:SetAutoSizeType(%d) end)' % (av, av)
+                try:
+                    txt = await b.lua(UI_ANCHOR_LUA % (lua_str(uiid), lua_str(nid), snippet))
+                    ok_style = (isinstance(txt, str) and not txt.startswith("ERR")
+                                and "=false" not in txt)
+                    if ok_style:
+                        applied_labels.append({"node_id": nid, "autoSizeType": av, "detail": txt[:120]})
+                    else:
+                        style_errors.append("%s: %s" % (nid, str(txt)[:160]))
+                except ToolError as exc:
+                    style_errors.append("%s: %s" % (nid, exc.message[:160]))
+            out["default_label_style"] = {
+                "autoSizeType": label_style["autoSizeType"], "source": label_style["source"],
+                "from_node_id": label_style.get("from_node_id"), "from_name": label_style.get("from_name"),
+                "applied_to": applied_labels, "skipped": skipped_labels, "errors": style_errors,
+            }
+            if applied_labels:
+                out["note"] = ((out.get("note") + " ") if out.get("note") else "") + (
+                    "已按模板同类 label 启用 autoSizeType=%s（新 label 否则对齐可能不生效）；改完记得 ui save。"
+                    % label_style["autoSizeType"])
         return out
 
     if act == "set":
@@ -4069,7 +4464,7 @@ def build_parser():
     lgp.add_argument("--wait-new", dest="wait_new", action="store_true",
                      help="先记下当前日志，等到出现新的匹配日志再返回（超时返回 ok:false）")
     lgp.add_argument("--follow", action="store_true",
-                     help="持续轮询收集新出现的匹配日志，--timeout 到后统一返回（非流式逐条打印）")
+                     help="实时跟踪：新匹配日志立刻以 NDJSON 逐行打印（{\"event\":\"log\",...}），--timeout 到后追加汇总 JSON")
     lgp.add_argument("--interval", type=float, default=0.5, help="--wait-new/--follow 轮询间隔秒（默认 0.5）")
     lgp.add_argument("--timeout", type=float, default=15.0, help="--wait-new/--follow 最长等待秒（默认 15）")
     add_out(lgp)
@@ -4090,6 +4485,36 @@ def build_parser():
         p = sub.add_parser(cmdname)
         add_run_args(p)
         add_out(p)
+
+    pl = sub.add_parser("play", help="v1.6.0：组合冒烟——进试玩→隐藏残留UI→切准星→(换站位)→点方块→断言日志→截图")
+    pl.add_argument("--target", nargs=3, type=int, metavar=("X", "Y", "Z"), default=None,
+                    help="要点击的方块坐标；不给则只做进试玩/清UI/切准星/(可选)断言/截图")
+    pl.add_argument("--button", choices=["left", "right"], default="left",
+                    help="left=左键（默认，触发 PlayerClickBlock）/ right=右键（使用/交互）")
+    pl.add_argument("--rounds", type=int, default=8, help="瞄准最多轮数（默认 8）")
+    pl.add_argument("--deg-per-px", dest="deg_per_px", type=float, default=0.165)
+    pl.add_argument("--steps", type=int, default=8)
+    pl.add_argument("--max-step", dest="max_step", type=int, default=160)
+    pl.add_argument("--settle", type=float, default=0.35)
+    pl.add_argument("--wait", type=float, default=0.8, help="点完/等日志前等多久（秒，默认 0.8）")
+    pl.add_argument("--expect-log", dest="expect_log", action="append", default=None, metavar="SUBSTR",
+                    help="要求出现在调试日志里的子串（可多次=AND）；点方块时点前会清日志缓存，避免旧日志误判")
+    pl.add_argument("--move-to", dest="move_to", nargs=3, type=int, metavar=("X", "Y", "Z"),
+                    help="点击前先用 Actor:SetPosition 传送到该站位（无 --target 时也会单独执行）")
+    pl.add_argument("--stand-offset", dest="stand_offset", nargs=3, type=int, metavar=("DX", "DY", "DZ"),
+                    help="传送到 目标方块+偏移 的位置（需要 --target），如 1 1 0")
+    pl.add_argument("--shot", nargs="?", const="play_smoke", default=None, metavar="TAG",
+                    help="结束后 mwctl snap 截图（省略 TAG 默认 play_smoke）")
+    pl.add_argument("--no-fresh-ui", dest="fresh_ui", action="store_false", default=True,
+                    help="跳过进试玩后的 HideUIView（默认会清掉所有残留 UI）")
+    pl.add_argument("--no-capture", dest="capture", action="store_false", default=True,
+                    help="跳过 mwctl ensure-play（不切准星捕获态；做纯 UI 冒烟时用）")
+    pl.add_argument("--ensure-timeout", type=float, default=15.0, help="ensure-play 超时秒（默认 15）")
+    pl.add_argument("--retries", type=int, default=4, help="ensure-play 重试轮数（默认 4）")
+    pl.add_argument("--enter-timeout", type=float, default=30.0, help="点试玩后等待进游戏的秒数（默认 30）")
+    pl.add_argument("--back-to-editor", action="store_true",
+                    help="冒烟结束后退出试玩回编辑器（默认留在试玩态方便继续检查）")
+    add_out(pl)
 
     hl = sub.add_parser("heal")
     add_run_args(hl)
@@ -4308,6 +4733,8 @@ def build_parser():
     ua.add_argument("--name", default=None)
     ua.add_argument("--attrs", default=None, help='属性 JSON，如 \'{"x":20,"y":20,"width":200,"height":32,"text":"标题"}\'')
     ua.add_argument("--children", default=None, help='子节点数组 JSON 或 @文件；每项 {ui_type/name/attrs/children}')
+    ua.add_argument("--no-default-label-style", dest="no_default_label_style", action="store_true",
+                    help="新 label 不自动沿用模板同类 label 的 autoSizeType（默认会沿用，模板没有则用 3）")
     add_out(ua)
 
     use = us.add_parser("set", help="改节点通用属性（x/y/width/height/alpha/visible/...）")
@@ -4564,9 +4991,10 @@ def _modgen_summary(args, out):
         return "组件 %s 个" % out.get("count")
     if c == "logs":
         if out.get("watch"):
-            return "调试日志 %s：新增 %s 条（等 %.2fs%s）" % (
-                out.get("watch"), out.get("new_count"), out.get("waited") or 0,
-                "，超时" if out.get("timed_out") else "")
+            return "调试日志 %s：新增 %s 条%s（等 %.2fs%s）" % (
+                out.get("watch"), out.get("new_count"),
+                ("（实时流式 %s 条）" % out.get("streamed")) if out.get("streamed") else "",
+                out.get("waited") or 0, "，超时" if out.get("timed_out") else "")
         return "调试日志 共%s条 匹配%s 返回%s%s" % (
             out.get("total_messages"), out.get("matched"), out.get("returned"),
             "，已清空缓存" if out.get("cleared") else "")
@@ -4575,6 +5003,12 @@ def _modgen_summary(args, out):
     if c in ("run", "closed-loop"):
         return "脚本 %s → %s" % (os.path.basename(str(getattr(args, "script", "") or "")),
                                  "通过" if out.get("ok") else ("需要修复" if out.get("need_fix") else "未通过"))
+    if c == "play":
+        tgt = getattr(args, "target", None)
+        return "试玩冒烟%s → %s%s" % (
+            (" 点方块%s" % (list(tgt),)) if tgt else "",
+            "通过" if out.get("ok") else "未通过",
+            (" @%s" % out.get("stage")) if out.get("stage") else "")
     if c == "heal":
         return "自修 %s → %s%s" % (os.path.basename(str(getattr(args, "script", "") or "")),
                                    "通过" if out.get("ok") else "未通过",
@@ -4932,6 +5366,8 @@ async def main(argv):
                         out = await cmd_check(b, args)
                     elif args.cmd in ("run", "closed-loop"):
                         out = await cmd_run(b, args)
+                    elif args.cmd == "play":
+                        out = await cmd_play(b, args)
                     elif args.cmd == "heal":
                         out = await cmd_heal(b, args)
                     elif args.cmd == "delete":
@@ -5000,7 +5436,7 @@ async def main(argv):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
     # exit code
-    if args.cmd in ("run", "closed-loop", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script", "chat"):
+    if args.cmd in ("run", "closed-loop", "play", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script", "chat"):
         if out.get("ok"):
             return 0
         if out.get("need_fix"):
