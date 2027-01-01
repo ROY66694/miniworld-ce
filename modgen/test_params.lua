@@ -1,4 +1,4 @@
--- modgen/test_params.lua — MWCE 1.9.0「TEST_PARAMS 条件降级」标准助手（供模组脚本内嵌/复制使用）
+-- modgen/test_params.lua — MWCE 1.9.1「TEST_PARAMS 条件降级」标准助手（供模组脚本内嵌/复制使用）
 --
 -- 设计约定（见 SKILL.md / references/NOTES.md ㉜）：
 --   1. 模组把需要测试放宽的条件/数值集中写成 defaults 表（正式默认值，逻辑照常读 TP:get(key)）；
@@ -20,7 +20,6 @@
 --     [TEST] RSP <seq> ERR <msg>
 
 local TP_DEC = { a = "0", b = "1", c = "2", d = "3", e = "4", f = "5", g = "6", h = "7", i = "8", j = "9", k = "-", l = "." }
-local TP_DIG = { ["0"] = "a", ["1"] = "b", ["2"] = "c", ["3"] = "d", ["4"] = "e", ["5"] = "f", ["6"] = "g", ["7"] = "h", ["8"] = "i", ["9"] = "j" }
 
 local function tp_dec(tok)
   return (tostring(tok or ""):gsub("[a-l]", TP_DEC))
@@ -136,6 +135,9 @@ function MWCE_TestParams(defaults)
       script:AddTriggerEvent(TriggerEvent.PlayerInputContent, function(self2, event)
         local raw = nil
         if type(event) == "table" then raw = event.content end
+        if raw == nil and type(event) == "table" and type(event.CurEventParam) == "table" then
+          raw = event.CurEventParam.EventString
+        end
         if raw == nil and type(event) == "table" then raw = event.EventString end
         if type(raw) == "string" and raw:match("^%s*mwp%s+") then self:handle_chat(raw) end
       end)

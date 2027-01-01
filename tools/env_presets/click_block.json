@@ -10,7 +10,7 @@
     "block": {"type": "int", "default": 100, "min": 1, "desc": "目标方块数字 id（默认 100 草方块；可填 modgen world id-map 得到的自定义方块 id）"},
     "fill": {"type": "int", "default": 0, "min": 0, "max": 16, "desc": "额外并排放几个同类方块（默认 0，最多 16）"},
     "ground": {"type": "str", "default": "grass", "desc": "平台方块：auto / grass / brown / 数字 id"},
-    "size": {"type": "int", "default": 7, "min": 3, "max": 15, "desc": "平台边长（奇数，3~15）"},
+    "size": {"type": "int", "default": 7, "min": 3, "max": 15, "odd": true, "desc": "平台边长（奇数，3~15）"},
     "alt": {"type": "int", "default": 150, "min": 20, "max": 250, "desc": "平台高度 y（绝对值，默认 150）"},
     "time": {"type": "optional_int", "default": null, "min": 0, "max": 23, "desc": "可选：设定小时 0~23"},
     "weather": {"type": "optional_int", "default": null, "min": 1, "max": 6, "desc": "可选：设定当前群组天气 1~6"},

@@ -90,11 +90,14 @@ def _coerce(spec, key, value):
             raise PresetError("参数 %s=%d 小于最小值 %s" % (key, v, spec["min"]))
         if spec.get("max") is not None and v > int(spec["max"]):
             raise PresetError("参数 %s=%d 大于最大值 %s" % (key, v, spec["max"]))
+        if spec.get("odd") and v % 2 == 0:
+            raise PresetError("参数 %s=%d 必须是奇数（平台边长为奇数，避免实际尺寸向上取整）" % (key, v))
         return v
     if t == "optional_int":
         if value is None or str(value).strip() in ("", "null", "none", "None"):
             return None
-        return _coerce({"type": "int", "min": spec.get("min"), "max": spec.get("max")}, key, value)
+        return _coerce({"type": "int", "min": spec.get("min"), "max": spec.get("max"),
+                        "odd": spec.get("odd")}, key, value)
     if t == "bool":
         if isinstance(value, bool):
             return value
@@ -197,8 +200,9 @@ def build_plan(preset, params, center=None, test_params=None):
 
     relaxed = []
     for k, v in (test_params or {}).items():
-        steps.append({"op": "test_param", "cmd": "param", "args": ["set", str(k), str(v)],
-                      "note": "TEST_PARAMS 覆盖 %s=%s" % (k, v)})
+        # op=test_param 由 workbench 走 `mwp` 协议下发到被测脚本的 test_params.lua（不是 mwtest 的 param 表）
+        steps.append({"op": "test_param", "cmd": "mwp", "args": ["set", str(k), str(v)],
+                      "note": "TEST_PARAMS 覆盖 %s=%s（mwp 下发 + [TEST] RSP 回执确认）" % (k, v)})
         relaxed.append({"key": str(k), "value": str(v), "note": "测试覆盖（放宽），正式默认值不改"})
 
     layout = {

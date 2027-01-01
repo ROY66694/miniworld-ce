@@ -1,4 +1,4 @@
--- modgen/testmod.lua — MWCE 1.9.0 「mwtest」测试模组（调试控制台）
+-- modgen/testmod.lua — MWCE 1.9.1 「mwtest」测试模组（调试控制台）
 -- 作用：在试玩态给 AI/工具一条「聊天框 → 测试模组 → 调试日志」的双向通道，
 --       并提供常用测试环境命令（时间/天气/刷怪锁/空降平台/放方块/填方块/查询/参数覆盖/状态回读）。
 --
@@ -19,7 +19,7 @@
 --   weather <id>             设玩家所在生物群系组的天气（实测合法 id 1..6；1=默认晴）
 --   moblock on|off           锁刷怪：把所有群组刷怪权重清零 / 还原
 --   tp <x> <y> <z>           传送玩家
---   sky [size] [alt] [block] 在玩家当前 x/z 上空 alt 处造 size×size 平台并传送上去（默认 5 / 150）
+--   sky [size] [alt] [block] 在玩家当前 x/z 上空 alt 处造 size×size 平台并传送上去（默认 5 / 150；已有同种平台则复用并返回 reused）
 --                            block: auto（默认，沿用脚下方块，空则草方块 100）| grass(100) | brown(101) | 数字 id
 --   echo <token>             原样回显（验通道）
 --   block <x> <y> <z>        查询方块 id
@@ -117,7 +117,7 @@ local function build_sky(size, alt, blocktok)
   local py = top - 1
   local r = (size - 1) / 2
   local groundId, block_src = resolve_sky_block(blocktok, cx, y, cz)
-  local placed, skipped = 0, 0
+  local placed, skipped, reused = 0, 0, 0
   for dx = -r, r do
     for dz = -r, r do
       local bx, bz = cx + dx, cz + dz
@@ -129,13 +129,14 @@ local function build_sky(size, alt, blocktok)
           skipped = skipped + 1
         end
       else
+        if Block:GetBlockID(bx, py, bz) == groundId then reused = reused + 1 end
         skipped = skipped + 1
       end
     end
   end
   local ok = Actor:SetPosition(u, cx, top, cz)
   return "tp=" .. tostring(ok) .. " pos=~" .. enc(cx) .. "," .. enc(top) .. "," .. enc(cz)
-    .. " placed=~" .. enc(placed) .. " skipped=~" .. enc(skipped) .. " size=~" .. enc(size)
+    .. " placed=~" .. enc(placed) .. " skipped=~" .. enc(skipped) .. " reused=~" .. enc(reused) .. " size=~" .. enc(size)
     .. " block=~" .. enc(groundId) .. " block_src=" .. tostring(block_src)
 end
 
@@ -327,7 +328,7 @@ function Script:OnStart()
   local g = World:GetBiomeGroup(math.floor(x), math.floor(z))
   logline("[MWTEST] BOOT uin=" .. tostring(u) .. " pos=" .. tostring(x) .. "," .. tostring(y) .. "," .. tostring(z)
     .. " hours=" .. tostring(World:GetHours()) .. " daytime=" .. tostring(World:IsDaytime())
-    .. " biomegroup=" .. tostring(g) .. " version=1.9.0")
+    .. " biomegroup=" .. tostring(g) .. " version=1.9.1")
   local evs = {
     "PlayerClickBlock", "PlayerUseItem", "BlockPlaceBy",
     "UIButtonClick", "UIButtonTouchBegin", "UIButtonTouchEnd", "UIBtnClick", "UIButtonLongPress", "UIGridClick",

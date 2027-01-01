@@ -101,6 +101,23 @@ class Workday19Test(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("MWCE_WORKBENCH_BACKUP", None)
 
+    def _tp_mock(self, calls, fail_marker=None):
+        """模拟 workbench 通过 _tp_rpc 走 mwp 到被测脚本 test_params.lua 的往返。"""
+        async def fake_rpc(bb, seq, chat, timeout=8.0):
+            calls.append(chat)
+            if fail_marker and fail_marker in chat:
+                return {"ok": False, "seq": seq, "chat": chat, "error_kind": "testparams_no_response",
+                        "error": "等了 timeout 秒没等到 [TEST] RSP",
+                        "hint": "把 modgen/test_params.lua 内容放进模组脚本并 TP:attach(self)"}
+            data = {}
+            if " set " in chat:
+                parts = chat.split()
+                data = {"key": parts[3], "new": parts[4]}
+            elif " clear" in chat:
+                data = {"cleared": "1"}
+            return {"ok": True, "seq": seq, "chat": chat, "rsp": "OK", "data": data}
+        return fake_rpc
+
     # ------------------------------------------------------------ env_presets
     def test_presets_registry_and_validation(self):
         ep = self.ep
@@ -117,6 +134,11 @@ class Workday19Test(unittest.TestCase):
             ep.resolve_preset("click_block", {"nope": 1})
         with self.assertRaises(ep.PresetError):
             ep.get_preset("../evil")
+        # v1.9.1：平台边长必须是奇数（testmod sky 会自动把偶数 +1，若不拦住 layout 会与实际不符）
+        with self.assertRaises(ep.PresetError):
+            ep.resolve_preset("click_block", {"size": "6"})
+        with self.assertRaises(ep.PresetError):
+            ep.resolve_preset("empty_sky", {"size": "4"})
         with self.assertRaises(ep.PresetError):
             ep.resolve_preset("click_block", {"block": "abc"})
         with self.assertRaises(ep.PresetError):
@@ -220,21 +242,28 @@ class Workday19Test(unittest.TestCase):
     def test_workbench_up_saves_backup_and_records_layout(self):
         mg = self.mg
         sent = []
+        tps = []
 
         async def fake_list(bb):
             return [{"display_name": "mwtest"}]
 
         with mock.patch.object(mg, "list_components", fake_list), \
-                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)):
+                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock(tps)):
             out = _run(mg.cmd_workbench(_FakeBridge(), self._up_args()))
         self.assertTrue(out["ok"], out)
         cmds = [x[0] for x in sent]
-        self.assertEqual(cmds, ["ping", "sky", "place", "time", "moblock", "param", "ping"])
+        self.assertEqual(cmds, ["ping", "sky", "place", "time", "moblock", "ping"])
         self.assertEqual(sent[2], ["place", "400003", "100", "149", "202"])
-        self.assertEqual(sent[5], ["param", "set", "fuelNeed", "1"])
+        # v1.9.1：--test-param 走 mwp 到被测脚本 test_params.lua（不再发 mwtest param）
+        self.assertEqual(len(tps), 1)
+        self.assertTrue(tps[0].startswith("mwp ") and tps[0].endswith(" set fuelNeed nb"), tps[0])
+        self.assertNotIn(["param", "set", "fuelNeed", "1"], sent)
         self.assertEqual(out["layout"]["target"], [100, 149, 202])
         self.assertEqual(out["placed"][0]["pos"], [100, 149, 202])
         self.assertEqual(out["relaxed_params"][0]["key"], "fuelNeed")
+        self.assertEqual(out["steps"][-1]["op"], "test_param")
+        self.assertTrue(out["steps"][-1]["ok"])
         bk = json.load(open(os.environ["MWCE_WORKBENCH_BACKUP"], encoding="utf-8"))
         self.assertEqual(bk["preset"], "click_block")
         self.assertEqual(bk["original"]["pos"], "100.4,64.0,200.6")
@@ -269,18 +298,22 @@ class Workday19Test(unittest.TestCase):
         mg = self.mg
         # 先 up 建立备份
         sent = []
+        tps = []
 
         async def fake_list(bb):
             return [{"display_name": "mwtest"}]
 
         with mock.patch.object(mg, "list_components", fake_list), \
-                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)):
+                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock(tps)):
             up = _run(mg.cmd_workbench(_FakeBridge(), self._up_args()))
         self.assertTrue(up["ok"])
         sent.clear()
+        tps.clear()
         dargs = argparse.Namespace(action="down", preset=None, timeout=1.0, dry_run=False)
         with mock.patch.object(mg, "list_components", fake_list), \
-                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)):
+                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock(tps)):
             out = _run(mg.cmd_workbench(_FakeBridge(), dargs))
         self.assertTrue(out["ok"], out)
         cmds = [x[0] for x in sent]
@@ -289,12 +322,16 @@ class Workday19Test(unittest.TestCase):
         self.assertEqual(sent[3], ["time", "10"])
         self.assertEqual(sent[4], ["weather", "2"])
         self.assertEqual(sent[5], ["param", "clear"])
+        # v1.9.1：还要通过 mwp clear 清掉被测脚本的 TEST_PARAMS
+        self.assertEqual(len(tps), 1)
+        self.assertTrue(tps[0].startswith("mwp ") and tps[0].endswith(" clear"), tps[0])
         bk = json.load(open(os.environ["MWCE_WORKBENCH_BACKUP"], encoding="utf-8"))
         self.assertIn("restored_at", bk)
         self.assertFalse(bk["moblock_locked"])
         # 第二次 down 拒绝
         with mock.patch.object(mg, "list_components", fake_list), \
-                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)):
+                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock(tps)):
             out2 = _run(mg.cmd_workbench(_FakeBridge(), dargs))
         self.assertFalse(out2["ok"])
         self.assertEqual(out2["error_kind"], "already_restored")
@@ -315,6 +352,7 @@ class Workday19Test(unittest.TestCase):
 
         with mock.patch.object(mg, "list_components", fake_list), \
                 mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock([])), \
                 mock.patch.object(mg, "_mwctl", lambda *a, **k: (True, "captured")), \
                 mock.patch.object(mg, "cmd_world_click_block", fake_click):
             o = _run(mg.cmd_workbench(_FakeBridge(), self._up_args(action="run", expect_log=["点击机器"], shot="wb")))
@@ -326,13 +364,14 @@ class Workday19Test(unittest.TestCase):
         self.assertIn("down", o)
         self.assertTrue(o["down"]["ok"])
         self.assertEqual(o["shot"]["path"], "C:/a.png")
-        # down 清理 param clear
+        # down 清理 param clear（mwtest 调试表 + 被测脚本 mwp clear）
         self.assertIn(["param", "clear"], sent)
 
         # --keep：不自动 down，备份保持活跃
         sent.clear()
         with mock.patch.object(mg, "list_components", fake_list), \
                 mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock([])), \
                 mock.patch.object(mg, "_mwctl", lambda *a, **k: (True, "captured")), \
                 mock.patch.object(mg, "cmd_world_click_block", fake_click):
             o2 = _run(mg.cmd_workbench(_FakeBridge(), self._up_args(action="run", keep=True)))
@@ -354,6 +393,7 @@ class Workday19Test(unittest.TestCase):
 
         with mock.patch.object(mg, "list_components", fake_list), \
                 mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock([])), \
                 mock.patch.object(mg, "_mwctl", lambda *a, **k: (True, "captured")), \
                 mock.patch.object(mg, "cmd_world_click_block", fake_click):
             o = _run(mg.cmd_workbench(_FakeBridge(), self._up_args(action="run")))
@@ -390,6 +430,105 @@ class Workday19Test(unittest.TestCase):
         self.assertEqual(opened, ["772-1"])
         self.assertEqual(out2["layout"]["ui"], "772-1")
         self.assertEqual(out2["steps"][-1]["op"], "ui_open")
+
+    def test_workbench_up_test_param_no_response_and_reused_sky(self):
+        mg = self.mg
+        sent = []
+        tps = []
+
+        async def fake_list(bb):
+            return [{"display_name": "mwtest"}]
+
+        with mock.patch.object(mg, "list_components", fake_list), \
+                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock(tps, fail_marker="set fuelNeed")):
+            o = _run(mg.cmd_workbench(_FakeBridge(), self._up_args()))
+        self.assertFalse(o["ok"])
+        self.assertEqual(o["error_kind"], "testparams_no_response")
+        self.assertEqual(o["stage"], "test_param")
+        self.assertIn("test_params.lua", o["hint"])
+        bk = json.load(open(os.environ["MWCE_WORKBENCH_BACKUP"], encoding="utf-8"))
+        self.assertNotIn("restored_at", bk)
+
+        # 上次 down 留下的高空平台：sky placed=0 但 reused>0 应复用成功，不是报错
+        os.environ["MWCE_WORKBENCH_BACKUP"] = os.path.join(self.tmp, "wb_reused.json")
+        sent2 = []
+        base_chat = self._chat_mock(sent2)
+
+        async def fake_chat_reused(bb, words, seq=None, timeout=8.0, dry_run=False):
+            if words and words[0] == "sky":
+                sent2.append(list(words))
+                return {"ok": True, "cmd": "sky", "seq": seq,
+                        "data": {"ok": "true", "placed": 0, "skipped": 49, "reused": 49}, "chat": "mw x sky"}
+            return await base_chat(bb, words, seq=seq, timeout=timeout, dry_run=dry_run)
+
+        with mock.patch.object(mg, "list_components", fake_list), \
+                mock.patch.object(mg, "_chat_send_words", fake_chat_reused):
+            o2 = _run(mg.cmd_workbench(_FakeBridge(), self._up_args(test_param=None)))
+        self.assertTrue(o2["ok"], o2)
+        self.assertTrue(any("reused=49" in w for w in o2.get("warnings", [])), o2.get("warnings"))
+
+    def test_workbench_down_closes_ui_and_retries_after_partial_failure(self):
+        mg = self.mg
+        bk_path = os.environ["MWCE_WORKBENCH_BACKUP"]
+        base = {"preset": "click_block",
+                "original": {"pos": "1.0,2.0,3.0", "hours": 5, "weather": 1},
+                "baseline": {"pos": "1.0,2.0,3.0", "hours": 5, "weather": 1},
+                "moblock_locked": False, "ui_opened": "772-1",
+                "test_params": {"fuelNeed": "1"}, "placed": [], "layout": {}}
+        with open(bk_path, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+
+        async def fake_list(bb):
+            return [{"display_name": "mwtest"}]
+
+        hidden = []
+        tps = []
+
+        async def fake_hide(bb, uiid, uin=None):
+            hidden.append(uiid)
+            return {"ok": True, "uiid": uiid, "detail": "HIDE ok=true"}
+
+        dargs = argparse.Namespace(action="down", preset=None, timeout=1.0, dry_run=False)
+        sent = []
+        with mock.patch.object(mg, "list_components", fake_list), \
+                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent)), \
+                mock.patch.object(mg, "_hide_ui_view", fake_hide), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock(tps)):
+            out = _run(mg.cmd_workbench(_FakeBridge(), dargs))
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(hidden, ["772-1"])
+        self.assertEqual(len(tps), 1)
+        self.assertIn("ui_close", [s.get("cmd") for s in out["steps"]])
+        self.assertIn("mwp", [s.get("cmd") for s in out["steps"]])
+        bk = json.load(open(bk_path, encoding="utf-8"))
+        self.assertIsNone(bk["ui_opened"])
+        self.assertIn("restored_at", bk)
+
+        # 部分失败：不写 restored_at，保留备份可重试
+        with open(bk_path, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+        sent2 = []
+        with mock.patch.object(mg, "list_components", fake_list), \
+                mock.patch.object(mg, "_chat_send_words", self._chat_mock(sent2, fail_on="tp")), \
+                mock.patch.object(mg, "_hide_ui_view", fake_hide), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock([])):
+            out2 = _run(mg.cmd_workbench(_FakeBridge(), dargs))
+        self.assertFalse(out2["ok"])
+        self.assertFalse(out2["restored"])
+        bk2 = json.load(open(bk_path, encoding="utf-8"))
+        self.assertNotIn("restored_at", bk2)
+        self.assertFalse(bk2["last_restore"]["ok"])
+        self.assertIsNone(bk2["ui_opened"])  # 已成功的 ui_close 不会被回滚成未关
+        # 重试成功
+        with mock.patch.object(mg, "list_components", fake_list), \
+                mock.patch.object(mg, "_chat_send_words", self._chat_mock([])), \
+                mock.patch.object(mg, "_hide_ui_view", fake_hide), \
+                mock.patch.object(mg, "_tp_rpc", self._tp_mock([])):
+            out3 = _run(mg.cmd_workbench(_FakeBridge(), dargs))
+        self.assertTrue(out3["ok"], out3)
+        bk3 = json.load(open(bk_path, encoding="utf-8"))
+        self.assertIn("restored_at", bk3)
 
     # ------------------------------------------------------------ TEST_PARAMS
     def test_testparams_dry_run_and_encoding(self):
@@ -462,19 +601,23 @@ class Workday19Test(unittest.TestCase):
         self.assertEqual(a3.shot, "workbench_run")
         a4 = ap.parse_args(["testparams", "set", "fuelNeed", "1", "--dry-run"])
         self.assertEqual((a4.action, a4.key, a4.value, a4.dry_run), ("set", "fuelNeed", "1", True))
+        a5 = ap.parse_args(["testparams", "list", "--seq", "1234"])
+        self.assertEqual(a5.seq, 1234)
 
     def test_testmod_lua_v19_commands(self):
         p = os.path.join(MODGEN_DIR, "testmod.lua")
         txt = open(p, encoding="utf-8").read()
-        self.assertIn("version=1.9.0", txt)
+        self.assertIn("version=1.9.1", txt)
+        self.assertNotIn("version=1.9.0", txt)
         self.assertNotIn("version=1.8.0", txt)
         for needle in ['cmd == "place"', 'cmd == "fill"', 'cmd == "block"', 'cmd == "param"',
-                       "too_large_", "testParams = {}", "place <block>", "param set <k>"]:
+                       "too_large_", "testParams = {}", "place <block>", "param set <k>",
+                       "reused=~"]:
             self.assertIn(needle, txt)
         p2 = os.path.join(MODGEN_DIR, "test_params.lua")
         txt2 = open(p2, encoding="utf-8").read()
         for needle in ["MWCE_TestParams", "[TEST] 放宽:", "function TP:attach", "function TP:handle_chat",
-                       "function TP:get", "overridden="]:
+                       "function TP:get", "overridden=", "CurEventParam"]:
             self.assertIn(needle, txt2)
 
     def test_ugc_surface_archive_and_lua_api_section(self):
@@ -496,12 +639,16 @@ class Workday19Test(unittest.TestCase):
         skill = open(os.path.join(ROOT, "SKILL.md"), encoding="utf-8").read()
         readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
         notes = open(os.path.join(ROOT, "references", "NOTES.md"), encoding="utf-8").read()
+        la = open(os.path.join(ROOT, "references", "lua-api.md"), encoding="utf-8").read()
         for s in ["modgen workbench", "modgen testparams", "env_presets", "TEST_PARAMS",
-                  "MWCE-Setup-1.9.0.exe", "test_params.lua", "1.9.0"]:
+                  "MWCE-Setup-1.9.1.exe", "test_params.lua", "1.9.1", "mwp"]:
             self.assertIn(s, skill, s)
-        for s in ["1.9.0", "workbench", "TEST_PARAMS", "MWCE-Setup-1.9.0.exe"]:
+        for s in ["1.9.1", "workbench", "TEST_PARAMS", "MWCE-Setup-1.9.1.exe", "mwp"]:
             self.assertIn(s, readme, s)
-        self.assertIn("1.9.0", notes)
+        self.assertIn("1.9.1", notes)
+        self.assertIn("mwp clear", notes)
+        for s in ["block <x> <y> <z>", "place <block> <x> <y> <z>", "fill <block>", "mwp", "test_params.lua"]:
+            self.assertIn(s, la, s)
 
 
 if __name__ == "__main__":

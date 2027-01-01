@@ -2158,4 +2158,34 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 用户 skill 副本（`.user_skills\miniworld-ce`）已同步 `SKILL.md / references\NOTES.md / references\lua-api.md / references\ugc_surface_20270101.txt/.json / scripts\mwctl.py` 并校验哈希。
 - git：功能提交 `0f243d2`（v1.9.0 工作日测试体系落地）已推 `origin/main`（推送时本机 DNS 把 github.com 解析到不可达 IP，临时用 `git -c http.curloptResolve="github.com:443:140.82.114.4" push origin main` 成功；未改系统 hosts/配置）。
 
+---
+
+## ㉝ 1.9.1 · 2027-01-01 · 1.9.0 交付后自查修补（TEST_PARAMS 真下发 / down 关 UI 可重试 / sky 复用平台 / 参数校验）
+
+> 触发：用户追问「再检查检查还有没有漏什么东西？」。复查工作日 backlog 与 1.9.0 实现，发现 5 处实现缺口/不一致并修复；不新增范围，真机仍未部署验证。
+
+### 发现的缺口与修复
+1. **`workbench --test-param` 没真到被测脚本（最关键）**：1.9.0 `build_plan` 生成 `op=test_param, cmd=param` → `_workbench_up` 通过 `_chat_send_words` 发 `mw <seq> param set k v`，只写进 mwtest 自己的 `testParams` 表；而 `modgen/test_params.lua` 只认 `mwp` 聊天，被测脚本 `TP:get()` 根本收不到。修复（`modgen\modgen.py`）：`build_plan` 改 `cmd:"mwp"`，`_workbench_up` 对 `op=="test_param"` 走新公共 `_tp_rpc(b, seq, chat, timeout)` 发 `mwp <seq> set k v` 并轮询 `[TEST] RSP`，成功后记 `steps[].data/rsp`、`changed`；失败按 `testparams_no_response`/`testparams_err` 等原样报出 + hint（不静默假装已放宽），前序步骤仍可 `down`。`cmd_testparams` 也重构为调用同一 `_tp_rpc`（行为/字段保持）。`_wb_preview_steps` dry-run 预览对 `mwp` 用 `_tp_build_chat` 生成聊天文本。
+2. **`down` 只清了 mwtest 的 param，没清被测脚本 TP**：修复为 `acts` 增 `mwp clear`（仅当备份 `test_params` 非空），走 `_tp_rpc` 等回执；同时保留原 `param clear` 清 mwtest 调试表。
+3. **`test_params.lua` 事件原文取值不完整**：原只读 `event.content`/`event.EventString`，缺 `testmod.lua` 已有的 `event.CurEventParam.EventString` 兜底；真机若走该封装会收不到 `mwp`。已按 testmod 三层顺序补齐；删未用 `TP_DIG`。
+4. **`workbench down` 不关预开的 UI**：1.9.0 记录 `ui_opened` 却从未使用，preset `ui=` 打开后 down 不关，下次试玩自动恢复 UI 易误判。修复：新增 `_hide_ui_view(b, uiid)`（同 `ui test-open --close` 的 `Player:HideUIView(u, uiid)`），`_workbench_down` 当 `ui_opened` 时先加 `ui_close` 步骤（dry-run plan 也有 `{"cmd":"ui_close","uiid":..}`），全部成功才把 `ui_opened` 清 None。
+5. **`workbench down` 部分失败仍写 `restored_at`**：旧逻辑无条件写 `restored_at`/`moblock_locked=false`，哪怕 tp/param/moblock 步骤失败，后续重试一直返回 `already_restored`，无法补还原。修复：逐步骤判 `all_ok`；全部成功才写 `restored_at` 并 `restored:true`；失败则 `pop("restored_at")`、`last_restore.ok=false`、`restored:false`，只按实际成功清理 `moblock_locked`/`ui_opened`，备份保持可重试；输出 warnings。
+6. **`sky` 复用上次 down 留下的高空平台会误报失败**：`down` 故意保留高空平台，但 1.9.0 `_workbench_up` 见 `placed==0` 就报错，同一位置第二次 `run` 必失败（格已非空气被 skipped）。修复：`testmod.lua` `build_sky` 统计已有同类平台 `reused` 并返回 `reused=~N`；modgen 只有 `placed==0 且 reused==0` 才判失败，`reused>0` 则 success + warning `sky 复用已有平台方块 reused=N`。
+7. **`size` 偶数校验缺失**：JSON 文案写「奇数 3~15」但 `_coerce` 只查 min/max；传 `size=6` 时 layout 记 6×6 而 testmod `build_sky` 自动 +1 变 7×7。修复：`_coerce` 支持 `odd:true`，两个预设 `size` 标记 `"odd": true`，偶数报 `PresetError` → workbench `invalid_param`。
+8. **小修**：`testparams` parser 补 `--seq N`（代码原已支持 getattr(args,"seq")，只是未暴露）；`workbench run` 无目标预设却传 `--expect-log` 时写 warning（原先静默忽略）；`references\lua-api.md` §8.3 标题/命令列表升级到 1.9.1 并补 `mwp`/TEST_PARAMS 协议段。
+9. **文档/版本**：`SKILL.md` v1.9.1（顶部 1.9.1 修复块、命令速查、§G/§I 第 7/9 条、标题与安装包名）；`README.md` 1.9.1 新章节；`modgen/testmod.lua` BOOT `version=1.9.1`；`modgen/test_params.lua` 注释 1.9.1；`installer/build.ps1`、`installer/mwce.iss`、`tools/runlog.py`、`tools/vdesk_viewer.ps1` 版本 1.9.1。
+10. **测试**：`tests\test_workday_19.py` 增至 17 项——新增 `test_workbench_up_test_param_no_response_and_reused_sky`、`test_workbench_down_closes_ui_and_retries_after_partial_failure`，更新 up/down/run 断言（`--test-param` 走 `_tp_rpc` 的 `mwp ... set fuelNeed nb`，down 含 `mwp ... clear`），`test_testmod_lua_v19_commands` 断言 1.9.1/`reused=~/CurEventParam`；`tests\test_feedback_18.py` 版本断言升 1.9.1；全套 8 个测试文件预期 90 项全过。
+
+### 构建 / 安装 / 校验（2027-01-01 晚）
+- 单测：`tests\test_workday_19.py` 17 项 OK；全套 `python -W ignore -m unittest discover -s tests` **90 tests OK**（16.1s）。
+- 构建：`installer\build.ps1 -Version 1.9.1` → `dist\MWCE-Setup-1.9.1.exe`，**3,299,070 字节**，SHA256 `3B235A0074D053D3693017F90B773835477A4E80866F869A8F464431D2785313`。
+- 静默覆盖安装：`MWCE-Setup-1.9.1.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\Users\Roy\AppData\Local\Programs\MWCE"` 退出码 0；pip 重装 `miniworld-mcp 3.2.0` + `mwrc-console 2.0.1`、venv 依赖验证通过；`config.local.json` 保留（owid 沿用、vdesk=True、show_actlog=True）；`install_result.txt` 无旧 exe 锁冲突。
+- 哈希核对：仓库 vs 安装版 15 个关键文件（SKILL/README/NOTES/lua-api/ugc_surface×2/modgen.py/testmod.lua/test_params.lua/env_presets.py+2json/runlog.py/vdesk_viewer.ps1/mwctl.py）SHA256 全部一致（diff_count=0）；user_skills 副本同步 6 文件（SKILL.md / NOTES.md / lua-api.md / ugc_surface txt+json / mwctl.py）哈希一致。
+- 安装版离线冒烟：`workbench list` 正常；`workbench run click_block --dry-run --test-param fuelNeed=1` 输出 `steps` 含 `op:test_param, cmd:mwp, chat:"mwp e set fuelNeed nb"` 与 `relaxed_notice`；`testparams set fuelNeed 1 --dry-run` → `mwp fhgij set fuelNeed nb`；`testparams list --seq 1234 --dry-run` 接受 `--seq` 并输出 `mwp bcde list`。
+
+### 未做的真机项（照旧，需游戏注入后单独验证）
+- `workbench up/run/down` 真实链路（mwtest 1.9.1 未部署；涉及向当前世界写高空平台/方块，未获授权）；
+- `modgen testparams` 与被测脚本内嵌 `test_params.lua` 的真实聊天往返（`TP:attach` 真机未测）；
+- 1.8.0 遗留真机四项（`world id-map/get --with-uuid` CLI、`world set/restore` 自定义方块、`world click-block` vdesk 自动右键/`block_broken`/`--shot`、`testenv` 真实链路）未做。
+
 

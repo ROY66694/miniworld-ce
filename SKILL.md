@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.9 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.9.1 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.9.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.9.1.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -71,10 +71,18 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
 
+> **v1.9.1 修复（2027-01-01 自查补齐；1.9.0 功能不变）**
+> - **TEST_PARAMS 真正下发到被测脚本**：`workbench up/run --test-param K=V` 改走 `mwp <seq> set k v` + 等 `[TEST] RSP`（与 `modgen testparams` 同一 `_tp_rpc`），不再误发到 mwtest 自己的 `param` 表；被测脚本未内嵌 `test_params.lua`/未 `TP:attach(self)` 时直接失败 `testparams_no_response`+hint，不静默假装已放宽。`workbench down` 同时 `param clear`（mwtest 调试表）+ `mwp clear`（被测脚本 TP）。
+> - **`test_params.lua` 事件取值补全**：与 testmod 一样依次读 `event.content` → `event.CurEventParam.EventString` → `event.EventString`（真机封装下 content 为空也能收到 `mwp`）。
+> - **`workbench down` 补全**：预开的 UI（`ui_opened`）会调用 `Player:HideUIView` 关闭（`ui_close` 步骤）；部分还原步骤失败时不再写 `restored_at`，备份保持可重试，已成功的子项（刷怪锁/UI）按实际结果清除。
+> - **`sky` 复用已有高空平台**：testmod 返回 `reused=~N`；上次 `down` 留在高空的同类平台再次 `up/run` 时不因 `placed=0` 误报失败（给 warning，仅在平台格被异类方块占用时才失败）。
+> - **预设参数校验**：`size` 必须是奇数（3~15）——以前传偶数会被 `testmod sky` 自动 +1，layout 与实际尺寸不符；现在 `env_presets` 直接报 `invalid_param`。`testparams` 增加 `--seq N` 可选参数。
+> - **文档补齐**：`references/lua-api.md` §8.3 补 1.9.1 调试控制台命令与 `mwp`/TEST_PARAMS 协议。⚠ 以上均离线 mock 单测（17 项）+ 构建/安装校验；真机链路仍未部署验证。
+>
 > **v1.9.0 新增（2027-01-01 工作日 backlog：声明式测试工位 / TEST_PARAMS / testmod 调试控制台 / UGC 全量 API 归档）**
 > - **声明式测试工位 `modgen workbench`**：预设放 `tools\env_presets\*.json`（`click_block`、`empty_sky`）+ 解析器 `tools\env_presets.py`。AI 只声明环境（`--param block=100 --param fill=2 --param ground=grass --param size=7 --param alt=150 --param time=23 --param weather=1 --param moblock=true --param ui=<uiid>`），工具负责造高空平台/目标方块/站到站位/开 UI/复位。子命令 `list | show <preset> | up <preset> | run <preset> | down`；`up` 前检查 `mwtest` 已部署（缺→`mwtest_not_deployed`+部署 hint，不自动加组件），`ping` 记基线并备份到 `%LOCALAPPDATA%\MWCE\logs\workbench_last.json`（`MWCE_WORKBENCH_BACKUP` 覆盖）；`down` 撤刷怪锁/送回原位/恢复时间天气/清 TEST_PARAMS/复核 ping（二次 down 返回 `already_restored`；可能留下的高空平台记在 `leftover_platform`）；`run` = `up` →（有 target 且未设 ui）`ensure-play` → `world click-block`（支持 `--expect-log/--button/--safe/--allow-vdesk-left/--shot/--rounds...`）→ 默认 `down`（`--keep` 跳过）；`--dry-run` 离线出计划（不连 mwrc）。`list/show/dry-run` 离线可跑。
-> - **TEST_PARAMS 条件降级**：`modgen workbench ... --test-param KEY=VALUE`（可多次，进 `relaxed_params/relaxed_notice`）经聊天下发 `param set k v`；`modgen testparams set <key> <value> | list | clear [key] [--timeout 8] [--dry-run]`（dry-run 离线）发 `mwp <alpha> ...` 并等 `[TEST] RSP <seq>` 回执，无回执给 `testparams_no_response`+hint。模组侧标准助手 `modgen\test_params.lua`（`MWCE_TestParams(defaults)` → `TP:get/set/clear/overrides_text/handle_chat/attach(script)`；未知 key 返回 `nil,"unknown_key"`；`TP:attach(script)` 注册 `PlayerInputContent` 并打印 `[TEST] READY test_params attached`）。
-> - **`modgen\testmod.lua` 升 1.9.0（完整调试控制台）**：新增 `block x y z`（读方块）、`place bid x y z`（`Block:PlaceBlock` + 回读 `was/now`）、`fill bid x1 y1 z1 x2 y2 z2`（闭区间，体积上限 512）、`param set/get/list/clear`（`testParams` 表）；原 `ping/time/weather/moblock/tp/sky/echo` 保留；BOOT `version=1.9.0`。
+> - **TEST_PARAMS 条件降级**：`modgen workbench ... --test-param KEY=VALUE`（可多次，进 `relaxed_params/relaxed_notice`）经 `mwp <alpha> set k v` 下发到被测脚本的 `test_params.lua` 并等 `[TEST] RSP` 回执（v1.9.1 修正：不再发到 mwtest 自己的 param 表）；`modgen testparams set <key> <value> | list | clear [key] [--timeout 8] [--seq N] [--dry-run]`（dry-run 离线）发同样 `mwp` 并等 `[TEST] RSP <seq>` 回执，无回执给 `testparams_no_response`+hint（内嵌 `test_params.lua` 并 `TP:attach(self)`）。模组侧标准助手 `modgen\test_params.lua`（`MWCE_TestParams(defaults)` → `TP:get/set/clear/overrides_text/handle_chat/attach(script)`；未知 key 返回 `nil,"unknown_key"`；`TP:attach(script)` 注册 `PlayerInputContent` 并打印 `[TEST] READY test_params attached`；事件原文兼容 `content`/`CurEventParam.EventString`/`EventString`）。
+> - **`modgen\testmod.lua` 升 1.9.1（完整调试控制台）**：新增 `block x y z`（读方块）、`place bid x y z`（`Block:PlaceBlock` + 回读 `was/now`）、`fill bid x1 y1 z1 x2 y2 z2`（闭区间，体积上限 512）、`param set/get/list/clear`（`testParams` 表）；`sky` 对已有同类平台返回 `reused=~N`（可复用）；原 `ping/time/weather/moblock/tp/sky/echo` 保留；BOOT `version=1.9.1`。
 > - **UGC 全量 API 归档**：只读扫描 21 个命名空间与 12-29 一致，归档 `references\ugc_surface_20270101.txt/.json`；`references\lua-api.md` 新增 **§9 全量 UGC API 沙箱扫描**（计数表 + nil 列表 + 复现命令）。⚠ 本轮未部署 `mwtest`、未写入任何世界，`workbench/testparams` 真机链路待后续单独验证。
 >
 > **v1.8.0 新增（2027-01-01 第三轮真机反馈：正确性/防护/测试环境）**
@@ -260,14 +268,15 @@ workbench list | show <preset> | up <preset> | run <preset> | down
         [--param K=V ...] [--test-param KEY=VALUE ...] [--timeout 8] [--dry-run] [--keep]
         [--expect-log SUBSTR ...] [--button left|right] [--safe] [--allow-vdesk-left] [--shot [TAG]]
         [--rounds 8] [--deg-per-px 0.165] [--steps 8] [--max-step 160] [--settle 0.35] [--wait 0.8] [--no-ensure-play]
-                                        v1.9.0：声明式测试工位（preset: click_block | empty_sky，定义在 tools\env_presets\*.json）
-                                        list/show/dry-run 离线；up 检查 mwtest 已部署 → ping 基线备份 → sky/place/time/weather/moblock/ui_open/tp/param
+                                        v1.9.1：声明式测试工位（preset: click_block | empty_sky，定义在 tools\env_presets\*.json；size 必须奇数）
+                                        list/show/dry-run 离线；up 检查 mwtest 已部署 → ping 基线备份 → sky/place/time/weather/moblock/ui_open/tp/test_param（mwp）
                                         run = up →（有 target 且未设 ui）mwctl ensure-play → world click-block → 默认 down 还原（--keep 跳过）；
-                                        无 target 可 --shot [TAG]；ok = up.ok and core_ok and down_ok；失败带 error_kind/error/hint
-                                        down：撤 moblock → 原位置 tp → time → weather → param clear → ping；二次 down 返回 already_restored
+                                        无 target 可 --shot [TAG]（--expect-log 会被忽略并给 warning）；ok = up.ok and core_ok and down_ok
+                                        down：撤 moblock → 关预开 UI(ui_close) → 原位置 tp → time → weather → param clear → mwp clear → ping；
+                                        有步骤失败时不写 restored_at，备份可重试；全部成功二次 down 返回 already_restored
                                         备份 %LOCALAPPDATA%\MWCE\logs\workbench_last.json（MWCE_WORKBENCH_BACKUP 可覆盖）
-testparams set <key> <value> | list | clear [key] [--timeout 8] [--dry-run]
-                                        v1.9.0：TEST_PARAMS 条件降级（聊天 `mwp <alpha> ...` → 等 [TEST] RSP 回执 → 解析 k=v）；
+testparams set <key> <value> | list | clear [key] [--timeout 8] [--seq N] [--dry-run]
+                                        v1.9.1：TEST_PARAMS 条件降级（聊天 `mwp <alpha> ...` → 等 [TEST] RSP 回执 → 解析 k=v）；
                                         dry-run 离线出聊天编码；无回执 → error_kind:"testparams_no_response" + hint（内嵌 test_params.lua / TP:attach）
 ```
 
@@ -517,11 +526,11 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 4. **拿回执**：`modgen chat ...` 已直接返回解码后的 `data`/`raw`；要翻历史/看事件：`modgen logs --grep MWTEST --tail 30 --out x.json`（`--tail`/`--limit` 等价）→ `python tools\chat_contract.py parse <文本>`。`[MWTEST] RSP <seq> OK …` = 命令回执，`[MWTEST] EV <Event> …` = 事件（已证实 `PlayerClickBlock`、`UIButtonClick`）
 5. ⚠ 脚本 print 的日志分组是 `cmp_name=cmpid="system"` → `modgen run` 按组件 id 过滤抓不到；**加 `--log-tag MWTEST`** 让它回退到 system 组按标签匹配（`pick_component_entries`），不加会误报 `no_output`；跨组件日志仍用 `modgen logs --grep`
 6. ⚠ 光标态（`mwctl info` state=`play_cursor` / captured=False）：`Player:GetAimPos` 是 nil、`world aim` 转不动视角、光标态点方块不触发 `PlayerClickBlock` → **`mwctl key esc` 回准星态**（captured=True / state=play），再 aim / click-block
-7. 模组命令（**1.9.0 调试控制台**）：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt] [block]` / `echo <token>` / `block x y z`（读方块）/ `place <blockid> x y z`（放方块并回读 `was/now`）/ `fill <blockid> x1 y1 z1 x2 y2 z2`（闭区间，体积上限 512）/ `param set <k> <v> | get <k> | list | clear`（TEST_PARAMS 表，数值 `~` 编码）；改完世界状态记得改回（weather 1、moblock off，或直接 `testenv --restore` / `workbench down`）
+7. 模组命令（**1.9.1 调试控制台**）：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt] [block]`（已有同类平台返回 `reused=~N` 可复用）/ `echo <token>` / `block x y z`（读方块）/ `place <blockid> x y z`（放方块并回读 `was/now`）/ `fill <blockid> x1 y1 z1 x2 y2 z2`（闭区间，体积上限 512）/ `param set <k> <v> | get <k> | list | clear`（mwtest 自己的调试参数表，数值 `~` 编码）；改完世界状态记得改回（weather 1、moblock off，或直接 `testenv --restore` / `workbench down`）
 8. **UI 按钮回调**（缺口2 已证实，但 v1.5.0 起有 P0 红线）：要让按钮点击进 Lua，必须用 **官方绑定的界面脚本**。**⛔ 不要点 UI 编辑器顶栏「脚本」按钮**（会拉起 VisualCode → `minigameapp` 未响应 / `mwrc` 断开，只能强杀重启）。已有 ScriptDev「界面组件N」时直接用 `modgen ui-script get/save --uiid <U> [--script-id c...] --file x.lua` 写入 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick)` → `modgen run ... --keep-playing --fresh-ui --open-ui <U> --log-tag MWTEST` 应见 `UIBOOT`/`UIREG` → `fgui find text=确认` 拿按钮 ref → `fgui act op=click target={"ref":"..."}` → 日志出 `[MWTEST] EV UIButtonClick ... uielement=<uiid>_4`。MCP `create_component(component_scope="ui")` 建的 ScriptDev **不绑定 UI、打开不运行**。若没有官方绑定脚本，应先用其他稳定路径创建/复用，不要点顶栏按钮。
-9. **v1.9.0 声明式测试工位 + TEST_PARAMS（工作日 backlog 落地，离线 mock + 只读扫描；真机链路待验）**：
-   - `modgen workbench list` / `show click_block` / `run click_block --dry-run`（离线）；实际执行 `modgen workbench run click_block --param block=100 --param fill=2 --param alt=150 --param time=23 --param moblock=true [--expect-log "[MWTEST] EV PlayerClickBlock"] [--shot workbench_run]`：`up` 自动在当前位置正上方 `alt` 造 `size×size` 高空平台 + 目标方块（`target_offset [0,-1,2]`）+ 设定时间/天气/锁刷怪/开 UI/传站位/写 TEST_PARAMS → `ensure-play` → 复用 `world click-block` 点目标并断言日志/截图 → 默认 `down` 撤回原位并清参数；`--keep` 可保留现场，之后手动 `modgen workbench down`；失败输出带 `error_kind/error/hint`。预设参数定义见 `tools\env_presets\click_block.json`（`block/fill/ground/size/alt/time/weather/moblock/ui`）与 `empty_sky.json`（仅空中平台，无 target）。
-   - `TEST_PARAMS`：脚本侧用 `modgen\test_params.lua` 的 `local TP = MWCE_TestParams({ fuelNeed = 3 })`，在聊天回调里调 `TP:handle_chat(raw)`，`OnStart` 里 `TP:attach(self)`（可复制进主控脚本，或按同样契约自己实现 `mwp` 聊天解析并在 `[TEST]` 标签下拉 `param`）；AI 侧 `modgen workbench ... --test-param fuelNeed=1` 或单独 `modgen testparams set fuelNeed 1` / `list` / `clear fuelNeed`（`--dry-run` 离线看聊天编码）。`testmod.lua` 自带 `param set/get/list/clear` 仅作全局调试表，测试脚本自己的 `TEST_PARAMS` 用 `test_params.lua` 或 `TP:handle_chat`。
+9. **v1.9.1 声明式测试工位 + TEST_PARAMS（工作日 backlog 落地，离线 mock + 只读扫描；真机链路待验）**：
+   - `modgen workbench list` / `show click_block` / `run click_block --dry-run`（离线）；实际执行 `modgen workbench run click_block --param block=100 --param fill=2 --param alt=150 --param time=23 --param moblock=true [--test-param fuelNeed=1] [--expect-log "[MWTEST] EV PlayerClickBlock"] [--shot workbench_run]`：`up` 自动在当前位置正上方 `alt` 造 `size×size` 高空平台 + 目标方块（`target_offset [0,-1,2]`）+ 设定时间/天气/锁刷怪/开 UI/传站位/写 TEST_PARAMS → `ensure-play` → 复用 `world click-block` 点目标并断言日志/截图 → 默认 `down` 撤回原位、关预开 UI、清参数；`--keep` 可保留现场，之后手动 `modgen workbench down`；失败输出带 `error_kind/error/hint`。预设参数定义见 `tools\env_presets\click_block.json`（`block/fill/ground/size/alt/time/weather/moblock/ui`；`size` 必须奇数）与 `empty_sky.json`（仅空中平台，无 target）。
+   - `TEST_PARAMS`：脚本侧用 `modgen\test_params.lua` 的 `local TP = MWCE_TestParams({ fuelNeed = 3 })`，在 `OnStart` 里 `TP:attach(self)`（可复制进主控脚本，或按同样契约自己实现 `mwp` 聊天解析并在 `[TEST]` 标签下拉 `param`）；AI 侧 `modgen workbench ... --test-param fuelNeed=1` 或单独 `modgen testparams set fuelNeed 1` / `list` / `clear fuelNeed` / `--seq N`（`--dry-run` 离线看聊天编码）。**v1.9.1 起 `--test-param` 发 `mwp <seq> set k v` 并等 `[TEST] RSP`：被测脚本必须已内嵌 `test_params.lua` 且 `TP:attach(self)`，否则 `workbench up/run` 明确失败 `testparams_no_response`+hint，不会假装已放宽**；`workbench down` 同时 `param clear`（mwtest 调试表）和 `mwp clear`（被测脚本 TP）。`testmod.lua` 自带 `param set/get/list/clear` 仅作 mwtest 自己的全局调试表，业务脚本的 TEST_PARAMS 用 `test_params.lua`。
    - UGC API 全量扫描归档：`references\ugc_surface_20270101.txt/.json`（21 个命名空间计数：Player 99 / Actor 91 / World 86 / Block 44 / Backpack 44 / CustomUI 68 / TriggerEvent 262 / KeyCode 47 / Item 46 …），`references\lua-api.md` §9 有表与复现命令；查冷门 API 先 grep 归档再写最小 print 脚本实测。
 
 ## 5. AI 干了什么（actlog 操作日志）
