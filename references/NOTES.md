@@ -2156,5 +2156,6 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 安装版离线冒烟：`modgen workbench list` / `show click_block` / `run click_block --dry-run` / `testparams set fuelNeed 1 --dry-run` 均正常输出 JSON（dry-run 5 步、`relaxed_notice`、聊天编码 `mwp ibcbc set fuelNeed nb`）。
 - 现场：升级前 minigameapp PID 15380 在线；停旧 mwrc 装机后游戏进程已退出（新 mwrc 未保持运行），后续真机测试需重新启动游戏并跑 `mwrc\start.ps1` 注入。
 - 用户 skill 副本（`.user_skills\miniworld-ce`）已同步 `SKILL.md / references\NOTES.md / references\lua-api.md / references\ugc_surface_20270101.txt/.json / scripts\mwctl.py` 并校验哈希。
+- git：功能提交 `0f243d2`（v1.9.0 工作日测试体系落地）已推 `origin/main`（推送时本机 DNS 把 github.com 解析到不可达 IP，临时用 `git -c http.curloptResolve="github.com:443:140.82.114.4" push origin main` 成功；未改系统 hosts/配置）。
 
 
