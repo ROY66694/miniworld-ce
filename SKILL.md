@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.6 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.7 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,23 +51,36 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.6.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.7.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（11455 WS / 11460 MCP），没连上就注入
+# 游戏还没启动：加 -WaitForGame 自动等 MiniGameApp.exe（-WaitForGameSec 120 可调）；不加则打印下一步提示并 exit 3
 & <PKG>\mwrc\mw.ps1 ping                                       # 回 pong = 通了
 & <PY> <PKG>\modgen\modgen.py state                             # isEditorMode + 世界上的脚本组件
 ```
 
-- `start.ps1`：0=ready · 2=`-NoInject` 且没连 · 3=游戏没在跑（`minigameapp.exe`） · 4=注入了但 25s 没连上。
+- `start.ps1`：0=ready · 2=`-NoInject` 且没连 · 3=游戏没在跑（`minigameapp.exe`；会打印「mwrc 服务已启动（11460 正在监听）；请启动游戏并进入世界后再运行一次本脚本完成注入」） · 4=注入了但 25s 没连上。
+- **v1.7.0**：游戏没开时 `start.ps1` 即使退 3 也保留已启动的 mwrc 服务；加 `-WaitForGame` 会先等服务期内游戏进程出现，再走注入，不用开游戏后再手动跑一次。
 - 没连上常见原因：游戏没开 / 没进到一个 3.0 世界（要能进编辑器才行） / 上次注入后游戏重启过 → 重跑 `start.ps1` 再注入一次。
 - 注入 = `InjectorAPC.exe + MwrcLoader_mm.dll`（手动映射 PE + QueueUserAPC，绕腾讯 ACE 对 LoadLibrary 的拦截）；每次注入一次性。
 - mwrc 服务端跑着就别重启（`third_party\mwrc-main\logs\` 有日志）。
 - **v1.1 P0-2**：`start.ps1` 发现 11460 被占时会打印占用者（pid / 进程名 / 路径）并比对是否属于本安装目录；若不是（旧版或别处的 mwrc）→ **默认自动结束它并用本目录的 mwrc 重启**（`-KeepForeign` 可禁用）。换安装目录/升级后旧 mwrc 残留占端口 → 注入后 `minigameapp` 闪退的坑由此避免。
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
+
+> **v1.7.0 新增（2027-01-01 第二轮真机反馈 10 项）**
+> - 连接失败结构化：mwrc 监听但游戏未注入/已断开（含 `ToolError: No game client connected`）不再抛整屏 traceback，返回 `{ok:false, error_kind:"not_connected", hint}`，退出码 1。
+> - `mwctl` 新增 `state` 的 `world_list`（开始游戏·世界卡片网格）与大厅识别；新增 `mwctl enter-world <世界名> [--edit]` 冷启动一条龙（主菜单→大厅→世界卡片→详情「编辑模式/打开地图」→世界），世界名 OCR 支持宽松匹配（`modgen_test` ↔ `modgen test`、`冰封末日mod` ↔ `冰封末日m`）；`do`/`ask` 短语新增「进入游戏」「开始游戏」。
+> - mwctl 设计坐标↔窗口像素换算修正（`see`/`find` 的坐标可直接喂给 `mwctl click X Y`，不再偏 8/32px）；`mwctl.py` 现在用 `sys.exit(main())` 正确返回退出码。
+> - `modgen play` 新增 `--script F --name N [--deploy-timeout 2.0]`（先部署/更新组件再冒烟，留在试玩态）；`play.shot` 改为结构化字段 `path/tag/width/height/foreground/frame_age_ms/captured_at`（路径不截断）；`--back-to-editor` 前先 `cursor release` 再点编辑地图按钮。
+> - `modgen logs --grep` 0 匹配时给出 hint：聊天栏/Toast 不进调试日志，请用 `print` 输出断言标记。
+> - `world aim/click-block --move-to` 输出拆分：`move_to.target/requested` 为目标，`player_after_setpos` 为 SetPosition 后立即读回，`move_to.landed_player/landed_delta` 与顶层 `player` 为物理落地坐标。
+> - `modgen ui get --brief` 只回 id/text/x/y/width/height/autoSizeType/horizontalAlign/verticalAlign/warnings 十个精简字段。
+> - `mwrc\start.ps1` 新增 `-WaitForGame` / `-WaitForGameSec 120` 与游戏未启动时的下一步提示。
+> - **⛔ 仍然不要点 UI 编辑器顶栏「脚本」按钮**（v1.5.0 P0 实测会拉起 VisualCode 卡死 minigameapp / 断开 mwrc）；界面脚本只走 `modgen ui-script get/save`。
 
 > **v1.6.0 新增（1.5.0 反馈收尾）**
 > - `modgen play` 组合冒烟：编辑器态自动点试玩 → `--fresh-ui` 隐藏残留 UI → `mwctl ensure-play` 切准星 → `--move-to/--stand-offset` 换站位 → `--target X Y Z` 点方块 + `--expect-log` 断言 → `--shot [TAG]` 截图；默认留在试玩，`--back-to-editor` 才退出。
@@ -85,6 +98,7 @@ logs [--grep S] [--component X] [--tail 50] [--level print|warn|error] [--clear]
                                         v1.6.0：--follow 真流式——新匹配日志立刻打印 NDJSON 行 {"event":"log",seq,time,level,cmp_name,message,param}，
                                         结束后再输出汇总 JSON（含 streamed/stream_format:"ndjson"）；--interval 控制轮询秒
                                         ⚠ 触发器组的 message 是「输出%1%2」模板，实际值在 param；--grep 同时匹配 message 与 param
+                                        v1.7.0：--grep 0 匹配时输出 hint——聊天栏/Toast 不进入调试日志，请用 print 输出标记
 check   --script F                      静态检查：CheckCmpCode（语法 + 必须 return table）+ Python 静态检查（Script:xxx 静默陷阱等）
 run     --script F --name N [--display-name X] [--expect S ...] [--timeout 20]
         [--keep-playing] [--keep-pos] [--new] [--owid N] [--out FILE]
@@ -100,6 +114,7 @@ run     --script F --name N [--display-name X] [--expect S ...] [--timeout 20]
 play    [--target X Y Z] [--button left|right] [--rounds 8] [--deg-per-px 0.165] [--steps 8] [--max-step 160]
         [--settle 0.35] [--wait 0.8] [--expect-log SUBSTR ...]
         [--move-to X Y Z | --stand-offset DX DY DZ] [--shot [TAG]]
+        [--script F --name N [--deploy-timeout 2.0]]
         [--no-fresh-ui] [--no-capture] [--ensure-timeout 15] [--retries 4] [--enter-timeout 30]
         [--back-to-editor] [--out FILE]
                                         v1.6.0 组合冒烟（已在试玩态则自动跳过“进入试玩”）：
@@ -108,6 +123,10 @@ play    [--target X Y Z] [--button left|right] [--rounds 8] [--deg-per-px 0.165]
                                         → 无 --target 时可只 --move-to 传送 / --expect-log 清缓存后等新日志断言
                                         → --shot 调 mwctl snap（默认 TAG=play_smoke）→ 默认留在试玩；--back-to-editor 才退出
                                         输出 steps[] + entered_playtest / fresh_ui / ensure_play / click_block / shot；任一步失败带 stage/error/hint
+                                        v1.7.0：--script F --name N 先部署/更新组件并留在试玩态，再继续冒烟（--deploy-timeout 默认 2.0s；
+                                        部署失败 stage=deploy、deploy_fatal=true；部署成功但无日志不算失败）；
+                                        play.shot 结构化 {ok,tag,path,width,height,foreground,frame_age_ms,captured_at}
+                                        （不再存被截断的 shot.detail）；--back-to-editor 前先释放准星捕获再 ensure_editor
 heal    --script F --name N [--expect S ...] [--rounds 3] [--fixer "<cmd>"] [--workdir D]
                                         跑失败 → 写 request_roundN.json → 改脚本 → 重试（自修循环）
 delete  --name N | --uiid ID            卸挂 + OnSaveEditData + 删资源索引
@@ -134,6 +153,8 @@ world aim X Y Z [--rounds 8] [--deg-per-px 0.165] [--steps 8] [--max-step 160] [
                                         输出 {ok,hit,rounds,aim_pos,aim_block_id,player,eye,yaw,pitch,target_yaw,target_pitch,err_*,deg_per_px,history}
                                         v1.5.0：连续 3 轮被同一邻格挡住提前停，返回 blocked_by{coords,block_id} + 明确遮挡报错；
                                         --move-to 直接传送到站位，--stand-offset 传送到 目标方块+偏移（如 1 1 0）
+                                        v1.7.0：--move-to 输出拆分 move_to.target/requested（请求目标）、player_after_setpos（SetPosition 后立即读回）、
+                                        move_to.landed_player/landed_delta（物理落地）与顶层 player（最终落地），不再把 Y=65 请求值误当传送失败
                                         编辑器态没有 GetAimPos → 返回 ok:false + hint「先点试玩」；灵敏度随鼠标加速漂 → 所以必须闭环别手算
 world click-block X Y Z [--button left|right] [--rounds 8] [--steps 8] [--max-step 160] [--wait 0.8]
           [--expect-log SUBSTR ...] [--no-aim] [--dry-run] [--move-to X Y Z | --stand-offset DX DY DZ]
@@ -141,7 +162,7 @@ world click-block X Y Z [--button left|right] [--rounds 8] [--steps 8] [--max-st
                                         左键=PlayerClickBlock（默认），右键=使用/交互；--expect-log 点击前先清空 read_debug_log 缓存，点完 --wait 秒后断言（可多次=AND）
                                         输出 {ok,aim,clicked,after,matched_logs,missing_logs,logs_tail}；--dry-run 只瞄准不点
                                         v1.5.0：被邻格挡住时顶层带 blocked_by；支持 --move-to/--stand-offset 自动换站位
-world stand X Y Z                       v1.5.0：试玩中用 Actor:SetPosition 把玩家传送到指定站位（配合 aim/click-block 绕开邻格遮挡，返回 player 复核）
+world stand X Y Z                       v1.5.0：试玩中用 Actor:SetPosition 把玩家传送到指定站位（配合 aim/click-block 绕开邻格遮挡，返回 player 复核；v1.7.0 另给 player_after_setpos / landed_delta）
 world get X Y Z [...]                   读若干方块
 world box X0 Y0 Z0 X1 Y1 Z1 [--top 20] [--max 4096] [--chunk-limit 65536]
                                         扫长方体区域 → 方块直方图（P2-④：格数 > --max 自动分块读，不再直接报错；> --chunk-limit 才拒绝并提示缩小）
@@ -167,8 +188,10 @@ ui setcomp --uiid U --node N --property text|resId|fontSize|color|autoSizeType|t
 ui move --uiid U --node N --to PARENT [--index I]    挪节点（node/to 支持短 ID）
 ui save|open|close --uiid U             保存 / 打开编辑器 / 关闭（改完必须 save）
 ui delete --uiid U --confirm            删 UI 工程
-ui get --uiid U --node N                 读单节点全量属性（含 relation/sizeRelation/pivotX/posXIsPer…；支持短 ID）
+ui get --uiid U --node N [--brief]       读单节点属性（含 relation/sizeRelation/pivotX/posXIsPer…；支持短 ID）
                                         v1.5.0：_hasAutoSizeType:false 时返回 warnings[]，提示对齐可能不生效及修复命令
+                                        v1.7.0：--brief 只回 id/text/x/y/width/height/autoSizeType/horizontalAlign/verticalAlign/warnings
+                                        （单节点全量属性 80+ 行，日常查对齐信息用 --brief）
 ui del-node --uiid U --node N --confirm  删单个节点（delete_asset kind=ui_node）
 ui dup --uiid U --node N [--to P] [--name 新名]   复制节点（模型层 PasteNode，自动 save+close+open 重建视图）
 ui anchor --uiid U --node N [--relation-h 1|2|3] [--relation-v 1|2|3] [--size-relation 1|2|3]
@@ -196,6 +219,7 @@ shot                                    截屏（返回 PNG 路径）
 ```
 
 **退出码**：run / play / heal / trigger / blueprint / prefab / shot / world / texture / modpack / ui-script → 0=ok；2=`need_fix`（heal 需要外部修复）；1=失败。`state`/`list`/`check` 恒 0。
+**v1.7.0 连接失败**：任意命令遇到 mwrc 未启动、连接拒绝、或 `No game client connected`（mwrc 监听但游戏未注入/已断开）→ 不抛 traceback，stdout 输出 `{ok:false, error_kind:"not_connected", error, hint, url, detail}`，退出码 1；按 hint 重跑 `mwrc\start.ps1` 注入。
 **v1.5.0 run 结果口径**：顶层新增 `deployed`（组件已建/已更新并尝试挂世界）、`phase`（passed / expect_missing / runtime / no_output / ...）、`error_kind`；`--expect` 不匹配但组件已部署时退出码仍为 1，但 stdout/summary 明确写「已部署并进入试玩，但 --expect 断言失败（聊天栏消息不会进调试日志）」，不再和「部署失败」混为一谈。
 **会话保护（P0-4 / P2-18 / P0-1 修正）**：只有「游戏在 Console 会话（session 1）里跑 + 本命令也在 session 1」才算会话降级 → stderr 打「会话降级」警告（会抢鼠标/键盘/焦点），结果 JSON 多出 `session` / `vdesk` / `session_warning` 字段；`MWCE_REQUIRE_VDESK=1` 则直接拒绝执行（ok:false，退出码 1）。
 **P0-1 起**：vdesk 开着时，只要**游戏进程在 vdesk 子会话里**（或本进程就在子会话里），`state/list/check/…`（走 11460 MCP 的）都算 `vdesk=true`、不再误报降级；`session` = 真正执行侧会话（走 11460 时 = mwrc 服务进程所在会话；`world` 转发后 = 子会话），`caller_session` 才是本命令进程所在会话。`modgen world …` 仍自动转投子会话（minidive 共享内存按会话隔离）。
@@ -303,8 +327,12 @@ python <PKG>\scripts\mwctl.py logs [--grep S] [--component X] [--tail 50] [--lev
 python <PKG>\scripts\mwctl.py ocr-logs [--expect S] [--timeout 15] [--up 2]                          # v1.1：OCR 读屏上调试面板（旧 logs 的语义改名；--up 过大会自动夹倍率，不再 MemoryError）
 python <PKG>\scripts\mwctl.py ocr-roi X1 Y1 X2 Y2 [--expect 字幕 ...] [--grep S] [--timeout 8] [--poll 0.4] [--up 2] [--json] [--save F]   # v1.2.0：只对固定 ROI（设计坐标 1296x759）OCR + 关键词断言；--expect 可多次=AND，轮询到超时；退出码 0=ok/1=没等到；--json 给脚本解析
 python <PKG>\scripts\mwctl.py snap 标签 [--roi X1 Y1 X2 Y2] [--dir D] [--json]                       # v1.2.0：回归截图；v1.5.0 截前自动 focus，--json 带 window_foreground / frame_age_ms / captured_at
-python <PKG>\scripts\mwctl.py state                                                                     # v1.4.0：界面状态含 loading（启动/更新/进世界加载中/白屏过渡），不再误判 main_menu
+python <PKG>\scripts\mwctl.py state                                                                     # v1.4.0：界面状态含 loading（启动/更新/进世界加载中/白屏过渡），不再误判 main_menu；v1.7.0 新增 world_list（开始游戏·世界卡片网格），大厅亮色版识别为 main_menu
+python <PKG>\scripts\mwctl.py enter-world <世界名> [--edit] [--timeout 90]                              # v1.7.0 冷启动一条龙：主菜单「进入游戏」→大厅「开始游戏」→世界列表（OCR 宽松匹配世界名）→详情「编辑模式」(edit) /「打开地图」(默认)→等进入世界；已在目标态直接返回
+python <PKG>\scripts\mwctl.py click X Y                                                                # v1.7.0 坐标修正：X/Y 就是 see/find 输出的「设计坐标」，可直接喂给 click（旧版偏 8/32px 已修）
 ```
+
+- v1.7.0 `mwctl do/ask` 短语新增「进入游戏」「开始游戏」；`enter-world` 失败返回非 0（`mwctl.py` 末尾改为 `sys.exit(main())`，修复此前函数 return 1 但进程 exit 0）。
 
 - 捕获态下直接 `click` 会被**拒绝**（退出码 2，stderr 教先 `cursor release`）——以前是静默把视角拖歪。
 - ⚠ 脚本 `Player:OpenUIView` 打开的 UI，`openShowMouse=true` **对它不生效**：要 `mwctl cursor release` 才点得到按钮（`modgen run` 进试玩后已自动 release）。

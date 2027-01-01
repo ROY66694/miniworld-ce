@@ -915,6 +915,89 @@ def _mwctl(*argv, quiet=False, timeout=40):
         return False, "mwctl error: %s" % str(exc)[:120]
 
 
+def _mwctl_full(*argv, timeout=60):
+    """v1.7.0：跑 mwctl 并返回完整 (rc, stdout, stderr)——不截断，供 play.shot 等需要结构化输出用。"""
+    exe = _mwctl_path()
+    if not exe:
+        return 127, "", "mwctl.py not found"
+    try:
+        r = subprocess.run([_mwctl_python(), "-X", "utf8", exe] + [str(a) for a in argv],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as exc:
+        return 1, "", "mwctl error: %s" % exc
+
+
+def _parse_json_output(text):
+    """从 mwctl --json 的输出里取 JSON 对象（容忍前面有会话/告警文本行；取最后一个可解析对象）。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+    dec = json.JSONDecoder()
+    last = None
+    pos = 0
+    while True:
+        i = text.find("{", pos)
+        if i < 0:
+            break
+        try:
+            obj, end = dec.raw_decode(text[i:])
+            if isinstance(obj, dict):
+                last = obj
+                pos = i + end
+                continue
+        except Exception:
+            pass
+        pos = i + 1
+    return last
+
+
+def _play_shot_payload(tag, ok, data, err):
+    """v1.7.0：把 mwctl snap --json 的结果转成 play.shot 的结构化字段（纯函数，不截断路径）。"""
+    shot = {"ok": bool(ok), "tag": tag}
+    if isinstance(data, dict):
+        shot["path"] = data.get("path")
+        shot["width"] = data.get("width", data.get("w"))
+        shot["height"] = data.get("height", data.get("h"))
+        shot["foreground"] = data.get("window_foreground", data.get("foreground"))
+        shot["frame_age_ms"] = data.get("frame_age_ms")
+        if data.get("captured_at") is not None:
+            shot["captured_at"] = data.get("captured_at")
+        if data.get("error"):
+            shot["error"] = data.get("error")
+    if (not ok) and not shot.get("error"):
+        shot["error"] = (err or "mwctl snap 失败")[:400]
+    return shot
+
+
+def _mwctl_snap_json(tag, timeout=60):
+    """v1.7.0：mwctl snap <tag> --json → (ok, data, error)。不截断路径；字段与 mwctl --json 一致。"""
+    rc, out, err = _mwctl_full("snap", str(tag), "--json", timeout=timeout)
+    data = _parse_json_output(out)
+    if rc == 0 and isinstance(data, dict) and data.get("path"):
+        return True, data, None
+    detail = "\n".join(x for x in (out, err) if x).strip()
+    if isinstance(data, dict) and data.get("error"):
+        detail = str(data.get("error"))
+    return False, data if isinstance(data, dict) else None, detail or ("mwctl snap rc=%s" % rc)
+
+
 async def open_ui_view(b, uiid, uin=None):
     """试玩中直接给玩家开 UI 工程（exec_lua mode=ugc → Player:OpenUIView）。"""
     code = (
@@ -1119,19 +1202,46 @@ async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
     tc = (tx + 0.5, ty + 0.5, tz + 0.5)      # 瞄准方块中心
     out = {"ok": False, "hit": False, "mode": "ugc-closed-loop", "target": target,
            "rounds": 0, "history": [], "hint": None}
+    def _note_landing():
+        mt = out.get("move_to")
+        pl = out.get("player")
+        if isinstance(mt, dict) and isinstance(pl, list) and len(pl) >= 3:
+            tgt = mt.get("target") or []
+            mt["landed_player"] = pl
+            if len(tgt) == 3:
+                mt["landed_delta"] = [round(pl[i] - tgt[i], 3) for i in range(3)]
+                if any(abs(pl[i] - tgt[i]) > 0.01 for i in range(3)):
+                    mt["landing_note"] = (
+                        "SetPosition 的目标坐标是 target；落地后的实际坐标见 landed_player/player"
+                        "（Y 差值 %.3f 通常是重力/碰撞落地，不是传送失败）" % (pl[1] - tgt[1])
+                    )
+
     if move_to is not None:
         okm, detail = await _set_ugc_player_pos(b, move_to)
-        out["move_to"] = {"target": [int(v) for v in move_to[:3]], "ok": bool(okm), "detail": detail}
+        out["move_to"] = {
+            "target": [int(v) for v in move_to[:3]],
+            "requested": [int(v) for v in move_to[:3]],
+            "ok": bool(okm), "detail": detail,
+            "note": "target 是传给 Actor:SetPosition 的坐标；player_after_setpos=调用后立即读回，"
+                    "player=之后瞄准时的物理落地坐标（Y 可能因重力/碰撞低于 target）",
+        }
         if not okm:
             out["error"] = "传送到站位 %s 失败: %s" % (list(move_to[:3]), detail)
             out["hint"] = "确认当前在试玩态（Actor:SetPosition 只在试玩里可用）"
             return out
+        st_imm, err_imm = await ugc_aim_state(b)
+        if st_imm is not None:
+            out["player_after_setpos"] = [round(v, 3) for v in st_imm["pos"]]
+        elif err_imm:
+            out["player_after_setpos_error"] = err_imm[:160]
         await asyncio.sleep(0.6)
     st, err = await ugc_aim_state(b)
     if st is None:
         out["error"] = "读 UGC 状态失败: %s" % err
         out["hint"] = "world aim 需要在「试玩·准星模式」里跑（编辑器态 Player:GetAimPos 为空）"
         return out
+    if move_to is not None and "player_after_setpos" not in out:
+        out["player_after_setpos"] = [round(v, 3) for v in st["pos"]]
     gx = gy = float(deg_per_px or 0.165)
     out["deg_per_px"] = [round(gx, 4), round(gy, 4)]
     hist = out["history"]
@@ -1152,6 +1262,7 @@ async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
                     "aim_pos": st["aim"], "aim_block_id": st.get("aim_block_id"),
                     "dist": round(math.sqrt(dx * dx + dy * dy + dz * dz), 3),
                     "rounds": rnd})
+        _note_landing()
         if st["aim"] == target:
             rec["result"] = "hit"
             hist.append(rec)
@@ -1239,6 +1350,7 @@ async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
         out["err_pitch"] = round(t_pitch - st["pitch"], 3)
         out["aim_pos"] = st["aim"]
         out["aim_block_id"] = st.get("aim_block_id")
+        _note_landing()
     # 轮次用完仍未命中
     out["ok"] = False
     out["hit"] = False
@@ -1281,6 +1393,8 @@ async def cmd_world_stand(b, args):
     st, err = await ugc_aim_state(b)
     if st is not None:
         out["player"] = [round(v, 3) for v in st.get("pos", [])]
+        out["player_after_setpos"] = out["player"]
+        out["landed_delta"] = [round(out["player"][i] - pos[i], 3) for i in range(min(3, len(out["player"])))]
     elif err:
         out["state_warning"] = err
     return out
@@ -1774,6 +1888,12 @@ def _filter_logs(flat, args):
     return flat
 
 
+_LOGS_GREP_ZERO_HINT = (
+    "0 条匹配：聊天栏/Toast 不进入调试日志，请用 print 输出需要断言的标记"
+    "（Chat:SendSystemMsg 等聊天栏消息不会出现在 read_debug_log 里；并确认调试面板已开「全量监控」）。"
+)
+
+
 async def _cmd_logs_watch(b, args):
     """v1.5.0：--wait-new / --follow。先记下当前匹配日志，轮询 read_debug_log，只返回新出现的条目。
     v1.6.0：--follow 改为真流式——每发现新条目立刻以 NDJSON 打到 stdout（每行 {"event":"log",...}），
@@ -1833,6 +1953,9 @@ async def _cmd_logs_watch(b, args):
     if wait_new and not follow and not collected:
         out["error"] = "等了 %.1fs 没有出现新的匹配日志" % timeout
         out["hint"] = "确认游戏在前台未暂停（mwctl focus），或用 --grep/--component 放宽过滤条件。"
+    if not collected and getattr(args, "grep", None):
+        prev = out.get("hint")
+        out["hint"] = ((prev + " ") if prev else "") + _LOGS_GREP_ZERO_HINT
     return out
 
 
@@ -1872,6 +1995,8 @@ async def cmd_logs(b, args):
             "message": e.get("message"), "param": e.get("param"),
         } for e in shown],
     }
+    if getattr(args, "grep", None) and matched == 0:
+        out["hint"] = _LOGS_GREP_ZERO_HINT
     return out
 
 
@@ -1934,12 +2059,18 @@ async def cmd_play(b, args):
         out["error"] = "--move-to 和 --stand-offset 只能给一个"
         out["duration_s"] = round(time.time() - t0, 2)
         return out
+    script_path = getattr(args, "script", None)
+    script_name = getattr(args, "name", None)
+    if bool(script_path) != bool(script_name):
+        out["error"] = "v1.7.0：--script 和 --name 必须同时给（先部署脚本再冒烟），例如 `modgen play --script a.lua --name demo --shot smoke`"
+        out["duration_s"] = round(time.time() - t0, 2)
+        return out
 
     async def take_shot():
         if not getattr(args, "shot", None):
             return None
-        ok_s, sout = _mwctl("snap", args.shot, "--json", quiet=True)
-        out["shot"] = {"ok": bool(ok_s), "tag": args.shot, "detail": sout}
+        ok_s, sdata, serr = _mwctl_snap_json(args.shot)
+        out["shot"] = _play_shot_payload(args.shot, ok_s, sdata, serr)
         steps.append("snap %s -> %s" % (args.shot, "ok" if ok_s else "FAIL"))
         return ok_s
 
@@ -1948,6 +2079,44 @@ async def cmd_play(b, args):
             out["ok"] = bool(ok)
         out["duration_s"] = round(time.time() - t0, 2)
         return out
+
+    # v1.7.0：可选先部署脚本（--script F --name N），省掉 run + play 两轮进出试玩
+    if script_path and script_name:
+        if not os.path.isfile(script_path):
+            out["stage"] = "deploy"
+            out["error"] = "脚本文件不存在: %s" % os.path.abspath(script_path)
+            return finish(False)
+        try:
+            with open(script_path, "r", encoding="utf-8-sig") as f:
+                code = f.read()
+        except Exception as exc:
+            out["stage"] = "deploy"
+            out["error"] = "读取脚本失败: %s" % exc
+            return finish(False)
+        dep_timeout = float(getattr(args, "deploy_timeout", 2.0) or 2.0)
+        dep_t0 = time.time()
+        dep = await do_run(
+            b, code, name=script_name, display_name=script_name,
+            owid=getattr(args, "owid", DEFAULT_OWID) or DEFAULT_OWID,
+            expects=[], timeout=dep_timeout, keep_playing=True,
+            release_cursor=False, recent_logs=8, fresh_ui=False,
+        )
+        dep["deploy_wall_s"] = round(time.time() - dep_t0, 2)
+        out["deploy"] = dep
+        diag = dep.get("diagnosis") if isinstance(dep.get("diagnosis"), dict) else {}
+        phase = diag.get("phase") if isinstance(diag, dict) else None
+        fatal_deploy = (not dep.get("deployed")) or (phase not in (None, "no_output", "no_logs", "no_log"))
+        out["deploy_fatal"] = bool(fatal_deploy)
+        steps.append("deploy %s -> %s" % (script_name, "FAIL" if fatal_deploy else "ok"))
+        if fatal_deploy:
+            out["stage"] = "deploy"
+            out["error"] = dep.get("error") or (diag.get("summary") if isinstance(diag, dict) else None) \
+                or "脚本部署/运行失败（见 deploy）"
+            errs = dep.get("errors") or []
+            if errs:
+                out["deploy_errors"] = errs[:5]
+            return finish(False)
+        _mwctl("fixwin", quiet=True)
 
     st = await get_state(b)
     out["state_before"] = st
@@ -2063,6 +2232,8 @@ async def cmd_play(b, args):
 
     await take_shot()
     if getattr(args, "back_to_editor", False):
+        # v1.7.0：--back-to-editor 前先释放准星捕获；否则光标锁在 3D 视角里，click_node 点不到暂停/编辑按钮
+        _mwctl("cursor", "release", quiet=True)
         ok_b, bsteps = await ensure_editor(b)
         steps.extend(bsteps)
         out["back_to_editor"] = ok_b
@@ -2792,6 +2963,46 @@ def _ui_attrs_of(r):
     if any(k in r for k in ("_hasAutoSizeType", "uiTypeName", "horizontalAlign", "verticalAlign")):
         return r
     return {}
+
+
+def _ui_brief_node(r, attrs, nid, warns):
+    """v1.7.0：`ui get --brief` 的紧凑摘要（纯函数）——只留对齐/位置/尺寸/文本/警告，不输出 80+ 行 attrs。"""
+    sources = []
+    if isinstance(attrs, dict):
+        sources.append(attrs)
+    if isinstance(r, dict):
+        res = r.get("result")
+        if isinstance(res, dict):
+            if isinstance(res.get("node"), dict):
+                sources.append(res["node"])
+            if isinstance(res.get("data"), dict):
+                sources.append(res["data"])
+            sources.append(res)
+        if isinstance(r.get("node"), dict):
+            sources.append(r["node"])
+        sources.append(r)
+
+    def pick(*keys):
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            for k in keys:
+                if k in src and src[k] is not None:
+                    return src[k]
+        return None
+
+    return {
+        "id": pick("id", "node_id") or nid,
+        "text": pick("text", "title", "label"),
+        "x": pick("x", "posX", "pos_x"),
+        "y": pick("y", "posY", "pos_y"),
+        "width": pick("width", "sizeW", "w"),
+        "height": pick("height", "sizeH", "h"),
+        "autoSizeType": pick("autoSizeType", "auto_size_type"),
+        "horizontalAlign": pick("horizontalAlign", "horizontal_align"),
+        "verticalAlign": pick("verticalAlign", "vertical_align"),
+        "warnings": warns,
+    }
 
 
 def _ui_node_warnings(attrs, node_id=None, uiid=None):
@@ -3748,6 +3959,11 @@ async def cmd_ui(b, args):
         r = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": nid})
         attrs = _ui_attrs_of(r)
         warns = _ui_node_warnings(attrs, node_id=nid, uiid=uiid)
+        if getattr(args, "brief", False):
+            brief = _ui_brief_node(r, attrs, nid, warns)
+            res = {"ok": True, "action": "get", "uiid": uiid, "brief": True}
+            res.update(brief)
+            return res
         return {"ok": True, "action": "get", "uiid": uiid, "node_id": nid,
                 "result": r, "warnings": warns}
 
@@ -4486,7 +4702,13 @@ def build_parser():
         add_run_args(p)
         add_out(p)
 
-    pl = sub.add_parser("play", help="v1.6.0：组合冒烟——进试玩→隐藏残留UI→切准星→(换站位)→点方块→断言日志→截图")
+    pl = sub.add_parser("play", help="v1.7.0：组合冒烟——(可选先部署脚本)→进试玩→隐藏残留UI→切准星→(换站位)→点方块→断言日志→截图")
+    pl.add_argument("--script", default=None, metavar="LUA",
+                    help="v1.7.0：先部署该 Lua 脚本（需同时给 --name），再继续冒烟；省掉 run + play 两轮进出试玩")
+    pl.add_argument("--name", default=None, metavar="NAME",
+                    help="--script 的组件名/显示名（需与 --script 同时给）")
+    pl.add_argument("--deploy-timeout", type=float, default=2.0,
+                    help="--script 部署后等启动日志的秒数（默认 2；只用于部署，不用于 --expect-log 断言）")
     pl.add_argument("--target", nargs=3, type=int, metavar=("X", "Y", "Z"), default=None,
                     help="要点击的方块坐标；不给则只做进试玩/清UI/切准星/(可选)断言/截图")
     pl.add_argument("--button", choices=["left", "right"], default="left",
@@ -4768,9 +4990,11 @@ def build_parser():
     ud.add_argument("--confirm", action="store_true")
     add_out(ud)
 
-    ug = us.add_parser("get", help="读单节点全量属性（ui_node get，含 relation/sizeRelation/pivot/IsPer）")
+    ug = us.add_parser("get", help="读单节点全量属性（ui_node get，含 relation/sizeRelation/pivot/IsPer）；--brief 只看对齐/位置/警告")
     ug.add_argument("--uiid", required=True)
     ug.add_argument("--node", required=True)
+    ug.add_argument("--brief", action="store_true",
+                    help="v1.7.0：只返回 id/text/x/y/width/height/autoSizeType/horizontalAlign/verticalAlign/warnings")
     add_out(ug)
 
     udn = us.add_parser("del-node", help="删除一个 UI 节点（delete_asset kind=ui_node，需 --confirm）")
@@ -5278,6 +5502,68 @@ def _vdesk_forward_world(argv):
     return r.returncode
 
 
+def _exc_leaves(exc):
+    """展开 ExceptionGroup / __cause__ / __context__，返回最底层异常列表（带环保护）。"""
+    seen, stack, leaves = set(), [exc], []
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        subs = getattr(cur, "exceptions", None)
+        if subs:
+            try:
+                stack.extend(list(subs))
+            except Exception:
+                pass
+        for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None)):
+            if nxt is not None and id(nxt) not in seen:
+                stack.append(nxt)
+        if not subs:
+            leaves.append(cur)
+    return leaves or [exc]
+
+
+def _is_connect_failure(exc):
+    """连接 mwrc MCP 失败（httpx/httpcore ConnectError/ConnectTimeout，含 ExceptionGroup 包装）。"""
+    for e in _exc_leaves(exc):
+        name = type(e).__name__
+        mod = (type(e).__module__ or "").lower()
+        msg = str(e)
+        if "ConnectError" in name or "ConnectTimeout" in name:
+            return True
+        if "All connection attempts failed" in msg:
+            return True
+        low = msg.lower()
+        # v1.7.0：mwrc 在监听、HTTP 层通了，但游戏侧断连/未注入 —— 工具调用返回 ToolError
+        # 「exec_lua [TOOL_ERROR] No game client connected」；这也是“未注入/游戏已退出”的统一口径。
+        if "no game client connected" in low or "game client not connected" in low:
+            return True
+        if ("httpx" in mod or "httpcore" in mod) and any(
+                k in low for k in ("connect", "refused", "unreachable", "timed out", "timeout")):
+            return True
+    return False
+
+
+def _not_connected_result(exc):
+    """v1.7.0：mwrc 在监听但游戏未注入时，mwrc MCP 的 streamablehttp 连接会抛 ExceptionGroup(ConnectError)。
+    不再把整屏堆栈甩给用户，改成结构化 JSON + 明确下一步。"""
+    details = []
+    for e in _exc_leaves(exc):
+        s = "%s: %s" % (type(e).__name__, str(e))
+        if s not in details:
+            details.append(s)
+    return {
+        "ok": False,
+        "error_kind": "not_connected",
+        "error": "连接 mwrc MCP 失败：mwrc 正在监听，但游戏未注入，请重新运行 mwrc\\start.ps1",
+        "hint": ("mwrc 正在监听，但游戏未注入，请重新运行 mwrc\\start.ps1（先启动迷你世界并进入世界，"
+                 "再运行 mwrc\\start.ps1 完成注入；若 mwrc 本身没启动，也是先跑这个脚本）。"),
+        "url": URL,
+        "detail": " | ".join(details)[:600],
+    }
+
+
 async def main(argv):
     if argv and argv[0] == "world" and "-h" not in argv and "--help" not in argv:
         _ensure_actlog_viewer()   # P1-1：悬浮窗在主桌面（本进程所在会话）拉起，别在 vdesk 子会话里弹
@@ -5397,17 +5683,27 @@ async def main(argv):
                         ap.print_help()
                         return 0
     except Exception as e:
-        if _actlog:
-            zhv = None
-            if _zh_exc:
+        if _is_connect_failure(e):
+            out = _not_connected_result(e)
+            if _actlog:
                 try:
-                    zhv = _zh_exc(args, e)
+                    _actlog("modgen", argv, summary="mwrc 连接失败（游戏未注入）",
+                            ok=False, ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args),
+                            detail=out, zh={"title": "mwrc 连接失败（游戏未注入）"})
                 except Exception:
-                    zhv = None
-            _actlog("modgen", argv, summary=((zhv or {}).get("title") or ("异常: %s: %s" % (type(e).__name__, str(e)[:200]))),
-                    ok=False, ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args),
-                    detail={"error": repr(e)}, zh=zhv)
-        raise
+                    pass
+        else:
+            if _actlog:
+                zhv = None
+                if _zh_exc:
+                    try:
+                        zhv = _zh_exc(args, e)
+                    except Exception:
+                        zhv = None
+                _actlog("modgen", argv, summary=((zhv or {}).get("title") or ("异常: %s: %s" % (type(e).__name__, str(e)[:200]))),
+                        ok=False, ms=int((time.time() - t0) * 1000), cmd=_modgen_cmd(args),
+                        detail={"error": repr(e)}, zh=zhv)
+            raise
 
     if isinstance(out, dict) and si:
         out.setdefault("session", si.get("session"))
@@ -5436,6 +5732,8 @@ async def main(argv):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
     # exit code
+    if isinstance(out, dict) and out.get("error_kind") == "not_connected":
+        return 1
     if args.cmd in ("run", "closed-loop", "play", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script", "chat"):
         if out.get("ok"):
             return 0

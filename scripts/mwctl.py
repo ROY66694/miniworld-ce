@@ -467,6 +467,7 @@ STATE_DESC = {
     "confirm": "导入覆盖确认框（脚本编辑器）",
     "debug": "调试面板（试玩中）",
     "main_menu": "主菜单/大厅（未进世界）",
+    "world_list": "开始游戏·世界列表（世界卡片网格）",
     "loading": "加载画面（启动/更新/进世界加载中）",
     "pause": "暂停卡片（试玩中）",
     "menu": "开发者菜单（世界编辑视图·右侧面板）",
@@ -481,6 +482,7 @@ STATE_ALIASES = {
     "confirm": {"confirm"}, "确认": {"confirm"}, "确认框": {"confirm"},
     "debug": {"debug"}, "调试": {"debug"}, "调试面板": {"debug"},
     "main_menu": {"main_menu"}, "主菜单": {"main_menu"}, "主界面": {"main_menu"}, "大厅": {"main_menu"},
+    "world_list": {"world_list"}, "世界列表": {"world_list"}, "开始游戏": {"world_list"}, "选世界": {"world_list"},
     "loading": {"loading"}, "加载": {"loading"}, "加载中": {"loading"}, "加载画面": {"loading"}, "载入": {"loading"},
     "pause": {"pause"}, "暂停": {"pause"}, "暂停卡片": {"pause"},
     "menu": {"menu"}, "菜单": {"menu"}, "开发者菜单": {"menu"},
@@ -508,6 +510,39 @@ def _patch(img, g, x, y, anchor, r=1):
     return (rs / float(n), gs / float(n), bs / float(n))
 
 
+def _warm_yellow_btn(img, g):
+    """主菜单「进入游戏」黄色按钮（650,545±50）三点都是暖黄；加载画面的亮水色/大厅青色按钮都不满足。"""
+    pts = [_patch(img, g, 600, 545, "lt"), _patch(img, g, 650, 545, "lt"), _patch(img, g, 700, 545, "lt")]
+    return all(p and p[0] >= 170 and p[1] >= 105 and p[2] <= 155
+               and (p[0] - p[2]) >= 55 and (p[0] - p[1]) >= 8 for p in pts)
+
+
+def _world_list_art(img, g):
+    """v1.7.0：开始游戏·世界卡片列表页——右上「发布作品」薄荷绿按钮的 4 个采样点（排除按钮中间文字）。
+    实测 1.6 全部 13 张世界列表截图 0.821 命中率，其余界面（主菜单/大厅/编辑/试玩）全 0。"""
+    pts = [_patch(img, g, x, 74, "rt") for x in (1020, 1040, 1160, 1180)]
+    return all(p and p[1] >= 165 and p[2] >= 120 and p[0] <= 120
+               and (p[1] - p[0]) >= 70 and (p[1] - p[2]) >= 5 for p in pts)
+
+
+def _lobby_art(img, g):
+    """v1.7.0：大厅主页（不是主菜单首屏、不是加载画面、不是世界列表）——中部亮青蓝 + 右上亮色，且左上/右上不是夜空。
+    冬季版大厅整屏很亮、中部不是深蓝，旧逻辑会落到 unknown；实测 13 张历史大厅截图全命中，其他界面 0 误报。"""
+    if _warm_yellow_btn(img, g):
+        return False
+
+    def _dark(p):
+        return bool(p and p[0] <= 70 and p[1] <= 90 and p[2] <= 130 and (p[2] - p[0]) >= 30)
+
+    tl = _patch(img, g, 120, 70, "lt")
+    tr = _patch(img, g, 1100, 70, "rt")
+    if tl and tr and _dark(tl) and _dark(tr):
+        return False
+    m = _patch(img, g, 600, 500, "cc")
+    return bool(m and m[2] >= 220 and m[1] >= 180 and m[0] <= 120
+                and tr and (sum(tr) / 3.0) >= 120 and not _dark(tr))
+
+
 def classify(img, captured, g=None):
     """看截图+captured 判断当前是什么界面（见 STATE_DESC）。"""
     g = g or geom()
@@ -519,11 +554,9 @@ def classify(img, captured, g=None):
     if all(p and min(p) >= 235 and (max(p) - min(p)) <= 12 for p in (w0, w1, w2, w3)):
         return "loading"
 
-    def _warm_yellow_btn():
-        """主菜单「进入游戏」黄色按钮（650,545±50）三点都是暖黄；加载画面的亮水色/大厅青色按钮都不满足。"""
-        pts = [_patch(img, g, 600, 545, "lt"), _patch(img, g, 650, 545, "lt"), _patch(img, g, 700, 545, "lt")]
-        return all(p and p[0] >= 170 and p[1] >= 105 and p[2] <= 155
-                   and (p[0] - p[2]) >= 55 and (p[0] - p[1]) >= 8 for p in pts)
+    # 0.5) v1.7.0：开始游戏·世界卡片列表页。旧判据把顶栏白色图标（如 741,100）当成世界编辑工具箱 → 误判 world。
+    if _world_list_art(img, g):
+        return "world_list"
 
     def _dark_sky(p):
         return bool(p and p[0] <= 70 and p[1] <= 90 and p[2] <= 130 and (p[2] - p[0]) >= 30)
@@ -531,7 +564,7 @@ def classify(img, captured, g=None):
     def _loading_art():
         """启动/更新/进世界加载画面：主视觉插画（左上/右上深蓝夜空 + 中部亮蓝水面），且没有主菜单黄色按钮/大厅顶栏。
         v1.4.0 实测：加载画面与主菜单共用同一张背景图，旧判据「主菜单亮横条」在加载画面也成立 → 曾误判 main_menu。"""
-        if _warm_yellow_btn():
+        if _warm_yellow_btn(img, g):
             return False
         tl = _patch(img, g, 120, 70, "lt")
         tr = _patch(img, g, 1100, 70, "rt")
@@ -550,6 +583,9 @@ def classify(img, captured, g=None):
     okb = _patch(img, g, 481, 506, "cc")
     if card and okb and min(card) >= 190 and (okb[1] - okb[0] >= 60) and okb[1] >= 140:
         return "confirm"
+    # 1.5) v1.7.0：大厅主页（含冬季亮色大厅）→ main_menu；旧逻辑掉到 unknown 时无法自动导航
+    if _lobby_art(img, g):
+        return "main_menu"
     # 2) 调试面板：整屏深藏青底 (52,61,86)-ish
     mid = _patch(img, g, 600, 500, "cc")
     if mid and (mid[2] - mid[0] >= 20) and 30 <= mid[0] <= 80 and mid[1] <= 95 and mid[2] <= 115:
@@ -565,7 +601,7 @@ def classify(img, captured, g=None):
             return "loading"
         tr0 = _patch(img, g, 1100, 70, "rt")
         top_bright = bool(tr0 and (sum(tr0) / 3.0) >= 150)
-        if (not captured) and (_warm_yellow_btn() or (_bright_row(795, 270) and top_bright)):
+        if (not captured) and (_warm_yellow_btn(img, g) or (_bright_row(795, 270) and top_bright)):
             return "main_menu"
         return "debug"
     # 3) 暂停卡片 / 开发者菜单：右侧浅薄荷色面板。面板按 k 缩放、锚定「右上角」，
@@ -705,6 +741,12 @@ def norm_text(s):
     return s.upper()
 
 
+def _compact_text(s):
+    """v1.7.0：更宽松的 OCR 比对键（去掉空格/下划线/标点，只保留字母数字和汉字）。
+    例：世界名 `modgen_test` 常被 OCR 读成 `modgen test` / `modgen-test`，精确匹配会漏。"""
+    return re.sub(r"[^0-9A-Z\u4e00-\u9fff]+", "", norm_text(s))
+
+
 def ocr_log_lines(img=None, scale=2):
     """识别当前画面里的日志行（含 Log / 时间戳 的行）→ (日志行列表, 全部行)"""
     if img is None:
@@ -820,10 +862,11 @@ def _hit_from_line(ln, idx, nt, g, k):
             bw = max(b["x"] + b["w"] for b in sel) - bx
             bh = max(b["y"] + b["h"] for b in sel) - by
     cx, cy = bx + bw / 2.0, by + bh / 2.0
+    dx, dy = _design_from_img(cx, cy, g, k)
     return {
         "text": ln["text"],
         "sx": int(g["left"] + cx), "sy": int(g["top"] + cy),
-        "dx": int(round(cx / k + 8)), "dy": int(round(cy / k + 31)),
+        "dx": dx, "dy": dy,
         "w": int(bw), "h": int(bh),
     }
 
@@ -875,6 +918,36 @@ def find_text_all(target, img, g, scale=None):
         hits = scan(img, sc)
         if hits:
             return hits
+    # v1.7.0：宽松比对（忽略下划线/空格/标点差异，如 modgen_test vs OCR 的 modgen test）
+    # 再兜底：OCR 常漏字/认错字（如「冰封末日mod」→「冰封末日m」），用紧凑串相似度匹配。
+    nc = _compact_text(target)
+    if len(nc) >= 2:
+        import difflib
+        best = []
+        for sc in (4, 2):
+            exact = []
+            for ln in _ocr_boxes(img, sc):
+                lc = _compact_text(ln["text"])
+                if not lc:
+                    continue
+                if lc == nc:
+                    h = _hit_from_line(ln, None, nt, g, k)
+                    h["loose"] = True
+                    exact.append(h)
+                    continue
+                if len(nc) >= 3 and len(lc) >= 3:
+                    ratio = difflib.SequenceMatcher(None, nc, lc).ratio()
+                    if ratio >= 0.75:
+                        best.append((ratio, sc, ln))
+            if exact:
+                return exact
+        if best:
+            best.sort(key=lambda t: -t[0])
+            ratio, sc, ln = best[0]
+            h = _hit_from_line(ln, None, nt, g, k)
+            h["loose"] = True
+            h["loose_ratio"] = round(ratio, 2)
+            return [h]
     scored = fuzzy(img, 4)
     if not scored:
         bimg = _binarize(img)
@@ -1167,6 +1240,14 @@ def phrase_what(args=None):
         print("  做法: %s  （适用状态: %s → %s）" % (gg["how"], "/".join(gg["from"]), gg["to"]))
 
 
+def _design_from_img(cx, cy, g, k=None):
+    """窗口截图坐标 (cx,cy) → 设计坐标。必须与 design_to_screen 互为逆变换（v1.7.0 修正）。"""
+    k = float(k or g.get("k") or 1.0)
+    bx = float(g.get("bx", REF_BX))
+    by = float(g.get("by", REF_BY))
+    return int(round((cx - bx) / k + REF_BX)), int(round((cy - by) / k + REF_BY))
+
+
 def describe_screen(print_out=True):
     """读屏：识别当前界面状态 + OCR 出画面文字(带设计坐标) + 列出当前界面可点的已知地标。返回 dict。"""
     img, g, cap = snapshot()
@@ -1175,9 +1256,10 @@ def describe_screen(print_out=True):
     texts = []
     for ln in _ocr_boxes(img, 4):
         cx, cy = ln["x"] + ln["w"] / 2.0, ln["y"] + ln["h"] / 2.0
+        dx, dy = _design_from_img(cx, cy, g, k)
         texts.append({
             "text": ln["text"],
-            "dx": int(round(cx / k + 8)), "dy": int(round(cy / k + 31)),
+            "dx": dx, "dy": dy,
             "sx": int(g["left"] + cx), "sy": int(g["top"] + cy),
             "w": int(round(ln["w"] / k)), "h": int(round(ln["h"] / k)),
         })
@@ -1303,9 +1385,13 @@ def plan_request(text):
                 if expect:
                     plan.append("等日志 %s 20" % expect)
                 notes.append("试玩 → 看日志%s" % (" → 等日志 " + expect if expect else ""))
+        elif "进入游戏" in flat:
+            plan.append("进入游戏"); notes.append("主菜单点「进入游戏」到大厅")
+        elif "开始游戏" in flat:
+            plan.append("开始游戏"); notes.append("大厅点「开始游戏」到世界列表")
         elif any(k in flat for k in ("打开脚本", "打开代码", "代码界面", "脚本界面", "脚本编辑器", "打开编辑器", "代码框", "脚本框")):
             plan.append("打开脚本"); notes.append("打开脚本编辑器")
-        elif "试玩" in flat or "开始测试" in flat or "开始游戏" in flat:
+        elif "试玩" in flat or "开始测试" in flat:
             plan.append("试玩"); notes.append("开始试玩")
         elif any(k in flat for k in ("状态", "在哪", "什么界面", "什么情况")):
             plan.append("状态"); notes.append("看当前界面状态")
@@ -2292,6 +2378,86 @@ def phrase_test(args=None):
     print("  → 已进入试玩（等了 %.1f 秒）" % (time.time() - t0))
 
 
+def phrase_enter_game(args=None):
+    """主菜单 → 点黄色「进入游戏」→ 到大厅。已过主菜单（大厅/世界列表/世界内）则跳过。"""
+    st = state_simple()
+    passed = ("world_list", "world", "world_captured", "editor", "menu", "play", "play_cursor", "pause", "debug")
+    if st in passed:
+        print("  → 已经过了主菜单（当前: %s），跳过「进入游戏」" % STATE_DESC.get(st, st))
+        return
+    if st == "loading":
+        st, _dt = _wait_state({"main_menu", "world_list"} | set(passed), 25.0, 0.3)
+        if st in passed:
+            print("  → 加载完成后已经过了主菜单（当前: %s），跳过" % STATE_DESC.get(st, st))
+            return
+    if st != "main_menu":
+        raise PhraseError("当前不是主菜单/大厅（%s），点不了「进入游戏」" % STATE_DESC.get(st, st))
+    img, g, _cap = snapshot()
+    if not _warm_yellow_btn(img, g):
+        print("  → 已在大厅（没有主菜单黄色「进入游戏」按钮），跳过")
+        return
+    hit = _click_text_targets(["进入游戏"], timeout=0.5)
+    if hit:
+        print("  → 点击「进入游戏」文字 屏幕(%d,%d)" % (hit["hit"]["sx"], hit["hit"]["sy"]))
+    else:
+        sx, sy = design_to_screen(650, 545, "lt", g)
+        ensure_foreground()
+        click_screen(sx, sy)
+        print("  → OCR 未命中，点击「进入游戏」设计(650,545) -> 屏幕(%d,%d)" % (sx, sy))
+    t0 = time.time()
+    dl = time.time() + 12.0
+    while time.time() < dl:
+        time.sleep(0.5)
+        im2, g2, c2 = snapshot()
+        s2 = classify(im2, c2, g2)
+        if s2 != "main_menu" or not _warm_yellow_btn(im2, g2):
+            print("  → 已离开主菜单首屏（现在: %s，%.1fs）" % (STATE_DESC.get(s2, s2), time.time() - t0))
+            return
+    raise PhraseError("点击「进入游戏」后 12 秒仍停在主菜单首屏")
+
+
+def phrase_start_game(args=None):
+    """大厅 → 点「开始游戏」→ 到世界卡片列表（world_list）。已在世界内/已在列表则跳过。"""
+    st = state_simple()
+    inside = ("world", "world_captured", "editor", "menu", "play", "play_cursor", "pause", "debug")
+    if st == "world_list":
+        print("  → 已经在世界列表（world_list），跳过「开始游戏」")
+        return
+    if st in inside:
+        print("  → 已经在世界内（%s），跳过「开始游戏」" % STATE_DESC.get(st, st))
+        return
+    if st == "loading":
+        st, _dt = _wait_state({"main_menu", "world_list"} | set(inside), 25.0, 0.3)
+    if st == "world_list":
+        print("  → 已经在世界列表（world_list），跳过")
+        return
+    if st in inside:
+        print("  → 已经在世界内（%s），跳过" % STATE_DESC.get(st, st))
+        return
+    if st != "main_menu":
+        raise PhraseError("当前不是大厅/世界列表（%s），点不了「开始游戏」" % STATE_DESC.get(st, st))
+    img, g, _cap = snapshot()
+    if _warm_yellow_btn(img, g):
+        phrase_enter_game()
+        ok, dt = _wait_until(lambda: state_simple() == "main_menu" and not _warm_yellow_btn(capture_window(), geom()), 10.0, 0.3)
+        if not ok:
+            raise PhraseError("进入大厅超时（当前: %s）" % STATE_DESC.get(state_simple(), "?"))
+        img, g, _cap = snapshot()
+    hit = _click_text_targets(["开始游戏"], timeout=0.5)
+    if hit:
+        print("  → 点击「开始游戏」文字 屏幕(%d,%d)" % (hit["hit"]["sx"], hit["hit"]["sy"]))
+    else:
+        sx, sy = design_to_screen(795, 300, "lt", g)
+        ensure_foreground()
+        click_screen(sx, sy)
+        print("  → OCR 未命中，点击「开始游戏」设计(795,300) -> 屏幕(%d,%d)" % (sx, sy))
+    t0 = time.time()
+    st2, dt = _wait_state({"world_list"}, 12.0, 0.25)
+    if st2 != "world_list":
+        raise PhraseError("点了「开始游戏」但没等到世界列表（world_list），当前: %s" % STATE_DESC.get(st2, st2))
+    print("  → 已进入世界列表（world_list，%.1fs）" % (time.time() - t0))
+
+
 def phrase_log(args=None):
     """试玩中(光标模式)点右上角监控机器人 → 调试面板；保证「全量监控」是开的（不然 print 不显示）。"""
     t0 = time.time()
@@ -2608,7 +2774,9 @@ PHRASES = {
     "导入": phrase_import, "粘贴": phrase_import, "导入文件": phrase_import,
     "保存": phrase_save,
     "返回": phrase_back,
-    # 试玩 / 日志
+    # 试玩 / 日志 / 冷启动导航
+    "进入游戏": phrase_enter_game, "进游戏": phrase_enter_game,
+    "开始游戏": phrase_start_game,
     "试玩": phrase_test, "开始测试": phrase_test, "测试": phrase_test,
     "看日志": phrase_log, "日志": phrase_log, "调试": phrase_log, "调试面板": phrase_log,
     "读日志": phrase_readlog, "日志内容": phrase_readlog, "ocr": phrase_readlog,
@@ -2986,6 +3154,168 @@ def cmd_find(args):
         print("已点击第 %d 处: 屏幕(%d,%d)" % (args.index, hits[args.index - 1]["sx"], hits[args.index - 1]["sy"]))
 
 
+def _click_text_targets(targets, timeout=0.0, poll=0.4):
+    """v1.7.0：OCR 轮询找文字并点第一处命中；targets 按顺序优先。返回 {target, hit, elapsed} 或 None。"""
+    if isinstance(targets, str):
+        targets = [targets]
+    t0 = time.time()
+    while True:
+        try:
+            ensure_foreground()
+        except Exception:
+            pass
+        img, g, _cap = snapshot()
+        for target in targets:
+            hits = find_text_all(target, img, g)
+            if hits:
+                h = hits[0]
+                click_screen(h["sx"], h["sy"])
+                return {"target": target, "hit": h, "elapsed": round(time.time() - t0, 2)}
+        if (time.time() - t0) >= float(timeout or 0):
+            return None
+        time.sleep(max(0.05, float(poll or 0.4)))
+
+
+def cmd_enter_world(args):
+    """v1.7.0：冷启动一条龙。主菜单「进入游戏」→ 大厅「开始游戏」→ 世界卡片 → 详情「打开地图」（默认）
+    或「编辑模式」（--edit）→ 等到进入世界。已在目标界面时直接成功返回。"""
+    world_name = " ".join(getattr(args, "name", None) or []).strip()
+    edit = bool(getattr(args, "edit", False))
+    timeout = float(getattr(args, "timeout", 90.0) or 90.0)
+    if not world_name:
+        print("enter-world: 需要世界名，如 `mwctl enter-world modgen_test --edit`")
+        return 1
+    t0 = time.time()
+    last_state = None
+    mode_zh = "编辑模式" if edit else "打开地图/游玩"
+
+    def _is_target(st):
+        if edit:
+            return st in ("world", "world_captured", "menu", "editor")
+        return st in ("play", "play_cursor", "pause", "debug")
+
+    def _wait_target(seconds):
+        dl = time.time() + max(0.1, seconds)
+        st = "unknown"
+        while True:
+            img, g, cap = snapshot()
+            st = classify(img, cap, g)
+            if _is_target(st):
+                return True, st, img, g, cap
+            if time.time() >= dl:
+                return False, st, img, g, cap
+            time.sleep(0.45)
+
+    try:
+        ensure_foreground()
+    except Exception:
+        pass
+    while time.time() - t0 < timeout:
+        img, g, cap = snapshot()
+        st = classify(img, cap, g)
+        if st != last_state:
+            print("  [state] %s (%s)" % (st, STATE_DESC.get(st, st)), flush=True)
+            last_state = st
+        if _is_target(st):
+            print("enter-world: 成功（%s）— 当前 %s；耗时 %.1fs"
+                  % (mode_zh, STATE_DESC.get(st, st), time.time() - t0), flush=True)
+            return 0
+        if st == "loading":
+            time.sleep(0.8)
+            continue
+        if st == "main_menu":
+            if _warm_yellow_btn(img, g):
+                print("  [1] 主菜单：点击「进入游戏」...", flush=True)
+                hit = _click_text_targets(["进入游戏"], timeout=0.6)
+                if hit:
+                    print("      已点文字「进入游戏」屏幕(%d,%d)" % (hit["hit"]["sx"], hit["hit"]["sy"]), flush=True)
+                else:
+                    sx, sy = design_to_screen(650, 545, "lt", g)
+                    ensure_foreground()
+                    click_screen(sx, sy)
+                    print("      OCR 未命中，按设计坐标 (650,545) → 屏幕(%d,%d)" % (sx, sy), flush=True)
+                dl = time.time() + min(12.0, max(1.0, timeout - (time.time() - t0)))
+                moved = False
+                while time.time() < dl:
+                    time.sleep(0.5)
+                    im2, g2, c2 = snapshot()
+                    s2 = classify(im2, c2, g2)
+                    if s2 != "main_menu" or not _warm_yellow_btn(im2, g2):
+                        moved = True
+                        break
+                if not moved:
+                    print("      点击后仍停在主菜单（可能加载/弹窗），继续重试...", flush=True)
+                continue
+            print("  [2] 大厅：点击「开始游戏」...", flush=True)
+            hit = _click_text_targets(["开始游戏"], timeout=0.6)
+            if hit:
+                print("      已点文字「开始游戏」屏幕(%d,%d)" % (hit["hit"]["sx"], hit["hit"]["sy"]), flush=True)
+            else:
+                sx, sy = design_to_screen(795, 300, "lt", g)
+                ensure_foreground()
+                click_screen(sx, sy)
+                print("      OCR 未命中，按设计坐标 (795,300) → 屏幕(%d,%d)" % (sx, sy), flush=True)
+            dl = time.time() + min(12.0, max(1.0, timeout - (time.time() - t0)))
+            moved = False
+            while time.time() < dl:
+                time.sleep(0.5)
+                im2, g2, c2 = snapshot()
+                s2 = classify(im2, c2, g2)
+                if s2 == "world_list" or _is_target(s2):
+                    moved = True
+                    break
+            if not moved:
+                print("      点击「开始游戏」后未识别到 world_list，继续重试...", flush=True)
+            continue
+        if st == "world_list":
+            print("  [3] 世界列表：寻找世界卡片「%s」..." % world_name, flush=True)
+            hit = _click_text_targets([world_name], timeout=2.0)
+            if not hit:
+                print("enter-world: 世界列表里没找到「%s」（可先 `mwctl see` 看卡片文字；注意名字要匹配卡片标题）"
+                      % world_name, flush=True)
+                return 1
+            print("      点击世界卡片屏幕(%d,%d)" % (hit["hit"]["sx"], hit["hit"]["sy"]), flush=True)
+            btn = "编辑模式" if edit else "打开地图"
+            dl = time.time() + min(12.0, max(2.0, timeout - (time.time() - t0)))
+            clicked_btn = False
+            while time.time() < dl:
+                time.sleep(0.45)
+                h = _click_text_targets([btn], timeout=0.0)
+                if h:
+                    clicked_btn = True
+                    print("  [4] 详情弹窗：点击「%s」屏幕(%d,%d)"
+                          % (btn, h["hit"]["sx"], h["hit"]["sy"]), flush=True)
+                    break
+            if not clicked_btn:
+                bx, by = (697, 555) if edit else (895, 555)
+                sx, sy = design_to_screen(bx, by, "cc", g)
+                ensure_foreground()
+                click_screen(sx, sy)
+                print("  [4] 详情「%s」OCR 未命中，按参考坐标 (%d,%d) → 屏幕(%d,%d)"
+                      % (btn, bx, by, sx, sy), flush=True)
+            wait_s = max(3.0, min(35.0, timeout - (time.time() - t0)))
+            ok, s2, _, _, _ = _wait_target(wait_s)
+            if ok:
+                print("enter-world: 成功（%s）— 当前 %s；耗时 %.1fs"
+                      % (mode_zh, STATE_DESC.get(s2, s2), time.time() - t0), flush=True)
+                return 0
+            print("enter-world: 点了「%s」但 %.0fs 内未到达目标界面（当前 %s）"
+                  % (btn, wait_s, STATE_DESC.get(s2, s2)), flush=True)
+            return 1
+        if st in ("world", "world_captured", "menu", "editor") and not edit:
+            print("enter-world: 当前已在世界内（%s），不是「打开地图」后的游玩态；要进世界编辑器请加 --edit"
+                  % STATE_DESC.get(st, st), flush=True)
+            return 1
+        if st in ("confirm", "pause"):
+            print("enter-world: 当前停在覆盖层 %s（%s），请先手动关闭后再试"
+                  % (st, STATE_DESC.get(st, st)), flush=True)
+            return 1
+        time.sleep(0.5)
+    print("enter-world: 超时 %.0fs（最后状态: %s）"
+          % (timeout, STATE_DESC.get(last_state, last_state or "?")), flush=True)
+    return 1
+
+
 def cmd_ask(args):
     text = " ".join(args.text)
     plan, notes = plan_request(text)
@@ -3100,9 +3430,15 @@ def build_parser():
     s.add_argument("file")
     s.set_defaults(fn=cmd_batch)
 
-    sub.add_parser("state", help="识别当前界面状态（confirm/debug/loading/pause/editor/world/world_captured/play/play_cursor/main_menu/unknown）").set_defaults(fn=cmd_state)
+    sub.add_parser("state", help="识别当前界面状态（confirm/debug/loading/pause/editor/world/world_list/world_captured/play/play_cursor/main_menu/unknown）").set_defaults(fn=cmd_state)
 
-    s = sub.add_parser("wait", help="轮询等待某状态出现：wait 试玩 40 / wait editor 10")
+    s = sub.add_parser("enter-world", help="v1.7.0：冷启动一条龙——主菜单「进入游戏」→大厅「开始游戏」→世界卡片→详情「打开地图」（默认）/「编辑模式」（--edit）")
+    s.add_argument("name", nargs="+", help="世界名（卡片标题文字；可含空格）")
+    s.add_argument("--edit", action="store_true", help="点详情弹窗「编辑模式」进世界编辑器；默认点「打开地图」进游玩")
+    s.add_argument("--timeout", type=float, default=90.0, help="总超时秒（默认 90）")
+    s.set_defaults(fn=cmd_enter_world)
+
+    s = sub.add_parser("wait", help="轮询等待某状态出现：wait 试玩 40 / wait editor 10 / wait world_list 10")
     s.add_argument("state"); s.add_argument("timeout", nargs="?", type=float, default=15.0)
     s.set_defaults(fn=cmd_wait)
 
@@ -3375,4 +3711,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)

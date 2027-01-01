@@ -11,7 +11,9 @@ param(
     [string]$InjectDir = (Join-Path $env:USERPROFILE 'mwrc_inject'),
     [switch]$NoInject,
     [switch]$Force,
-    [switch]$KeepForeign
+    [switch]$KeepForeign,
+    [switch]$WaitForGame,
+    [int]$WaitForGameSec = 120
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -149,7 +151,29 @@ if ($NoInject) { Write-Output "      not connected and -NoInject given"; Write-R
 
 Write-Output "[2/3] 注入 MWRCClient (APC 手动映射) ..."
 $proc = Get-Process MiniGameApp -ErrorAction SilentlyContinue | Sort-Object StartTime -Descending | Select-Object -First 1
-if (-not $proc) { Write-Output "      MiniGameApp.exe not running"; Write-Rl 'svc' "没有找到 MiniGameApp.exe 进程（游戏没开）" 'error'; exit 3 }
+if (-not $proc -and $WaitForGame) {
+    $waitSec = [Math]::Max(1, $WaitForGameSec)
+    Write-Output ("      MiniGameApp.exe not running; -WaitForGame 最多等待 {0}s（请现在启动迷你世界并进入世界）..." -f $waitSec)
+    $deadline = (Get-Date).AddSeconds($waitSec)
+    $lastNotice = Get-Date
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 1000
+        $proc = Get-Process MiniGameApp -ErrorAction SilentlyContinue | Sort-Object StartTime -Descending | Select-Object -First 1
+        if ($proc) { break }
+        if (((Get-Date) - $lastNotice).TotalSeconds -ge 10) {
+            $left = [int]([Math]::Max(0, ($deadline - (Get-Date)).TotalSeconds))
+            Write-Output ("      ... 仍在等待 MiniGameApp.exe（剩余约 {0}s）" -f $left)
+            $lastNotice = Get-Date
+        }
+    }
+}
+if (-not $proc) {
+    Write-Output "      MiniGameApp.exe not running"
+    Write-Output "      mwrc 服务已经启动（11460 正在监听）；请启动游戏并进入世界后再运行一次本脚本完成注入。"
+    Write-Output "      也可以加 -WaitForGame 让本脚本自动等待游戏启动（-WaitForGameSec 120 可调最长等待秒数）。"
+    Write-Rl 'svc' "没有找到 MiniGameApp.exe 进程（游戏没开；mwrc 服务已启动，等待再次运行注入）" 'error'
+    exit 3
+}
 Write-Output ("      target pid " + $proc.Id)
 $inj = Join-Path $InjectDir 'InjectorAPC.exe'
 $dll = Join-Path $InjectDir 'MwrcLoader_mm.dll'
