@@ -371,12 +371,13 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 
 试玩里要改时间/天气/锁刷怪/传送到高空平台、或要脚本侧的事件回执时，用测试模组 `modgen/testmod.lua`（组件 `mwtest`）：
 
-1. **部署**：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8`
-2. **发指令** = 往聊天框打字：`python tools\chat_contract.py encode 2 sky 5 150` → `mw c sky f bfa` → `mwctl key enter` → `mwctl type "mw c sky f bfa"` → `mwctl key enter`（多步用 `vdesk.py mwctl batch <短语文件>`）。数字全部 alpha 编码（`0=a…9=j  -=k  .=l`），工具端 `encode` 编码、`parse` 解回数字，AI 不用自己算
-3. **拿回执**：`modgen logs --grep MWTEST --tail 30 --out x.json` → `python tools\chat_contract.py parse <文本>`。`[MWTEST] RSP <seq> OK …` = 命令回执，`[MWTEST] EV <Event> …` = 事件（已证实 `PlayerClickBlock`）
-4. ⚠ 脚本 print 的日志分组是 `cmp_name=cmpid="system"` → `modgen run` 抓不到、会误报 `no_output`；用 `modgen logs` 读
+1. **部署**：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8 --log-tag MWTEST`
+2. **发指令**（一条命令搞定）：`modgen chat ping` / `modgen chat time 23` / `modgen chat sky 5 150` / `modgen chat echo hi`（`[--seq N] [--timeout 8.0] [--dry-run]`）—— 内部 `chat_contract.build_chat` 编码 → `mwctl send-chat` 打字 → 轮询日志等 `[MWTEST] RSP <seq>` → `decode_chat` 解码，返回 `ok/seq/chat/send/waited_s/status/data/raw`；`--dry-run` 只编码不发。也可手工：`python tools\chat_contract.py encode 2 sky 5 150` → `mw c sky f bfa` → `mwctl` 打字发送（多步用 `vdesk.py mwctl batch <短语文件>`）。数字全部 alpha 编码（`0=a…9=j  -=k  .=l`），非数字词原样；工具端自动编解码，AI 不用自己算
+3. **拿回执**：`modgen chat ...` 已直接返回解码后的 `data`/`raw`；要翻历史/看事件：`modgen logs --grep MWTEST --tail 30 --out x.json` → `python tools\chat_contract.py parse <文本>`。`[MWTEST] RSP <seq> OK …` = 命令回执，`[MWTEST] EV <Event> …` = 事件（已证实 `PlayerClickBlock`、`UIButtonClick`）
+4. ⚠ 脚本 print 的日志分组是 `cmp_name=cmpid="system"` → `modgen run` 按组件 id 过滤抓不到；**加 `--log-tag MWTEST`** 让它回退到 system 组按标签匹配（`pick_component_entries`），不加会误报 `no_output`；跨组件日志仍用 `modgen logs --grep`
 5. ⚠ 光标态（`mwctl info` state=`play_cursor` / captured=False）：`Player:GetAimPos` 是 nil、`world aim` 转不动视角、光标态点方块不触发 `PlayerClickBlock` → **`mwctl key esc` 回准星态**（captured=True / state=play），再 aim / click-block
 6. 模组命令：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt]` / `echo <token>`；改完世界状态记得改回（weather 1、moblock off）
+7. **UI 按钮回调**（缺口2 已证实）：要让按钮点击进 Lua，必须用 **官方绑定的界面脚本**——`modgen ui open --uiid <U>` → fgui 点 UI 编辑器顶栏「脚本」（`QuickBtns/n5`）会新建 ScriptDev「界面组件N」并**同时打开 VisualCode 窗口（自动保存模板，会覆盖 MCP 写入）** → 先关 VisualCode（`fgui find name=VisualCodeMainViewAutoGen` → snapshot 找 `closeBtn` → `fgui act op=click`）→ `modgen ui-script save --uiid <U> --script-id c... --file x.lua` 写入 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick)` → `modgen run ... --keep-playing --open-ui <U> --log-tag MWTEST` 应见 `UIBOOT`/`UIREG` → `fgui find text=确认` 拿按钮 ref → `fgui act op=click target={"ref":"..."}` → 日志出 `[MWTEST] EV UIButtonClick ... uielement=<uiid>_4`。MCP `create_component(component_scope="ui")` 建的 ScriptDev **不绑定 UI、打开不运行**
 
 ## 5. AI 干了什么（actlog 操作日志）
 

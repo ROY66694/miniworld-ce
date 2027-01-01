@@ -169,6 +169,9 @@ end
 - 建议调试标记用**纯 ASCII 大写+连字符**（如 `MYMOD-OK`、`STEP1-OK`），OCR 抗噪最好；中文日志也能认但有噪声。
 - **`modgen run` 的日志过滤（P1-10/12 之后）**：工具改成先拉全量 `read_debug_log`，再按「组件 id / 组件 displayName / 消息里含 displayName」过滤，
   所以 `print("OK")` 不用再硬塞组件名；不过日志面板里每条都是 `Log: 内容`，**建议还是带上简短前缀**（如 `print("[我的界面/组件] 状态事件注册", ok)`）方便人看。
+- **⚠ 脚本 `print` 的日志在 `read_debug_log` 里其实归在 `cmp_name=cmpid="system"` 组**（不是脚本组件自己的 id；官方界面脚本的 print 也一样）：
+  组件 id 命中不到时，`modgen run` 会回退到 system 组条目里按 `--log-tag TAG`（可多次给，大小写不敏感的子串）挑日志（`pick_component_entries`）。
+  → 跑测试模组/任何只靠 print 的脚本，**`modgen run` 要带 `--log-tag <前缀>`**（如 `--log-tag MWTEST`），否则会误报 `no_output`；看跨组件日志仍用 `modgen logs --grep X --tail N`。
 - 日志里的 `nil` 尾巴（`print("A", a)` 里 a 是 nil → 末尾多出 `,nil`）会被工具自动清掉；`run` 结果里另有 `all_errors` / `recent_logs`（最后 N 条）给出其他组件（含界面脚本）的报错。
 
 ---
@@ -276,6 +279,8 @@ return Script
   - 请求：`mw <seq> <cmd> [args...]`；seq 和数字参数 alpha 编码 `0=a…9=j  -=k  .=l`
   - 应答：`[MWTEST] RSP <seq> OK k=~v …` / `[MWTEST] RSP <seq> ERR <msg>`（只有 `~` 前缀的值是数字）
   - 事件：`[MWTEST] EV <EventName> k=~<number>|<k>=<string>`
-- 模组命令：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt]` / `echo <token>`。部署：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8`。
-- 日志：脚本 print 被归到 `cmp_name=cmpid="system"` 组，`modgen run` 抓不到（会误报 no_output）→ 用 `modgen logs --grep MWTEST --tail 30 --out x.json` + `python tools\chat_contract.py parse <文本>` 解。
+- 模组命令：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt]` / `echo <token>`。部署：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8 --log-tag MWTEST`。
+- 日志：脚本 print 被归到 `cmp_name=cmpid="system"` 组，`modgen run` 不带 `--log-tag` 时抓不到（会误报 no_output）→ **`--log-tag MWTEST`** 直接进 `log_messages`；要跨组件/翻历史用 `modgen logs --grep MWTEST --tail 30 --out x.json` + `python tools\chat_contract.py parse <文本>`。
+- **一条命令发指令并等回执（1.4.1 修复轮）**：`modgen chat <cmd> [args...] [--seq N] [--timeout 8.0] [--dry-run]` —— 内部 `chat_contract.build_chat`（数字参数才 alpha 编码、非数字词原样、含空白报 ValueError）→ `mwctl` 打字发送 → 轮询日志等 `[MWTEST] RSP <seq>` → `decode_chat`；返回值 `ok/seq/chat/send/waited_s/status/data/raw(/error/dry_run)`。实测 `modgen chat ping` → `data.pos=212.5,72.06,800.5, hours=8, daytime=true, weather=1, aim=none`；`modgen chat echo hi` → `data.text=hi`；`modgen chat time 23` → `raw="ok=true hours=~cd daytime=false"`、`data={ok=true,hours=23,daytime=false}`；`modgen chat --dry-run sky 5 150` → `chat="mw hiaeaf sky f bfa"`。
+- **UI 按钮点击事件（缺口2 已证实）**：`TriggerEvent.UIButtonClick`（= `UI.Button.NewClick`）在**官方绑定的界面脚本**（UI 编辑器顶栏「脚本」按钮创建的 ScriptDev）里注册后，`OnUIButtonClick(event)` 能收到：`event.uielement = "<uiid>_4"`、`event.CoustomUI/CustomUI/selectuiid = uiid`、`event.eventType/msgStr = "UI.Button.NewClick"`、`event.btnelenemt`（原样拼写）、`event.eventobjid = 玩家 uin`、`event.eventworldid = 0`。`fgui act op=click target={"ref":"<按钮ref>"}` 的 simulateClick 就能触发（不用真鼠标）。注意：MCP `create_component(component_scope="ui")` 建的 ScriptDev 不绑定 UI（打开 UI 不跑）；且 UI 编辑器「脚本」按钮会自动打开 VisualCode 并自动保存模板，**会覆盖 MCP 写入的代码** → 先关 VisualCode（closeBtn）再 `modgen ui-script save --script-id ...`，详见 NOTES ㉗。
 - `weather` / `moblock` / `sky` 都会改世界状态：`weather` 改完要改回 1；`moblock on` 后记得 `moblock off`（`mobBackup` 只在同一脚本实例内存里，重进试玩就没了）。

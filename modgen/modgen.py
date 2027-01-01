@@ -687,6 +687,41 @@ def entry_matches_component(e, display_names=(), cmp_ids=()):
     return False
 
 
+def is_system_script_entry(e):
+    """脚本组件 print 的日志在 read_debug_log 里归到 `cmp_name=cmpid="system"` 组（script_type=script）。
+    这一组没有组件 id 可分辨来源，只能靠消息里的标记（display_name / name / --log-tag）。"""
+    if str(e.get("cmpid") or "") != "system" and str(e.get("cmp_name") or "") != "system":
+        return False
+    st = str(e.get("script_type") or "").lower()
+    return (not st) or st == "script"
+
+
+def entry_matches_tag(e, tags):
+    """消息里含任一标记（大小写不敏感子串）。"""
+    msg = (e.get("message") or "").lower()
+    return any(t and t.lower() in msg for t in tags)
+
+
+def pick_component_entries(all_entries, display_name, cmp_ids=(), log_tags=()):
+    """从全量日志里挑出属于本组件的条目（纯函数，便于单测）。
+
+    1) 组件 id 命中 或 cmp_name==display_name（触发器组件）；
+    2) 脚本组件 print 在 system 组：按 log_tags（display_name/name/--log-tag）大小写不敏感匹配；
+    3) 兜底：全量日志里消息含 display_name 的条目。
+    """
+    cmp_ids = set(str(x) for x in (cmp_ids or []) if x)
+    mine = [e for e in all_entries if entry_matches_component(e, (display_name,), cmp_ids)]
+    if not mine and log_tags:
+        sys_entries = [e for e in all_entries if is_system_script_entry(e)]
+        marked = [e for e in sys_entries if entry_matches_tag(e, log_tags)]
+        if marked:
+            mine = marked
+    if not mine and display_name:
+        # 兜底：个别版本 cmp_name 与 displayName 对不上 → 退回老的「message 里含 displayName」判定
+        mine = [e for e in all_entries if display_name.lower() in (e.get("message") or "").lower()]
+    return mine
+
+
 def entry_text(e):
     """触发器日志的 message 是模板（输出%1%2），实际值在 param —— 拼在一起用于 expects 匹配。"""
     s = e.get("message") or ""
@@ -749,8 +784,8 @@ def build_diagnosis(entries, expects, last_timeout):
             "hints": [
                 "确认 openFnArgs 有 OnStart = true；",
                 "确认 runEnv == 1 (only_run)；",
-                "抓日志已改为「读全量日志再按组件 id/displayName 过滤」，print 不必再带 displayName；"
-                "但别处若还用 read_debug_log(grep=...) 就仍要每条 print 带 displayName（如 print(\"世界组件 BF_START_OK\")）。",
+                "脚本组件的 print 日志会被游戏归到 cmp_name=cmpid=\"system\" 组（没有组件 id）：按 display_name / name 做大小写不敏感匹配；"
+                "print 里不含名字时，给 run 加 --log-tag <print 里的固定标记>（如 --log-tag MWTEST）。",
             ],
         }
     joined = "\n".join(e["message"] for e in entries)
@@ -771,14 +806,19 @@ def build_diagnosis(entries, expects, last_timeout):
     return None
 
 
-async def poll_logs(b, display_name, expects, timeout, cmp_ids=None, settle=0.7):
-    """读「全量」调试日志 → 按组件过滤（cmpid 命中 或 cmp_name==display_name）。
+async def poll_logs(b, display_name, expects, timeout, cmp_ids=None, settle=0.7, log_tags=None):
+    """读「全量」调试日志 → 按组件过滤。
 
-    为什么不再用 read_debug_log(grep=display_name)：grep 打的是 print 文本，
-    print 里没带 displayName 就一条都抓不到（P1-10/P1-12 的坑）。
+    匹配顺序（P1-10/P1-12 + 1.4.0 真机修）：
+      1) 组件 id 命中 或 cmp_name==display_name（触发器组件走这条）；
+      2) 脚本组件：游戏把 print 全归到 cmp_name=cmpid="system"、script_type=script 组，
+         这组里没有组件 id → 用标记在消息里做大小写不敏感子串匹配
+         （display_name、name、--log-tag 都算；如 mwtest 打印的 "[MWTEST] …"）；
+      3) 老兜底：全量日志里消息含 display_name 的条目。
     返回 (mine, all_entries)。
     """
     cmp_ids = set(str(x) for x in (cmp_ids or []) if x)
+    tags = [t for t in (log_tags or []) if t]
     deadline = time.time() + timeout
     mine, all_entries = [], []
     satisfied = False
@@ -786,10 +826,7 @@ async def poll_logs(b, display_name, expects, timeout, cmp_ids=None, settle=0.7)
     while True:
         lg = await b.call("read_debug_log", {"limit": 500})
         all_entries = flatten_log(lg)
-        mine = [e for e in all_entries if entry_matches_component(e, (display_name,), cmp_ids)]
-        if not mine and display_name:
-            # 兜底：个别版本 cmp_name 与 displayName 对不上 → 退回老的「message 里含 displayName」判定
-            mine = [e for e in all_entries if display_name in (e.get("message") or "")]
+        mine = pick_component_entries(all_entries, display_name, cmp_ids, tags)
         errors = [e for e in mine if is_error_entry(e)]
         joined = "\n".join(e["message"] for e in mine)
         satisfied = all(x in joined for x in expects) if expects else bool(mine)
@@ -907,6 +944,29 @@ def send_chat_text(text, gap=0.35):
     ok3, o3 = _mwctl("key", "enter", quiet=True)
     ok = bool(ok2)
     return ok, ("type=%s | %s" % ("ok" if ok2 else "FAIL", (o2 or o3 or o1 or "")[:120]))
+
+
+_CHAT_CONTRACT = None
+
+
+def _chat_contract():
+    """加载 tools/chat_contract.py（契约编解码/解析；仓库布局与安装布局都在 <PKG>/tools 下）。"""
+    global _CHAT_CONTRACT
+    if _CHAT_CONTRACT is not None:
+        return _CHAT_CONTRACT
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in (os.path.join("..", "tools", "chat_contract.py"),
+                os.path.join("..", "scripts", "chat_contract.py"),
+                "chat_contract.py"):
+        p = os.path.normpath(os.path.join(here, rel))
+        if os.path.exists(p):
+            spec = importlib.util.spec_from_file_location("mwce_chat_contract", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _CHAT_CONTRACT = mod
+            return mod
+    raise RuntimeError("找不到 chat_contract.py（应在 <PKG>/tools/chat_contract.py）")
 
 
 async def _read_player_pos_md(timeout=8.0):
@@ -1258,10 +1318,15 @@ async def cmd_world_click_block(b, args):
 async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects=None,
                  timeout=20.0, keep_playing=False, force_new=False,
                  release_cursor=True, open_ui=None, send_chat=None, recent_logs=15,
-                 allow_static=False, ignore_other_errors=False, keep_pos=False):
+                 allow_static=False, ignore_other_errors=False, keep_pos=False, log_tags=None):
     display_name = display_name or name
     expects = list(expects or [])
     send_chat = list(send_chat or [])
+    # 脚本组件 print 归 system 组：display_name、name、--log-tag 都是消息标记候选
+    tags = []
+    for t in [display_name, name] + list(log_tags or []):
+        if t and t not in tags:
+            tags.append(t)
     rep = {
         "name": name, "display_name": display_name, "uiid": None, "created": None,
         "ok": False, "steps": [], "diagnosis": None,
@@ -1413,8 +1478,8 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
             okm, om = send_chat_text(msg)
             rep["steps"].append("send-chat %r -> ok=%s %s" % (msg, okm, om))
 
-        # 5) 轮询日志：全量日志 → 按 组件 id / displayName 过滤（print 不用再带 displayName）
-        entries, all_entries = await poll_logs(b, display_name, expects, timeout, cmp_ids=[uiid])
+        # 5) 轮询日志：全量日志 → 按 组件 id / cmp_name 过滤；脚本组件 print 在 system 组 → 按标记（display_name/name/--log-tag）匹配
+        entries, all_entries = await poll_logs(b, display_name, expects, timeout, cmp_ids=[uiid], log_tags=tags)
         rep["log_messages"] = [e["message"] for e in entries]
         rep["errors"] = [parse_error_msg(e["message"]) for e in entries if is_error_entry(e)]
         joined = "\n".join(rep["log_messages"])
@@ -1596,8 +1661,76 @@ async def cmd_run(b, args):
                        recent_logs=getattr(args, "recent_logs", 15),
                        allow_static=getattr(args, "allow_static", False),
                        ignore_other_errors=getattr(args, "ignore_other_errors", False),
-                       keep_pos=getattr(args, "keep_pos", False))
+                       keep_pos=getattr(args, "keep_pos", False),
+                       log_tags=getattr(args, "log_tag", None))
     return rep
+
+
+async def cmd_chat(b, args):
+    """1.4.0：往聊天框发一条 `mw` 指令给测试模组 mwtest，等 `[MWTEST] RSP <seq>` 并解码（一步到位）。
+
+    聊天框从输入到脚本收到走的是「真按键」（mwctl key enter → type → key enter），
+    RSP 从调试日志 read_debug_log 里捞（脚本 print 都在 system 组，直接按消息全量翻）。
+    """
+    cc = _chat_contract()
+    words = list(getattr(args, "words", None) or [])
+    if not words:
+        return {"ok": False, "error": "用法：modgen chat <cmd> [args...]，如 modgen chat ping / modgen chat sky 5 150"}
+    cmd, cargs = words[0], words[1:]
+    seq = args.seq if getattr(args, "seq", None) is not None else (int(time.time()) % 1000000)
+    try:
+        chat = cc.build_chat(seq, cmd, *cargs)
+    except Exception as e:
+        return {"ok": False, "error": "编码失败: %s" % e, "seq": seq, "cmd": cmd, "args": cargs}
+    out = {"ok": False, "seq": seq, "cmd": cmd, "args": cargs, "chat": chat}
+    if getattr(args, "dry_run", False):
+        out["ok"] = True
+        out["dry_run"] = True
+        return out
+    ok_send, detail = send_chat_text(chat)
+    out["send"] = {"ok": bool(ok_send), "detail": detail}
+    if not ok_send:
+        out["error"] = "聊天发送失败（mwctl type 失败）: %s" % detail
+        return out
+    t0 = time.time()
+    deadline = t0 + float(args.timeout)
+    rsp, rsp_raw = None, ""
+    lines = []
+    while True:
+        try:
+            lg = await b.call("read_debug_log", {"limit": 500})
+            entries = flatten_log(lg)
+        except ToolError as e:
+            out["error"] = "read_debug_log 失败: %s" % e.message[:200]
+            return out
+        lines = []
+        rsp, rsp_raw = None, ""
+        for e in entries:
+            msg = e.get("message") or ""
+            if "[MWTEST]" not in msg:
+                continue
+            lines.append(msg)
+            p = cc.parse_line(msg)
+            if p and p.get("kind") == "rsp" and str(p.get("seq")) == str(seq):
+                rsp, rsp_raw = p, msg   # flatten_log 按时间升序：同 seq 取最后一条（最新）
+        if rsp is not None:
+            break
+        if time.time() >= deadline:
+            break
+        await asyncio.sleep(0.4)
+    out["waited_s"] = round(time.time() - t0, 2)
+    if rsp is None:
+        out["error"] = "等了 %ss 没等到 [MWTEST] RSP seq=%s（mwtest 在跑吗？聊天发出去了吗？）" % (args.timeout, seq)
+        out["mwtest_tail"] = lines[-8:]
+        return out
+    out["status"] = rsp.get("status")
+    out["data"] = rsp.get("data")
+    out["raw"] = rsp.get("raw")
+    out["rsp_line"] = rsp_raw
+    out["ok"] = (rsp.get("status") == "OK")
+    if not out["ok"]:
+        out["error"] = "mwtest 回了 ERR: %s" % (rsp.get("data") or {}).get("msg")
+    return out
 
 
 async def cmd_delete(b, args):
@@ -3296,8 +3429,11 @@ def add_run_args(p):
     p.add_argument("--display-name", default=None)
     p.add_argument("--expect", action="append", default=None,
                    help="期望出现在「该组件日志」里的子串（可重复）。不给则“有任意输出”即通过。"
-                        "注：抓日志已改为按组件 id 过滤全量日志，print 不必再带 displayName；"
-                        "但别处若用 read_debug_log(grep=...) 就仍须让 print 含 displayName")
+                        "注：抓日志是读全量日志：触发器组件按 cmpid/cmp_name 过滤；"
+                        "脚本组件 print 归在 system 组，按 display_name/name 做大小写不敏感匹配，或加 --log-tag")
+    p.add_argument("--log-tag", action="append", default=None, metavar="TAG",
+                   help="脚本组件 print 日志（system 组）的额外标记：消息含 TAG（大小写不敏感）才算本组件的日志；"
+                        "如 testmod.lua 打 [MWTEST] → --log-tag MWTEST")
     p.add_argument("--owid", type=int, default=DEFAULT_OWID)
     p.add_argument("--timeout", type=float, default=20.0)
     p.add_argument("--keep-playing", action="store_true")
@@ -3355,6 +3491,14 @@ def build_parser():
     lgp.add_argument("--tail", type=int, default=50, help="时间排序后取最后 N 条（默认 50；0=全部）")
     lgp.add_argument("--clear", action="store_true", help="读完后清空游戏内调试日志缓存（ScriptLog:ClearRunData）")
     add_out(lgp)
+
+    chp = sub.add_parser("chat", help="1.4.0：往聊天框发一条 mw 指令给测试模组 mwtest，等 [MWTEST] RSP <seq> 并解码返回（一步到位）")
+    chp.add_argument("words", nargs="+", metavar="cmd [args...]",
+                     help="mwtest 命令，如 ping / time 23 / weather 1 / sky 5 150 / echo hello / moblock on（数字自动 alpha 编码，on/off 等词原样）")
+    chp.add_argument("--seq", type=int, default=None, help="指令序号（默认自动取 时间戳%%1000000，保证唯一）")
+    chp.add_argument("--timeout", type=float, default=8.0, help="等 RSP 的秒数（默认 8）")
+    chp.add_argument("--dry-run", action="store_true", help="只输出编码后的聊天文本，不发送")
+    add_out(chp)
 
     ck = sub.add_parser("check")
     ck.add_argument("--script", required=True)
@@ -3717,6 +3861,12 @@ def _modgen_summary(args, out):
         err = out.get("error") or out.get("message") or out.get("raw") or ""
         stage = (" @%s" % out["stage"]) if out.get("stage") else ""
         return "失败%s: %s" % (stage, str(err)[:220])
+
+    if c == "chat":
+        if out.get("dry_run"):
+            return "聊天指令编码 → %s" % out.get("chat")
+        return "mwtest %s → RSP %s %s" % (out.get("cmd"), out.get("status"),
+                                          json.dumps(out.get("data"), ensure_ascii=False)[:160])
 
     if c == "ui-script":
         uss = getattr(args, "ui_script_cmd", None) or "get"
@@ -4134,6 +4284,8 @@ async def main(argv):
                         out = await cmd_state(b, args)
                     elif args.cmd == "logs":
                         out = await cmd_logs(b, args)
+                    elif args.cmd == "chat":
+                        out = await cmd_chat(b, args)
                     elif args.cmd == "list":
                         out = await cmd_list(b, args)
                     elif args.cmd == "check":
@@ -4208,7 +4360,7 @@ async def main(argv):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
     # exit code
-    if args.cmd in ("run", "closed-loop", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script"):
+    if args.cmd in ("run", "closed-loop", "heal", "trigger", "blueprint", "prefab", "shot", "world", "texture", "modpack", "ui", "ui-script", "chat"):
         if out.get("ok"):
             return 0
         if out.get("need_fix"):

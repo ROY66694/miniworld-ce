@@ -1831,7 +1831,22 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - **行得通的是 `mwctl key esc`**：`captured` 立刻 True、`clip=(320,191,1600,911)`、state=`play`（试玩·准星模式）。→ 以后从 play_cursor 回准星态：**先 `mwctl key esc`**。
 - 反过来在 `play_cursor` 里用 `mwctl click 757 443`（屏幕上方块 101 的位置）→ **不触发 PlayerClickBlock**（光标点击只走 UI，不进世界）。
 
-**UI 回调 ❌**：`mwtest` 注册了 UIButtonClick / UIBtnClick / UIButtonTouchBegin / UIButtonTouchEnd / UIButtonLongPress / UIGridClick，本轮**没做新的触发实验**（前三轮结论见 §2 缺口2：真 SendInput 点原生按钮能抓 touch_begin、点我们的 CustomUI 按钮不能；fgui 模拟不派发）。要定论还得走「UI 工程脚本 ScriptDev 里 `AddTriggerEvent(UIButtonClick)` + 真鼠标点」或「界面组件触发器 1120001『当前界面任意按钮被点击』」。发布前仍按「已注册，待真机确认」写。
+**UI 回调 ❌（原始记录）**：`mwtest` 注册了 UIButtonClick / UIBtnClick / UIButtonTouchBegin / UIButtonTouchEnd / UIButtonLongPress / UIGridClick，本轮**没做新的触发实验**（前三轮结论见 §2 缺口2：真 SendInput 点原生按钮能抓 touch_begin、点我们的 CustomUI 按钮不能；fgui 模拟不派发）。要定论还得走「UI 工程脚本 ScriptDev 里 `AddTriggerEvent(UIButtonClick)` + 真鼠标点」或「界面组件触发器 1120001『当前界面任意按钮被点击』」。
+
+**UI 回调补测 ✅（2027-01-01 下午 · 修复轮 · 缺口2 打通）**：
+
+- **错误路线（记录）**：`create_component(kind=script, component_scope="ui")` 能建 ScriptDev（`mwtest_ui_script` c77257040400804648079308，scope=ui），但没绑到 UI 工程 → `modgen run --open-ui` 后只有 mwtest 日志、没有 UIBOOT/UIREG（`modgen logs --grep UIBOOT` 也无）；lua 探 `ComponentsMgr.scriptInfo` 字段与普通组件完全相同，`UIEditorModel` 上也没有 script/bind 方法。
+- **官方绑定路径（成功）**：`modgen ui open --uiid 7725703915526413223-9307` → `fgui find text=脚本` 命中 `FGUI_STRATA_PERMANENT/UIEditorNode/QuickBtns/n5`（UI 编辑器顶栏的「脚本」按钮，rect x=220 y=32 104x72）→ `fgui act op=click` 点它 → 自动新建 ScriptDev **「界面组件2」`c77257079871554098319315`**（scope=ui；UI 工程 project.proj 同时更新，mtime 13:32:45）并打开 VisualCode 窗口（`VisualCodeMainViewAutoGen`，自带模板 2864 B）。
+- **⚠ 大坑**：VisualCode 窗口开着时会「自动保存完成」，把它的 buffer（模板）**覆盖** MCP 写入 —— `ui-script save` 返回 saved=true、`ui-script get` 也回读到 1024 B 自己的代码，但一进试玩/关窗就被写回 2864 B 模板，表现是 UI 脚本不 boot。
+  - 解法：先关 VisualCode —— `fgui find name=VisualCodeMainViewAutoGen` 拿 ref（当次 24057）→ `fgui snapshot ref=... filter=interactive` 找 `closeBtn`（当次 24082）→ `fgui act op=click` 点掉（再 find 为空即已关）→ 再 `modgen ui-script save --uiid ... --script-id c77257079871554098319315 --file <含 UIBOOT 的 lua>`；get 回读 1024 B 确认。
+- **代码**（`%TEMP%\mwtest_ui_bound.lua`，已保存进 界面组件2）：`OnStart` 里 `print("[MWTEST] UIBOOT bound")` + `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick)` + `print("[MWTEST] UIREG click=... err=...")`；`OnUIButtonClick(event)` 把标量字段排序打 `[MWTEST] EV UIButtonClick k=v ...`。
+- **真机验证**：`modgen run --script testmod.lua --name mwtest --keep-playing --open-ui 7725703915526413223-9307 --timeout 9 --log-tag MWTEST` → `ok=true`；日志同时出现 `[MWTEST] UIBOOT bound`、`UIREG click=true err=nil`（与 mwtest BOOT/READY 同毫秒 13:37:34.702）→ **UI 打开即启动官方界面脚本**。
+- **点按钮**：`fgui find text=确认` → 按钮 `7725703915526413223-9307_4` ref 30128（rect x=680 y=418 w=108 h=42，设计坐标=屏幕内容坐标；窗口内容偏移约 (8,31)）→ `fgui act op=click target={"ref":"30128"}`（simulateClick）→ 日志立刻出现：
+
+  `[MWTEST] EV UIButtonClick CoustomUI=7725703915526413223-9307 CustomUI=7725703915526413223-9307 btnelenemt=7725703915526413223-9307_4 eventType=UI.Button.NewClick eventobjid=1422646183 eventworldid=0 msgStr=UI.Button.NewClick selectuiid=7725703915526413223-9307 uielement=7725703915526413223-9307_4`
+
+  → **fgui simulateClick 能触发官方 UI 脚本的 UIButtonClick**（不需要真鼠标；之前三轮不触发是因为没有绑定 UI 脚本 / 用的是普通世界脚本注册）。字段拼写 `CoustomUI` / `btnelenemt` 是游戏原样输出。
+- 结论：**缺口2 已证实可闭环**：官方 UI 脚本（UI 编辑器「脚本」按钮创建并绑定） + `AddTriggerEvent(TriggerEvent.UIButtonClick, fn)` + `fgui act op=click`；UI 工程数据落盘 `%APPDATA%\miniworddata110\data\w83491291913127\customui\userdefault\7725703915526413223-9307\project.proj`。
 
 ### ⑦ 联动契约种子 ✅
 
@@ -1858,6 +1873,30 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 ### 本轮改动 / 遗留
 
 - 新增（未进 1.3.0 包，随本提交进 main）：`modgen/testmod.lua`、`tools/chat_contract.py`、`tests/test_chat_contract.py`；`references/NOTES.md` 本节；`references/lua-api.md` §8.2 / §8.3；`SKILL.md` §I + 文档索引 ㉗。
-- 没做的（下一步）：① `modgen run` 的日志过滤（cmpid=system 坑）未修；② 聊天契约还没接进 modgen CLI（现在要 `chat_contract.py encode` 拼字符串 → `mwctl` 打字发 → `modgen logs --grep` → `chat_contract.py parse` 四步，没有「发一条 mw 指令并等 RSP」的一体化函数）；③ UI 回调仍未证实（缺口2 继续挂起）；④ 联机链路的数字拦截未测。
+- 没做的（下一步）：
+  - ~~① `modgen run` 的日志过滤（cmpid=system 坑）未修~~ → ✅ 修复轮已修（见下）
+  - ~~② 聊天契约还没接进 modgen CLI~~ → ✅ 修复轮已接（`modgen chat`，见下）
+  - ~~③ UI 回调仍未证实~~ → ✅ 修复轮已证实（见 ⑥ 补测）
+  - ④ 联机链路的数字拦截：仍未测（本机只有单机环境，留作已知未测）
 - 世界残留：`modgen_test` 里现挂着 `mwtest`（script，世界挂载）、`世界组件1`（trigger）、`界面组件1`（trigger，attached=false）；已删 `ui_rt2`、`mwtest_probe`。玩家在 (212,150,800) 高空平台（平台/方块不跨试玩保存，下次进试玩前注意复活位）。
+
+### 修复轮（2027-01-01 下午）：收 ㉗ 尾巴（#82 / #83 / #84）
+
+**① `modgen run` 日志过滤坑（#82）✅**
+- `modgen.py`：把日志挑选逻辑抽成纯函数 `pick_component_entries(all_entries, display_name, cmp_ids=(), log_tags=())`：
+  ① 组件 id / `cmp_name==display_name` 命中；② 没有则从 `is_system_script_entry` 的 system 组条目里按 `log_tags` 做大小写不敏感子串匹配；③ 最后退回 message 含 display_name。`poll_logs(..., log_tags=None)` / `do_run(..., log_tags=None)`；CLI 新增 `--log-tag TAG`（可多次）。
+- 真机：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --timeout 8 --log-tag MWTEST --out %TEMP%\v141_run.json` → `ok=true diagnosis=null log_messages` 3 条（REGCHAT / BOOT / READY）。
+- 单测：`tests/test_modgen_logfilter.py` 6 项（stub `mcp` 后 import modgen；覆盖 `is_system_script_entry`、tag 命中/大小写、显式 tag、trigger cmpid 优先、空匹配、`flatten_log` 带 script_type）。
+
+**② `modgen chat` 一条命令发 `mw` 指令并拿 RSP（#83）✅**
+- `modgen chat <cmd> [args...] [--seq N] [--timeout 8.0] [--dry-run]`（`async cmd_chat`）：`build_chat` 编码 → `seq` 不给就自动生成 → `mwctl send-chat`（等价 Enter→type→Enter）→ 轮询日志等 `[MWTEST] RSP <seq>` → `decode_chat`；返回 `ok/seq/cmd/args/chat/send/waited_s/status/data/raw/rsp_line/error(/dry_run)`。
+- 真机实测：`modgen chat ping` → ok seq=780373 `mw hiadhd ping` sent 0.52s status OK `data={pos=212.5,72.06,800.5, hours=8, daytime=true, biomegroup=1, weather=1, aim=none}`；`modgen chat echo hi` → `data={text=hi}`；`modgen chat --dry-run sky 5 150` → 未发送 `chat=mw hiaeaf sky f bfa`；`modgen chat time 23` → status OK `raw="ok=true hours=~cd daytime=false"` `data={ok=true, hours=23, daytime=false}`。
+- `tools/chat_contract.py`：`build_chat` 只对数字参数 alpha 编码、非数字词原样、含空白 raise ValueError；`tests/test_chat_contract.py` +2 项（共 9 项）。
+- 单测合计：`python -m unittest tests.test_runlog tests.test_chat_contract tests.test_modgen_logfilter` → **Ran 24 tests OK**；`py_compile` OK。四个改动文件均已同步到安装目录 `%LOCALAPPDATA%\Programs\MWCE\`。
+
+**③ UI 回调再验证（#84）✅** → 见 ⑥「UI 回调补测」。
+
+**本机环境注意（2027-01-01）**：`mwctl ocr-roi` / `scripts\ocr.ps1` 在这台 Win11 上坏了（WinRT 类型加载失败：`Unable to find type [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]`，pwsh 7 与 Windows PowerShell 5.1 都一样）；Read 图片工具当时也间歇性失败 → 改用 `fgui find text=…` / `fgui snapshot` 读节点文字+rect、`fgui act op=click` 点按钮，不依赖截图。
+
+**残留**：`modgen_test` 世界里除旧残留外，新增 UI 工程 `mwtest_ui`（uiid `7725703915526413223-9307`，simple 模板 5 节点，openShowMouse=true）和两个 UI 脚本组件：`mwtest_ui_script` c77257040400804648079308（MCP 直建，**未绑定 UI、不运行**）、`界面组件2` c77257079871554098319315（UI 编辑器「脚本」按钮建，官方绑定，已验证；源码 = `%TEMP%\mwtest_ui_bound.lua` 内容）。（#84 结束时游戏停在试玩态、UI 开着；收尾会退出并停 vdesk。）
 

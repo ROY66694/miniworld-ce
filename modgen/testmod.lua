@@ -10,6 +10,8 @@
 --       [MWTEST] RSP <seq> ERR <msg>
 --   事件（点击方块 / 用道具 / 放方块 / UI 按钮 …）：
 --       [MWTEST] EV <EventName> <k>=~<number>|<k>=<string> ...
+--   注（2027-01-01 实测）：UIButtonClick/UIBtnClick 只有「官方界面脚本」（UI 编辑器「脚本」按钮建的
+--       ScriptDev）里 AddTriggerEvent 才会收到；世界脚本里注册不触发（见 NOTES ㉗ ⑥ 补测）。
 --
 -- 命令：
 --   ping                     回读 位置/小时/昼夜/天气/准星方块

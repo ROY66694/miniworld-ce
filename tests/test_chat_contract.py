@@ -27,6 +27,14 @@ class ChatContractTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             cc.encode_number("12a")
 
+    def test_build_chat_word_args_kept_raw(self):
+        # moblock on/off：非数字词原样，数字才 alpha 编码
+        self.assertEqual(cc.build_chat(4, "moblock", "on"), "mw e moblock on")
+        self.assertEqual(cc.decode_chat("mw e moblock on"), {"seq": 4, "cmd": "moblock", "args": ["on"]})
+        self.assertEqual(cc.decode_chat("mw d moblock off"), {"seq": 3, "cmd": "moblock", "args": ["off"]})
+        with self.assertRaises(ValueError):
+            cc.build_chat(1, "echo", "a b")
+
     def test_build_chat_matches_contract(self):
         self.assertEqual(cc.build_chat(1, "time", 23), "mw b time cd")
         self.assertEqual(cc.build_chat(2, "sky", 5, 150), "mw c sky f bfa")

@@ -11,6 +11,8 @@
 
 alpha 编码：0=a 1=b 2=c 3=d 4=e 5=f 6=g 7=h 8=i 9=j  -=k .=l
 - 只有「seq」和「数字参数 / 数值型字段」做 alpha 编码，命令词和 key 保持原样；
+- 非数字词参数（如 ``moblock on|off`` 的 `on`/`off`、`echo` 的 token）原样拼进聊天文本，不做 alpha 编码；
+  参数里含空白/换行（聊天会按空格分词，拼进去就变多段）直接 ``raise ValueError``；
 - 应答里带 `~` 前缀的值才解码（避免把 true/false/on/off 这种词误当数字）；
 - 工具在把结果交给 AI 之前已解码回普通数字 —— AI 看到的是带数字的原文。
 
@@ -63,16 +65,31 @@ def decode_number(token: str) -> str:
     return "".join(out)
 
 
+_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
 def build_chat(seq, cmd: str, *args) -> str:
-    """拼一条可交给 mwctl type 发送的聊天指令。"""
+    """拼一条可交给 mwctl type 发送的聊天指令。
+
+    seq 和「看起来是数字的参数」做 alpha 编码；非数字词（如 moblock 的 on/off）原样保留。
+    """
     parts = ["mw", encode_number(seq), str(cmd)]
     for a in args:
-        parts.append(encode_number(a))
+        s = str(a)
+        if _NUM_RE.match(s):
+            parts.append(encode_number(s))
+        elif s and not re.search(r"\s", s):
+            parts.append(s)
+        else:
+            raise ValueError("build_chat: 参数不能为空或含空白：%r" % (a,))
     return " ".join(parts)
 
 
 def decode_chat(line: str):
-    """把一条聊天指令解回 {seq:int, cmd:str, args:[str...]}；不是 mw 指令返回 None。"""
+    """把一条聊天指令解回 {seq:int, cmd:str, args:[str...]}；不是 mw 指令返回 None。
+
+    参数 token 全由 a-l 组成时按 alpha 解码成数字（ce→24）；含其它字母的词（on/off）原样保留。
+    """
     s = (line or "").strip()
     m = re.match(r"^mw\s+(\S+)\s+(\S+)\s*(.*)$", s)
     if not m:
@@ -80,9 +97,14 @@ def decode_chat(line: str):
     seq_tok, cmd, rest = m.groups()
     try:
         seq = int(decode_number(seq_tok))
-        args = [decode_number(t) for t in rest.split()] if rest else []
     except ValueError:
         return None
+    args = []
+    for t in (rest.split() if rest else []):
+        try:
+            args.append(decode_number(t))
+        except ValueError:
+            args.append(t)
     return {"seq": seq, "cmd": cmd, "args": args}
 
 
