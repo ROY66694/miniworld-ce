@@ -75,7 +75,7 @@
 - **为什么要密码**：`tools/vdesk/vdesk.py` 靠 RDP ActiveX `ConnectToChildSession` 起子会话，Windows 官方机制拿当前 console 登录凭据做回环登录；主桌面用 **PIN / Windows Hello** 登录时密码没缓存 → 子会话登录 4625（`0xc000006a`），vdesk 起不来。
 - **怎么存**：密码用 **DPAPI `CurrentUser`** 加密存 `config.local.json` 的 `vdesk_password_dpapi`；起子会话时经 `IMsTscNonScriptable::put_ClearTextPassword` 显式传给子会话（`tools/child_session/child_session_host.cs`）。只在本机，不上传，别的 Windows 用户 / 别的电脑解不开。
 - **优先级**：环境变量 `MWCE_VDESK_PASSWORD`（临时测试用）> `vdesk_password_dpapi`（DPAPI 解密）> `vdesk_blank_password`（空密码模式）。`vdesk.py status` 会显示当前用的是哪种。
-- **本来就是空密码的电脑**：Windows 默认策略 `LimitBlankPasswordUse=1` 会拒绝空密码回环登录（该路径**未实测**，标实验性）。可以在安装向导任务页勾 `blankpwd`（把 `LimitBlankPasswordUse=0`，需管理员、有安全风险），或者给 Windows 账户设个密码再 `vdesk.py set-password`（推荐）。若实在不想设密码且 vdesk 起不来，`vdesk` 失败时诊断会给出 4625 中文原因，此时可把 `config.local.json` 的 `"vdesk"` 改 `false` 退回主桌面直连（会抢焦点，不推荐）。
+- **本来就是空密码的电脑**：Windows 默认策略 `LimitBlankPasswordUse=1` 会拒绝空密码回环登录（2027-01-01 真机实测：把 `HKLM\SYSTEM\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse` 置 `0` + `vdesk_blank_password=true` 后 `vdesk.py start/restart` 可正常自动登录子会话；仍标实验性）。可以在安装向导任务页勾 `blankpwd`（把 `LimitBlankPasswordUse=0`，需管理员、有安全风险），或者给 Windows 账户设个密码再 `vdesk.py set-password`（推荐）。若实在不想设密码且 vdesk 起不来，`vdesk` 失败时诊断会给出 4625 中文原因，此时可把 `config.local.json` 的 `"vdesk"` 改 `false` 退回主桌面直连（会抢焦点，不推荐）。
 - **常用命令**：
 
 ```powershell
@@ -298,7 +298,7 @@ $mg = '<PKG>\modgen\modgen.py'
 
 ## 2027-01-01 更新（㉖：1.3.0 — 运行档案 runlog + 虚拟桌面监视窗 + vdesk 队列通道 + P0 修复）
 
-> 说明：1.3.0 在云主机（Linux，无游戏）上完成编码 + Linux 可跑单测（`tests\test_runlog.py` 8 项全过）；C#（`vdesk_agent.cs`）/ PowerShell（`vdesk_viewer.ps1`）/ 真机链路**尚未在 Windows 实机验证**，周末按 `references\NOTES.md` ㉖ 的验收清单逐项过。
+> 说明：1.3.0 先在云主机（Linux，无游戏）上完成编码 + Linux 可跑单测；**2027-01-01 已在本机 Windows 真机按 `references\NOTES.md` ㉖⑦ 清单 1–7 逐项验收，全部通过**，真机发现并修掉 8 处问题（Windows 文件句柄、队列 resp 残留、接管联锁回声误拦、agent 断连不立刻判卡等，明细见 NOTES ㉖⑧）。`tests\test_runlog.py` 9 项全过（Linux + Windows）。
 
 1. **运行档案 `tools\runlog.py`**（纯标准库，Windows/Linux 都能跑）：一次 `vdesk.py start` → 一轮 `%LOCALAPPDATA%\MWCE\logs\rounds\<round_id>\`，含 `round.json` / `events.jsonl` / `run.log` / `timeline.html` / `shots\`；根目录 `index.tsv`、`current.txt`（长期保留不自动清理；`MWCE_RUNLOG_ROOT` 可改根，`MWCE_ROUND_ID` 可强制指定轮次）。CLI：`status [--json]` / `tail [-n 20]` / `render` / `new-round` / `emit` / `set-phase` / `heartbeat` / `close-round` / `hint "…"`。
 2. **自动埋点**：`vdesk.py`（start/stop/restart/send/失败清理）、`mwctl.py` 每条子命令（耗时/退出码/参数摘要，经 `main()` 包装器）、`modgen` actlog 双写（`src=ai`）、`mwrc\start.ps1`（服务/注入退出码/loader log/bridge 结果）。**卡点判定**：最后一条**非心跳**事件 >30s = warn、>60s = stuck（心跳只证明监视窗/agent 活着，不掩盖卡点）。
@@ -309,7 +309,9 @@ $mg = '<PKG>\modgen\modgen.py'
    - **已手动处理**：文本框内容写 `user_hint`（events `src=user cat=hint` + `%TEMP%\mwce_vdesk\user_hint.txt`）→ AI 跑 `runlog.py status` 或 `mwctl info` 能看到；「打开本轮回放」打开 `timeline.html`；每 5s 写 `heartbeat`。
    - `tools\mwce_home.ps1` 底部新增入口按钮「虚拟桌面监视窗」（原 5 个按钮宽度略收窄以排下）。
 5. **vdesk agent 升级（`tools\vdesk\vdesk_agent.cs`）**：请求队列 `req/resp`（`agent.json` 写 `proto:2`；老 `vdesk.py` 仍可走旧 `cmd.txt/res.txt`）+ 实时预览线程（`live.jpg` / `live.json`，含 `busy/last_op/cursor/fg/sw/sh`）+ `ping` 命令。`vdesk.py send()` 见 `proto>=2` 走队列，超时撤回未处理请求。
-6. 版本：`README` / `SKILL.md` / `installer\build.ps1` 默认 `-Version 1.3.0` / `installer\mwce.iss` `MyAppVersion "1.3.0"`；安装包 `dist\MWCE-Setup-1.3.0.exe` 需周末在 Windows 上 `installer\build.ps1` 构建。
+6. 版本：`README` / `SKILL.md` / `installer\build.ps1` 默认 `-Version 1.3.0` / `installer\mwce.iss` `MyAppVersion "1.3.0"`；安装包 `dist\MWCE-Setup-1.3.0.exe` 已在本机重建（含下述真机修复）并覆盖安装验证，SHA256 见文末。
+7. **2027-01-01 Windows 真机验收（清单 1–7 全过）顺手修掉 8 处**：① `runlog.close_round` 在 Windows 上删仍打开中的 `current.txt` 被 PermissionError 吞掉 → 句柄外再删；② 监视窗会话字段读 `state.json.session_id`（回退 `agent.json.session`）；③ `vdesk.py _send_queue` 读完 `resp\<id>.txt` 即删；④ 监视窗 `Send-AgentCmd` 同样删 resp；⑤ 监视窗接管联锁加 1.7s 自回声窗口（`OwnEchoUntil`），自己连点不再被自己刚发的命令误判「AI 正在操作」；⑥ agent 进程不在（子会话断连/被杀）→ 监视窗立刻写 `<round>\agent_dead` + emit `[vdesk/agent][warn]`，判定立刻红字「卡住：agent … 不在了」不等 30/60s；⑦ `runlog.py status_info` 读 `agent_dead` 立刻判 stuck（末事件去重）；⑧ `vdesk.py viewer` 用 `CREATE_NO_WINDOW` 拉起，不再挂住调用方 shell。单测 `tests\test_runlog.py` 增至 9 项全过。详见 `references\NOTES.md` ㉖⑧。
+8. 安装包：`dist\MWCE-Setup-1.3.0.exe`（3.03 MB，2027-01-01 含上述修复重建；构建会打印 SHA256，具体值记在该次 git 提交说明里——因为文档本身进包，写进 README 会自指对不上）；已静默覆盖安装到本机，安装后文件与仓库哈希一致、`config.local.json` 保留（`vdesk_blank_password=true` 等），并用新装文件 `restart → status → stop` 冒烟通过（session 6 起来又注销、轮次 closed、current.txt 清除、无残留游戏进程）。
 
 ## 已知限制 / 注意
 
@@ -317,7 +319,7 @@ $mg = '<PKG>\modgen\modgen.py'
 - `minidive` 路径同样走 `config.local.json` 的 `minidive_root` / 环境变量 `MINIDIVE_ROOT`（只有 `modgen world …` 需要）；`modgen/minidive_link.py`、`tools/minidive_*.py` 已统一走 `modgen/mwce_config.py`
 - `third_party\mwrc-main\config.json` 与 `inject\mwrc_connect.json` 里的 token 是一对（127.0.0.1 本地回环用）；仓库里是占位符 `CHANGE_ME_MWRC_TOKEN` —— **安装向导会自动生成随机 token 并同步两处 + `%USERPROFILE%\mwrc_inject\mwrc_connect.json`**；手动装就自己把两处改成同一个随机串（`inject\mwrc_connect.json` 里的 `script` 指向注入目录的 `inject.lua`）
 - 安装包需要管理员权限（`PrivilegesRequired=admin`），而默认安装目录在 `%LOCALAPPDATA%\Programs\MWCE`：同一账户 UAC 提权时 `{localappdata}` 仍是你的目录；若用**另一个管理员账户**去批准 UAC，会装到那个管理员的 `%LOCALAPPDATA%` 下（尽量避免）
-- 空密码电脑的虚拟桌面（`vdesk_blank_password` + `LimitBlankPasswordUse=0`）**未实测**，标实验性；推荐给 Windows 账户设密码 + `vdesk.py set-password`
+- 空密码电脑的虚拟桌面（`vdesk_blank_password` + `HKLM\SYSTEM\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse=0`）2027-01-01 已真机实测可用（start/restart 自动登录子会话）；仍属实验性且有安全风险（等价于放开空密码网络/回环登录），推荐给 Windows 账户设密码 + `vdesk.py set-password`
 - 开发机的 `decrypted/`（183MB 反编译产物）与 `.venv`（83MB）**未进包**；要研究游戏源码自己解包（`tools\mw_pc_*.py`）
 - 游玩/发布链：`modpack create` 只产 `.mod` 文件；**AI 不自动发布**——正式发布由用户在游戏里走「发布」UI + 审核（步骤见 `references/NOTES.md` ⑪）
 - 操作日志悬浮窗需要 PowerShell + WinForms（Windows 自带），`actlog_viewer.ps1` 必须存为 UTF-8 BOM

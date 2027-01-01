@@ -345,12 +345,18 @@ def close_round(status="closed", reason="normal", round_id=None, note=None):
                 cur = None
             if cur == rid or cur is None:
                 # 只在 current.txt 指向自己（或已失效）时清除
+                # 注意：必须先关闭读句柄再删文件——Windows 上删仍打开的文件会 PermissionError（1.3.0 实测踩到）
+                cur_txt = ""
                 try:
                     with open(_current_file(), "r", encoding="utf-8") as f:
-                        if f.read().strip() == rid:
-                            _set_current(None)
+                        cur_txt = f.read().strip()
                 except Exception:
-                    pass
+                    cur_txt = ""
+                if cur_txt == rid:
+                    try:
+                        _set_current(None)
+                    except Exception:
+                        pass
             rebuild_index()
         try:
             render_timeline(rid)
@@ -533,6 +539,18 @@ def status_info(round_id=None):
     elif rj.get("phase_ts"):
         info["phase_age_s"] = _age_since(rj.get("phase_ts"), now)
 
+    # v1.3.0 真机补：监视窗发现 agent 不在（子会话断开/被杀）会在轮次目录写 agent_dead 标记，
+    # status 立刻判「卡住」并指出卡点，不用干等 30s/60s 阈值。
+    agent_dead = None
+    try:
+        dm = os.path.join(rd, "agent_dead")
+        if os.path.exists(dm):
+            with open(dm, "r", encoding="utf-8") as f:
+                agent_dead = f.read().strip() or "agent 不在"
+    except Exception:
+        agent_dead = None
+    info["agent_dead"] = agent_dead
+
     if not running:
         info["judge"] = "closed"
         info["judge_text"] = "轮次已结束（status=%s, reason=%s）" % (rj.get("status") or "?", rj.get("close_reason") or "-")
@@ -542,7 +560,15 @@ def status_info(round_id=None):
             age = _age_since(rj.get("start"), now) or 0.0
         hb = info.get("heartbeat_age_s")
         hbt = ("；心跳 %.0fs 前" % hb) if hb is not None else "；无心跳"
-        if age > _STUCK_AFTER:
+        if agent_dead:
+            tail = ""
+            # 若最后一条就是监视窗写的 vdesk/agent 告警（它本身已含卡点摘要）就不再重复贴一遍
+            if last_any and not (last_any.get("src") == "vdesk" and last_any.get("cat") == "agent"):
+                tail = "；最后事件 %.0fs 前 [%s/%s] %s" % (
+                    info.get("last_event_age_s") or 0.0, last_any.get("src"), last_any.get("cat"), last_any.get("msg"))
+            info["judge"] = "stuck"
+            info["judge_text"] = "卡住：agent 不在（子会话可能已断开/被杀；%s）%s" % (agent_dead, tail)
+        elif age > _STUCK_AFTER:
             info["judge"] = "stuck"
             info["judge_text"] = "卡住：已 %.0fs 没有任何事件（>%.0fs 阈值%s）— 看下面最后一条事件停在哪" % (age, _STUCK_AFTER, hbt)
         elif age > _WARN_AFTER:

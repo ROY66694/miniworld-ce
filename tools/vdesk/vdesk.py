@@ -624,6 +624,10 @@ def _send_queue(cmd: str, timeout: float) -> str:
                     os.remove(req)
                 except OSError:
                     pass
+                try:
+                    os.remove(resp)     # v1.3.0 实测修：读完即删，别让 resp\ 越堆越多
+                except OSError:
+                    pass
                 return _parse_res(txt, cmd)
             time.sleep(0.03)
         _log("vdesk", "send", "agent 超时（%.1fs）: %s" % (timeout, cmd.split("|")[0]), level="error",
@@ -898,7 +902,9 @@ def cmd_viewer(a):
     if not os.path.exists(p):
         print("找不到监视窗脚本：%s" % p)
         return 1
-    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", p])
+    # 用独立隐藏的 powershell 拉起（CREATE_NO_WINDOW），否则调用方 shell 会等到监视窗关闭
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA",
+                      "-File", p], creationflags=0x08000000)  # CREATE_NO_WINDOW
     print("已拉起虚拟桌面监视窗：%s" % p)
     return 0
 

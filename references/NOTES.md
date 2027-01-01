@@ -1495,7 +1495,7 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 坑：`ClearTextPassword` **不在 IDispatch 上** → `InvokeMember("ClearTextPassword")` 报 `DISP_E_UNKNOWNNAME 0x80020006`；`SetProperty|PutDispProperty` 混用报 `0x80070057`。只能 ComImport vtable 直调。
 - `tools/vdesk/vdesk.py`：ctypes `CryptProtectData/CryptUnprotectData`（DPAPI CurrentUser）封装；`_load_cfg()/​_save_cfg()`；`verify_logon()`（`LogonUserW`，错密码 err=1326）；`saved_credentials()` 优先级 **env `MWCE_VDESK_PASSWORD` > `vdesk_password_dpapi`（base64 解密）> `vdesk_blank_password`**；`cmd_start` 用 `Popen(..., env=env)` 传凭据；`status` 输出「凭据」行；新增 `set-password [--user] [--stdin] [--force] [--clear]`。
 - 实测结果：`MWCE_VDESK_PASSWORD=wrong-...` → `put_ClearTextPassword hr=0` 但子会话 4625（证明显式密码确实被用）；正确密码 → `vdesk ready`；`set-password --stdin` → LogonUser 校验 → DPAPI 写 `config.local.json`；**去掉环境变量、只靠 DPAPI 字段** `vdesk.py start` → `凭据：DPAPI 加密保存的密码(...)` → `vdesk ready: session=5 host_pid=... agent_pid=...`，host 日志 `cred=explicit` + `put_ClearTextPassword hr=0x00000000 len=4`。
-- 「免密码电脑」口径（诚实）：空密码账户同样会被 Windows 策略 `LimitBlankPasswordUse=1` 挡（**未实测空密码路径**，标实验性）；安装器提供 `blankpwd` 任务（设 `LimitBlankPasswordUse=0`，需管理员，有风险提示），否则建议给 Windows 设密码 + `vdesk.py set-password`。
+- 「免密码电脑」口径（诚实）：空密码账户同样会被 Windows 策略 `LimitBlankPasswordUse=1` 挡（**2027-01-01 真机实测空密码路径可用**：`HKLM\SYSTEM\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse=0` + `config.local.json` 的 `vdesk_blank_password=true`，`start`/`restart` 都成功起子会话，见 ㉖⑧；仍标实验性）；安装器提供 `blankpwd` 任务（设 `LimitBlankPasswordUse=0`，需管理员，有风险提示），否则建议给 Windows 设密码 + `vdesk.py set-password`。
 
 ### 新配置字段（`modgen/mwce_config.py`）
 
@@ -1664,6 +1664,8 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 ## ㉖ 2027-01-01 · MWCE 1.3.0：运行档案 runlog + 虚拟桌面监视窗（能看能点）+ vdesk 队列通道 + P0 修复
 
 > 施工环境：**云主机 Linux（没有迷你世界、没有 Windows）** → 只做了编码 + Linux 可跑的 `tests/test_runlog.py`（8 项全过）；`vdesk_agent.cs` / `vdesk_viewer.ps1` / `mwctl.py`（ctypes.windll）/ `mwrc/start.ps1` **没在 Windows 上跑过**，周末必须按下面「周末验收清单」逐项过一遍再宣布 1.3.0 可用。设计稿见仓库外 `MWCE-1.3.0-运行档案与虚拟桌面监视窗-设计.md`（§4 验收口径、§7 为 1.4.0 候选，未动工）。
+>
+> **2027-01-01 更新：已在本机 Windows 真机按 ⑦ 清单 1–7 逐项跑完（全过）；真机暴露并修掉 8 处问题（Windows 文件句柄、队列 resp 残留、接管联锁回声误拦、断连不立刻判卡等），详见 ⑧。**下文 ①–⑥ 保留施工时的原始描述，凡与 ⑧ 冲突处以 ⑧ 为准（残留的「未在 Windows 跑过 / 待周末」字样即历史记录）。
 
 ### ① `tools/runlog.py`（新建，纯标准库）
 
@@ -1673,11 +1675,11 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 并发：`_Lock()` 短文件锁（msvcrt/fcntl）+ 单次追加写；坏行容错；`emit` 无进行中轮次返回 `{}` 不抛。
 - CLI：`new-round [--id --meta --note]` / `emit --src --cat --msg [--level info|warn|error|phase --detail --dur-ms --round]` / `set-phase <phase> [--msg --src]` / `heartbeat [phase]` / `close-round [--status closed|aborted|failed --reason --note --round]` / `status [--json]` / `render [--round]` / `rebuild-index` / `tail [-n 20]` / `hint <text|->`（`-` = 从 stdin 读）。
 - **心跳语义（重要）**：`status_info` 里 `last_any` **跳过 `cat=heartbeat`**，心跳单独算 `heartbeat_age_s`；`judge` 只看「最后一条非心跳事件」距现在多久（>30s warn、>60s stuck，running 时）。→ 监视窗每 5s heartbeat 只证明 watchdog 活着，**不会掩盖真正的卡点**。`timeline.html` 也不渲染 heartbeat。`recent` 只取非心跳最后 5 条。
-- 单测 `tests/test_runlog.py`（unittest，`python -m unittest tests.test_runlog`）：新轮次/事件/并发 emit（4 进程×100 条 seq 连续）、坏行容错、warn/stuck 判定 + 心跳不掩盖卡点、close_round 清 current + timeline 生成、CLI。**8 项全过**（Linux）。
+- 单测 `tests/test_runlog.py`（unittest，`python -m unittest tests.test_runlog`）：新轮次/事件/并发 emit（4 进程×100 条 seq 连续）、坏行容错、warn/stuck 判定 + 心跳不掩盖卡点、close_round 清 current + timeline 生成、CLI。**8 项全过**（Linux）；⑧ 新增 `test_agent_dead_marker_judges_stuck` 后 **9 项全过**（Linux + 2027-01-01 Windows 本机）。
 
 ### ② `tools/vdesk/vdesk.py`（v1.3.0 改动）
 
-- 顶部新增 `REQ_DIR / RESP_DIR / LIVE_ON / LIVE_JPG / LIVE_JSON`；`send()` 前置 `agent.json` 的 `proto>=2` → `_send_queue`（`req/<19位ticks>_<6hex>.txt` → 等 `resp/<同id>.txt`，超时/异常 `finally` 撤回未处理的 req，避免延后误触发）；老 agent 回退 `_send_legacy`（`cmd.txt/res.txt`）。`_parse_res` 抽出共用。
+- 顶部新增 `REQ_DIR / RESP_DIR / LIVE_ON / LIVE_JPG / LIVE_JSON`；`send()` 前置 `agent.json` 的 `proto>=2` → `_send_queue`（`req/<19位ticks>_<6hex>.txt` → 等 `resp/<同id>.txt`，超时/异常 `finally` 撤回未处理的 req，避免延后误触发）；老 agent 回退 `_send_legacy`（`cmd.txt/res.txt`）。`_parse_res` 抽出共用。（⑧ 真机补：读完 `resp/<id>.txt` 后立刻删掉，原来只删 req 不删 resp，跑几十条命令 resp\ 就堆几十个文件；`vdesk_viewer.ps1` 的 `Send-AgentCmd` 同样补了删 resp。`cmd_viewer` 拉进程加 `creationflags=CREATE_NO_WINDOW` + `-WindowStyle Hidden`，否则从工具调用 `vdesk.py viewer` 时父 shell 会被挂住直到监视窗关闭。）
 - `cmd_start`：stale 识别（ours+Active=已在跑；ours 非 Active / 别人的 Disconnected·Idle·Init → 自动 kill host+logoff+等消失后重建；别人 Active/Connected → 拒绝并提示 `kill-session`）；runlog `new_round`（已有 running 复用；stale running 标 aborted）；`_phase("starting"/"waiting_agent"/"idle")`；host 提前退出/无会话/agent 没起来 → `close_round("failed", …)`；就绪后再核 WTS；`_maybe_start_viewer()`（config `vdesk_viewer` 默认开，`MWCE_VDESK_VIEWER=0` 关，`tools/vdesk_viewer.ps1` 存在才拉，按进程命令行防重复）。
 - `cmd_status`：agent alive 旁标 Disconnected/stale 警告；末尾打运行档案一行。
 - `cmd_stop`：`_phase("stopping")` → logoff → `_wait_gone(10s)` 轮询 → `close_round("closed","normal")`。`cmd_kill_session`：等消失 + 清 state/agent/cmd/res。
@@ -1694,12 +1696,12 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - **实时预览线程 `LiveLoop`**：`live.on` 存在且 25s 内被 touch 过 → 每 ≥800ms 抓全屏 → 缩到宽 960（双线性）→ JPEG 质量 55 → `live.jpg.tmp`→`live.jpg` + 原子写 `live.json`（`ts,epoch,sw,sh,w,h,fg,fgpid,cursor[2],busy,last_op,seq,ok`）；live.on 超 25s 没人刷新 → 自动停采。
 - 未做（待周末）：在 Windows 用 `csc.exe` 编译（`vdesk.py` 的 `ensure_built()` 会编）、真实子会话里验证 `CopyFromScreen` + 队列 + 预览。
 
-### ④ `tools/vdesk_viewer.ps1`（新建，WinForms，UTF-8 BOM + CRLF；**未在 Windows 跑过**）
+### ④ `tools/vdesk_viewer.ps1`（新建，WinForms，UTF-8 BOM + CRLF；2027-01-01 已在 Windows 真机实测，见 ⑧）
 
 - 单实例互斥 `Local\MWCE_vdesk_viewer`；`TopMost`；1000×830；TableLayout 5 行（状态条 3 行 / 模式条 / 画面 / 按钮+提示 / 最近事件）。
-- 状态条：轮次（`current.txt`）｜阶段（events 里最后 `cat=phase` 的 `detail.phase`）｜会话（`state.json.session`）｜agent（`agent.json.pid` + Get-Process）｜画面帧 `#seq`；bridge（最后 `src=mwrc` 事件 msg 截 42 字）｜心跳（最后 heartbeat 的 age）｜最后事件（age + `[src/cat] msg`）；判定 `[ok|warn|stuck|closed]`（非心跳事件 age，>30/>60s；颜色绿/橙/红/灰）｜手动提示。
+- 状态条：轮次（`current.txt`）｜阶段（events 里最后 `cat=phase` 的 `detail.phase`）｜会话（`state.json.session_id`，没有再退 `agent.json.session`——原稿写成 `state.json.session` 实测显示 `-`，见 ⑧）｜agent（`agent.json.pid` + Get-Process）｜画面帧 `#seq`；bridge（最后 `src=mwrc` 事件 msg 截 42 字）｜心跳（最后 heartbeat 的 age）｜最后事件（age + `[src/cat] msg`）；判定 `[ok|warn|stuck|closed]`（非心跳事件 age，>30/>60s；颜色绿/橙/红/灰）｜手动提示。**agent 不在（子会话断开/被杀）时**：在轮次目录写 `agent_dead` 标记 + emit 一条 `[vdesk/agent][warn]`，判定立刻变红「卡住：agent… 不在了」，不等 30s/60s 阈值（⑧）。
 - 画面：`live.json` + `live.jpg`，PictureBox Zoom；**坐标换算** = 显示矩形（按图 w/h 等比居中）→ live 图坐标 → 乘 `sw/w`、`sh/h` 回屏幕像素。
-- 模式条：只读（灰蓝）/ 接管（**红底**：`接管中 ● …`；AI busy 或 `last_op<1.5s` → 「AI 正在操作——已拦截」；带「上次: cmd → ok…」）/ 暂停（橙）/ 帧 >4s 未更新警告。
+- 模式条：只读（灰蓝）/ 接管（**红底**：`接管中 ● …`；AI busy 或 `last_op<1.5s` → 「AI 正在操作——已拦截」；带「上次: cmd → ok…」）/ 暂停（橙）/ 帧 >4s 未更新警告。**联锁的回声豁免（⑧ 真机补）**：接管发出的每条命令会让 agent 顶 busy/last_op → 之后 1.7s（`OwnEchoUntil`）内 `Test-AiBusy` 直接返回 false，自己连点/连打不会被自己的回声误拦、模式条也不会误闪「已被拦截」；真 AI 在跑时（不是自己刚发的）照拦。
 - 接管：`btnTakeover` 进入（agent 不在则拒绝）→ 鼠标左键点击 = `click|x|y|l`、右键 = `click|x|y|r`、按住移动超 6px = `drag|x1|y1|x2|y2|ms(120–1500)`、滚轮（窗体级 MouseWheel；PictureBox 不可获焦）= `wheel|±n`、键盘（KeyPreview，跳过 txtHint.Focused 与 Alt）= `keydown|0xVV` / `keyup|0xVV`（`Keys` 枚举值即 VK）；Esc / **窗口失焦** / **10 分钟无操作** → 退出接管并自动 `keyup` 松开还按着的键。**只读模式不发任何命令**。
 - 发送：`Send-AgentCmd` 与 `vdesk.py _send_queue` 同一格式（`[DateTime]::Now.Ticks D19 + '_' + 6hex`），25ms 轮询 resp，2.5s 超时撤回 req。
 - 「已手动处理」：`python tools/runlog.py hint -`（stdin 写 UTF-8，`PYTHONIOENCODING=utf-8`）→ `add_user_hint`（events `src=user cat=hint` + `user_hint.txt`）；runlog 不可用则退化为只写 `user_hint.txt`；文本框为空用默认话术。
@@ -1711,7 +1713,7 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 ### ⑤ 命令埋点（`mwctl.py` / `modgen/actlog.py` / `mwrc/start.ps1`）
 
 - `mwctl.py`：`main()` 包装器 — `_load_runlog()` + `_emit_runlog()`（候选路径 `../tools`、`./tools`、`../../tools`）；每条子命令结束（含 `SystemExit`/异常/KeyboardInterrupt）`emit("mwctl","cmd", "mwctl <cmd> 完成|→ 退出码 N[：err]", detail={argv[:20], rc, err}, dur_ms)`；rc 2/3/4 → warn，其余非 0 → error。**不含** `-h/--help`；走 `_vdesk_forward` 的外层不记（内层子会话的 mwctl 会记，避免双份）。
-- `mwctl.py` 其它：`cmd_info` 末尾读 `%TEMP%\mwce_vdesk\user_hint.txt` → 打「用户手动提示(user_hint)」行 + 运行档案一行；`classify()` 深藏青底时先看主菜单/大厅亮按钮横条（(650,545)±50 或 (795,270)±50 三点均值≥150）→ `main_menu`（**启发式，待真机截图复核**）；`cmd_info` MemoryError → 中文提示不再裸抛；`launch` 新增 `--timeout`（默认 env `MWCTL_LAUNCH_TIMEOUT` 或 120）/`--no-wait`。
+- `mwctl.py` 其它：`cmd_info` 末尾读 `%TEMP%\mwce_vdesk\user_hint.txt` → 打「用户手动提示(user_hint)」行 + 运行档案一行；`classify()` 深藏青底时先看主菜单/大厅亮按钮横条（(650,545)±50 或 (795,270)±50 三点均值≥150）→ `main_menu`（**2027-01-01 真机复核通过**：主菜单 1.62.12.0 实测返回 `main_menu` 不再误报 debug；截图存 `modgen\logs\snaps\20270101_111112_mainmenu_check.png`。像素：mid(600,500)=(31,56,92) 命中深蓝；行 (795,270)=(81,186,241)/(201,112,247)/(170,67,240) 三点均值 169/186/159 全≥150 通过；行 (650,545)=(240,213,111)/(252,231,121)/(189,131,69) 第三点均值 130 没过线——即主菜单现在实际靠 (795,270) 那条探针兜住，游戏换主题时先看这里）；`cmd_info` MemoryError → 中文提示不再裸抛；`launch` 新增 `--timeout`（默认 env `MWCTL_LAUNCH_TIMEOUT` 或 120）/`--no-wait`。
 - `modgen/actlog.py`：`log()` 末尾加 `_runlog_emit(tool, entry)` → 双写进 events（`src=ai cat=act`，msg=`"<tool> <cmd>：<zh.title>"`，level 由 ok 决定，dur_ms=ms，detail={tool,cmd,argv[:20],ok}）；`ROOT/tools` 进 sys.path 后 import runlog，任何异常吞掉。
 - `mwrc/start.ps1`：`Write-Rl`（找 `modgen\.venv\Scripts\python.exe` 或 PATH python → `runlog.py emit --src mwrc ...`）；埋点：开始、11460 外来占用 warn、仍占用 error、服务已启动/启动失败、bridge already alive、-NoInject warn、找不到 MiniGameApp error、InjectorAPC 退出码（非 0 error）、loader log 尾 3 行（含 fail/error/失败 → warn）、bridge alive、25s 超时 error。
 
@@ -1721,7 +1723,7 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 版本：README 标题 v1.3.0（+ 1.3.0 更新节 + 「上游项目与致谢」节：mwrc 链接已核实 `github.com/ReYueY1ng/mwrc`；miniworld-mcp 写「同作者 mwrc-plugins」未给链接；minidive3.0mcp **链接待补**）；SKILL.md 标题 v1.3、§E2 v1.3.0 段、新增 §H「1.3.0 排查顺序」、§6 红线 4 条、§7 NOTES 索引加 ㉖；`installer/build.ps1` 默认 1.3.0；`installer/mwce.iss` MyAppVersion 1.3.0 + 开始菜单快捷方式；`references/mwctl-readme.md` 「v1.3 变更」节。
 - **不包含**：1.4.0 候选（测试工位/测试模组/无数字指令协议）只记录在设计稿 §7，一行代码没写。
 
-### ⑦ 周末验收清单（1.3.0，Windows 真机）
+### ⑦ 周末验收清单（1.3.0，Windows 真机）——2027-01-01 全部通过 ✅（逐项证据见 ⑧）
 
 1. `csc` 编 `vdesk_agent.exe` 成功（`vdesk.py start` 的 `ensure_built()`），`vdesk.py restart` 能重建；`agent.json` 有 `"proto":2`；`vdesk.py state` / `shot` 走队列正常。
 2. `vdesk.py start` 后 `%LOCALAPPDATA%\MWCE\logs\rounds\<rid>\` 有 round.json/events.jsonl/run.log；`python tools\runlog.py status` 正常；`vdesk.py stop` 后 `timeline.html` 生成、`current.txt` 清空。
@@ -1731,4 +1733,28 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 6. 点「已手动处理」写一句话 → `runlog.py status` 的 `user_hint` 与 `mwctl info` 的「用户手动提示」行都能看到；`timeline.html` 有该事件。
 7. `mwctl launch` 正常时等到窗口；`mwctl info` 在大厅不再误报 debug（用真实截图复核 `main_menu` 启发式，误判就把截图存下来重标像素）。
 8. 1.4.0 的 8 项验证（设计稿 §7.8：UGC 全量扫描、耗时打点、编辑器态 exec_lua、聊天框数字拦截、测试模组、高空平台/视角/UI 回调、联动契约种子、天气/刷怪锁定）—— 与 1.3.0 无关，另开一轮。
+
+### ⑧ 2027-01-01 Windows 真机验收记录（1.3.0，清单 1–7 全过）
+
+环境：本机 Win11，安装目录 `C:\Users\Roy\AppData\Local\Programs\MWCE`（1.3.0 覆盖安装）；Python 3.13.16、csc v4.0.30319、ISCC 6；子会话为自动登录的子会话（session 2→3→4→5）；本机 Roy 账户为空密码（`HKLM\SYSTEM\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse=0` + `vdesk.py set-password --stdin` 写 `vdesk_blank_password`，旧 DPAPI 密码已清；注意路径在 Lsa 下，Inno 静默安装不勾 blankpwd 任务时不会动它）。
+
+- 静态：`python -m unittest tests.test_runlog` **9/9 过**（含新增 agent_dead 用例）；py_compile 全过；PS 语法解析 0 错；`ensure_built()` 用 csc 编出 `vdesk_agent.exe`（15360B）。
+- 清单 1 ✅：start 后 `agent.json={"pid","session","proto":2}`；`vdesk.py state` / `shot` 走 req/resp 队列正常（resp 读完即删，跑完 req/resp 目录 0 残留）；`restart` 两次都成功（session 3→4→5，旧会话 logoff 消失、新 host+agent 起来），从「agent 被杀」状态 restart 也能恢复；已有监视窗时 restart 不重复开窗。
+- 清单 2 ✅：start 生成 `rounds/<rid>/{round.json,events.jsonl,run.log,shots}`，`runlog.py status` 正常；stop → logoff 子会话（WTS 枚举消失）→ round.json `status=closed, close_reason=normal`、`timeline.html` 生成（4.7KB，含 user_hint 事件）、`current.txt` 被删。**修**：Windows 上 close_round 在 `with open(current.txt)` 读句柄内 `os.remove` 会 PermissionError 被 `except: pass` 吞掉 → current.txt 永远不清；改成先读字符串、关句柄后再删。
+- 清单 3 ✅（模拟「子会话断开」= 杀 agent 进程）：3–4s 内监视窗状态条「agent pid=…@s4 已不在」、模式条警告「画面超过 4s 没更新」、判定红字「卡住：agent pid=…@s4 不在了 @ 11:04:42 —— 看最后一条事件停在哪」；轮次目录写 `agent_dead` 标记 + emit `[vdesk/agent][warn] agent 不在：子会话可能已断开或被杀（…）—— 卡点看最后事件 [vdesk/phase] idle（15s 前）`；`runlog.py status` 同刻 判定 `[stuck] 卡住：agent 不在（子会话可能已断开/被杀；…）`。正常 stop 的 `stopping` 阶段不写标记（不误报）。**口径说明**：原清单写「10s 内 stuck/warn」与阈值（>30s warn / >60s stuck）矛盾——现实现为「agent 断连 → 立刻写 agent_dead 判 stuck；纯粹无事件才按 30s/60s」。
+- 清单 4 ✅：start 后监视窗 1–2s 内自动弹出（`_maybe_start_viewer`，按进程命令行防重复）；`live.jpg` 960×540；状态条 轮次/阶段/会话/agent/画面 #seq 全对（修 state.json 键名）；关闭监视窗 FormClosing 删 `live.on` → `live.json` 立刻停更（seq 停在 535，+8s / +26s 都不动），agent 进程仍在。
+- 清单 5 ✅（Win32 消息 + 真实鼠标自动化实测）：
+  - 进接管：按钮变「退出接管 (Esc)」+ 模式条红底；只读模式下点画面不发命令。
+  - 换算对拍：真实点 (760,356)→`click|461|269|l`、再点 (860,420)→`click|711|429|l`、drag (700,330)→(820,400)→`drag|312|205|611|379|459`；与手算期望差 ≤2px（取整），live.json cursor 同步变化。
+  - 滚轮：PostMessage `WM_MOUSEWHEEL` +120 / −240 → `wheel|1` / `wheel|-2` 正常返回。
+  - 键盘：PostMessage 键 A → 队列顺序执行，上次 `keyup|0x41 → ok|keyup`。
+  - AI 忙拦截：后台 `vdesk.py drag … --ms 1500`，期间真实点击 → 模式条「接管中 ● AI 正在操作 —— 你的点击已被拦截…」、「上次」不变、最终 cursor 为 AI drag 终点 (500,500) 而非点击点 → 点击确实没下发。
+  - 退出：PostMessage Esc → 回只读条 + 按钮复原；点「打开本轮回放」拉起 Edge 抢焦点 → 失焦自动退接管；10 分钟无操作退出未真等（同一退出函数）。
+  - 画面持续刷新：接管期间 seq 一路涨（#372→#471）。
+  - **修**：接管自己发出的命令也会顶起 `last_op/busy` → 1.5s 内第二下连点被误拦「AI 正在操作」+ 模式条误闪拦截红字；加 `OwnEchoUntil`（1.7s 回声窗口）后连点两下均通过、模式条正常。
+- 清单 6 ✅：WM_SETTEXT 填「游戏窗口已手动切到前台，请重新点击方块」→ 点「已手动处理」→ 文本框清空、提示 `user_hint 已写入 (11:00:53)：…`、事件 `[user/hint]` 落盘（判定由 stuck 恢复 ok）、`user_hint.txt` 更新；`runlog.py status` 的 `user_hint:` 行、`mwctl info` 的「用户手动提示(user_hint):」行、`timeline.html` 里该事件三处都能看到。
+- 清单 7 ✅：`vdesk.py mwctl launch --timeout 170`（外层 `vdesk.py mwctl --timeout 200 launch …`，两层 `--timeout` 都得写在 `mwctl` 之后、`launch` 之前）：首跑 75s 超时（启动器还在解压）按 P1-1 给中文提示并清理残留 MicroMiniNew；二跑 72.1s 等到窗口「迷你世界 hwnd=458896」。进主菜单后 `mwctl info`：1296×759 k=1、会话 session=5 vdesk=True、界面状态 `main_menu`（不再误报 debug）、user_hint 行、运行档案行都在。像素复核见 ⑤ 与 `modgen\logs\snaps\20270101_111112_mainmenu_check.png`。
+- 安装包：2027-01-01 含 8 处修复重建 `dist\MWCE-Setup-1.3.0.exe`（3.03 MB，SHA256 见该次提交说明）并 `/VERYSILENT` 覆盖安装：`install_result.txt` 全部 [OK]（静默没勾 blankpwd 任务只给空密码 WARN，不动机器已有 Lsa 策略），装后 8 个改动/带修复文件与仓库哈希一致、`config.local.json` 保留（vdesk=true / vdesk_blank_password=true / owid / game_dir / minidive_root / show_actlog / vdesk_user）；用新装文件 `vdesk.py restart → status → stop` 冒烟过（session 6 host_pid=13836 agent_pid=1172 proto 2 → 注销、轮次 20270101-111640 closed/normal 含 timeline.html、current.txt 已删、游戏与监视窗进程无残留）。
+- 已知小尾巴（不影响验收）：① 空密码回环依赖 Lsa 下 `LimitBlankPasswordUse=0`（实验性），改回密码要 `vdesk.py set-password` 并建议把策略改回 1。② 监视窗的输入框 / user_hint 提示标签宽度撑到 1744px 超出窗体（Anchor 拉伸残留，纯外观）。③ 轮次 running 但空闲 >60s 无事件判定也会变红 stuck（设计如此，靠 `agent_dead` 区分「断了」还是「只是空了」）。④ 首次启动器更新/解压较久（~1–2 分钟），launch 超时别给太小。⑤ 游戏加载画面（进度条 8%…）当时被 `mwctl state` 也判成 `main_menu`（与主菜单区分度未单独标定）。
+- **真机修复 8 处（均已并入本提交）**：① `tools/runlog.py` close_round Windows 句柄坑；② `tools/vdesk_viewer.ps1` 会话读 `state.json.session_id`（回退 `agent.json.session`）；③ `tools/vdesk/vdesk.py` `_send_queue` 读完删 resp；④ `tools/vdesk_viewer.ps1` `Send-AgentCmd` 读完删 resp；⑤ `tools/vdesk_viewer.ps1` `Test-AiBusy` 回声窗口 `OwnEchoUntil`（1.7s，`Invoke-AgentInput` 发送后打点）；⑥ `tools/vdesk_viewer.ps1` `Update-Status`：agent 不在 → 写 `agent_dead` + emit `[vdesk/agent][warn]` + 判定卡住；⑦ `tools/runlog.py` `status_info`：读 `agent_dead` 立刻判 stuck（带卡点最后事件；judge_text 不重复贴告警本身）；⑧ `tools/vdesk/vdesk.py` `cmd_viewer` 用 `CREATE_NO_WINDOW` + `-WindowStyle Hidden` 拉起，不再挂住父 shell。另 `tests/test_runlog.py` 新增 `test_agent_dead_marker_judges_stuck`（9 项）。
 

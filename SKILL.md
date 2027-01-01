@@ -290,7 +290,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 - **vdesk P0 修复**：`send()` 前校验子会话是 Active（Disconnected 直接中文报错）；`start` 自动识别并清理 stale（host 已死/别人的 Disconnected/Idle 会话），失败给中文诊断+清理；`shot` 会检查图确实是本次新帧（旧帧→报错）；`status` 标 stale；`stop/kill-session` 等注销完成才返回。
 
 - **虚拟桌面要 Windows 密码（2026-12-27 ㉑ 节）**：主桌面用 **PIN / Windows Hello** 登录时，子会话 loopback 自动登录会 4625（`0xc000006a`）——`child_session_host.cs` 通过 `IMsTscNonScriptable::put_ClearTextPassword` 显式传密码即可解决。密码用 **DPAPI（CurrentUser）** 加密存 `config.local.json` 的 `vdesk_password_dpapi`（只在本机、不上传、别的用户/电脑解不开）。让用户跑 `vdesk.py set-password`（或安装向导的密码页）填一次即可；`status` 的「凭据」行显示：`DPAPI 加密保存的密码` / `空密码模式` / `未保存`。优先级：`MWCE_VDESK_PASSWORD`（临时）> DPAPI 字段 > `vdesk_blank_password`。
-- **空密码电脑**：Windows 默认 `LimitBlankPasswordUse=1` 会挡空密码回环登录（未实测，实验性）→ 安装向导任务 `blankpwd` 可改 `0`，或建议设 Windows 密码再 `set-password`。
+- **空密码电脑**：Windows 默认 `LimitBlankPasswordUse=1` 会挡空密码回环登录（2027-01-01 真机实测：Lsa 下置 0 + `vdesk_blank_password=true` 后 start/restart 可用；仍标实验性）→ 安装向导任务 `blankpwd` 可改 `0`，或建议设 Windows 密码再 `set-password`。
 
 - **开着 vdesk 时 `mwctl.py` 所有命令自动改道进子会话**（`_vdesk_forward`：`%TEMP%\mwce_vdesk\state.json` 在 + 当前不在子会话 → 整条命令交给 vdesk.py 在子会话里跑）→ **照旧调 mwctl 即可**，点击/按键/截图都发生在子会话，用户光标/前台纹丝不动。关改道：`MWCE_NO_VDESK=1`
 - **开着 vdesk 时 `modgen.py world …`（minidive 通道）也自动改道进子会话**（`_vdesk_forward_world` → `vdesk.py run`）。原因：minidive 的共享内存/互斥体是 `Local\`（按会话隔离）+ `EnumWindows` 找窗口只枚举本会话 → MCP/keeper 必须和游戏在同一个会话里。**其它 modgen 子命令（state/run/trigger/ui/prefab/…走 11460 MCP 的）不用改道，照旧在 session 1 跑**（v1.1 起这些命令的 `vdesk` 字段看「游戏是否在子会话」，不再误报降级）。
@@ -398,7 +398,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 
 | 文件 | 内容 |
 |---|---|
-| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范）、㉖ 1.3.0（runlog 运行档案、监视窗/接管队列/user_hint、vdesk P0 修复；云主机编码+Linux 单测，待周末真机验收） |
+| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范）、㉖ 1.3.0（runlog 运行档案、监视窗/接管队列/user_hint、vdesk P0 修复；2027-01-01 Windows 真机清单 1–7 全过 + 真机修 8 处，见 ㉖⑧） |
 | `references/lua-api.md` | 迷你世界 Lua 脚本 API 边界 + 最小模板 |
 | `references/modgen-pipeline.md` | 六层流水线总览（规格/脚本/触发器/贴图模型/地形建筑/装配发布） |
 | `references/save-generation.md` | 存档/世界 ID/wdesc/云同步/发布 硬事实 |

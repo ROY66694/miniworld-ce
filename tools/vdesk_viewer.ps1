@@ -166,6 +166,7 @@ function Send-AgentCmd([string]$cmd, [int]$timeoutMs = 2500) {
             $t = $null
             try { $t = [IO.File]::ReadAllText($resp, [Text.Encoding]::UTF8).Trim() } catch { Start-Sleep -Milliseconds 20; continue }
             try { if ([IO.File]::Exists($req)) { [IO.File]::Delete($req) } } catch { }
+            try { if ([IO.File]::Exists($resp)) { [IO.File]::Delete($resp) } } catch { }
             return $t
         }
         Start-Sleep -Milliseconds 25
@@ -177,6 +178,9 @@ function Send-AgentCmd([string]$cmd, [int]$timeoutMs = 2500) {
 function Test-AiBusy {
     $lv = $script:Live
     if (-not $lv) { return $false }
+    # 自己刚通过接管发出去的命令也会把 agent 的 busy/last_op 顶起来；1.7s 内算回声，不算 AI 在操作，
+    # 否则连续点击/连打按键会被自己的回声误拦。
+    if ([DateTime]::Now -lt $script:OwnEchoUntil) { return $false }
     if ([int]$lv.busy -eq 1) { return $true }
     try {
         if ($lv.last_op -and ((Get-NowMs) - [int64]$lv.last_op) -lt 1500) { return $true }
@@ -350,6 +354,7 @@ $script:Dragging = $false
 $script:DragStart = [DateTime]::Now
 $script:LastSent = ''
 $script:BlockedUntil = [DateTime]::MinValue
+$script:OwnEchoUntil = [DateTime]::MinValue
 $script:HbProc = $null
 $script:ModeKey = ''
 
@@ -424,7 +429,9 @@ function Update-Status {
     $st = Read-JsonFile (Join-Path $script:Base 'state.json')
     $aj = Read-JsonFile (Join-Path $script:Base 'agent.json')
     $sessTxt = '-'
-    if ($st -and $st.session) { $sessTxt = [string]$st.session }
+    # state.json 的键是 session_id（v1.3.0 实测修：原来误读 session → 永远显示 -）；没有再退 agent.json 的 session
+    if ($st -and $st.session_id) { $sessTxt = [string]$st.session_id }
+    elseif ($aj -and $aj.session) { $sessTxt = [string]$aj.session }
     $alive = $false; $agentTxt = 'agent 无记录'
     if ($aj -and $aj.pid) {
         $alive = [bool](Get-Process -Id ([int]$aj.pid) -ErrorAction SilentlyContinue)
@@ -457,12 +464,43 @@ function Update-Status {
     $rj = $null
     if ($rid) { $rj = Read-JsonFile (Join-Path (Join-Path $script:RlRoot $rid) 'round.json') }
     $running = ($rj -and ([string]$rj.status -eq 'running'))
+    # v1.3.0 真机补：轮次在跑但 agent 不在了（子会话断开/被杀）→ 写 agent_dead 标记 + emit 一条 warn；
+    # runlog status 与监视窗都能立刻按「卡住：agent 不在」显示，而不是等 30s/60s 阈值。正常 vdesk stop（stopping 阶段）不报。
+    $deadMark = $null
+    if ($rid) { $deadMark = Join-Path (Join-Path $script:RlRoot $rid) 'agent_dead' }
+    try {
+        if ($deadMark -and $running -and $aj -and $aj.pid -and (-not $alive) -and ($phase -ne 'stopping')) {
+            if (-not (Test-Path -LiteralPath $deadMark)) {
+                $stamp = "agent pid=$($aj.pid)@s$($aj.session) 不在了 @ $(Get-Date -Format 'HH:mm:ss')"
+                [IO.File]::WriteAllText($deadMark, $stamp, (New-Object Text.UTF8Encoding($false)))
+                if ((Get-Py) -and (Test-Path -LiteralPath $script:RunlogPy)) {
+                    $lm0 = '（无）'
+                    if ($last) {
+                        $lm0 = "[$($last.src)/$($last.cat)] $([string]$last.msg)（$([int](Get-AgeS $last.ts))s 前）"
+                    }
+                    $m = "agent 不在：子会话可能已断开或被杀（$stamp）—— 卡点看最后事件 $lm0"
+                    [void](Invoke-Py @($script:RunlogPy, 'emit', '--src', 'vdesk', '--cat', 'agent', '--level', 'warn', '--msg', $m, '--round', $rid) 6000)
+                }
+            }
+        } elseif ($deadMark -and (Test-Path -LiteralPath $deadMark)) {
+            try { [IO.File]::Delete($deadMark) } catch { }
+        }
+    } catch { }
     $judge = 'none'; $judgeTxt = '无进行中的轮次'; $judgeCol = $cDim
     if ($rid -and $running) {
         $age = 99999.0
         if ($last -and $last.ts) { $age = Get-AgeS ($last.ts) }
         elseif ($rj.start) { $age = Get-AgeS ($rj.start) }
-        if ($age -gt 60) { $judge = 'stuck'; $judgeTxt = "卡住：已 $([int]$age)s 没有任何新事件（>60s）—— 看最后一条事件停在哪"; $judgeCol = [Drawing.Color]::FromArgb(255, 107, 107) }
+        $isDead = $false
+        try { $isDead = [bool]($deadMark -and (Test-Path -LiteralPath $deadMark)) } catch { }
+        if ($isDead) {
+            $deadTxt = 'agent 不在（子会话可能已断开/被杀）'
+            try { $deadTxt = ([IO.File]::ReadAllText($deadMark, [Text.Encoding]::UTF8).Trim()) } catch { }
+            $judge = 'stuck'
+            $judgeTxt = "卡住：$deadTxt —— 看最后一条事件停在哪（已 $([int]$age)s 无新事件）"
+            $judgeCol = [Drawing.Color]::FromArgb(255, 107, 107)
+        }
+        elseif ($age -gt 60) { $judge = 'stuck'; $judgeTxt = "卡住：已 $([int]$age)s 没有任何新事件（>60s）—— 看最后一条事件停在哪"; $judgeCol = [Drawing.Color]::FromArgb(255, 107, 107) }
         elseif ($age -gt 30) { $judge = 'warn'; $judgeTxt = "注意：已 $([int]$age)s 没有新事件（>30s）"; $judgeCol = [Drawing.Color]::FromArgb(255, 176, 80) }
         else { $judge = 'ok'; $judgeTxt = "正常（最后事件 $([Math]::Round($age, 1))s 前）"; $judgeCol = [Drawing.Color]::FromArgb(120, 220, 140) }
     } elseif ($rid) {
@@ -544,6 +582,7 @@ function Invoke-AgentInput([string]$cmd) {
     }
     $script:LastInputUtc = [DateTime]::UtcNow
     $r = Send-AgentCmd $cmd 2500
+    $script:OwnEchoUntil = [DateTime]::Now.AddMilliseconds(1700)
     if ($null -eq $r) { $script:LastSent = "$cmd → 超时（agent 没回）" }
     elseif ($r.Length -gt 34) { $script:LastSent = "$cmd → " + $r.Substring(0, 34) }
     else { $script:LastSent = "$cmd → $r" }

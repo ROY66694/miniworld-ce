@@ -109,6 +109,22 @@ class RunlogTest(unittest.TestCase):
         info = runlog.status_info(rid)
         self.assertEqual(info["judge"], "ok")
 
+    def test_agent_dead_marker_judges_stuck(self):
+        # 监视窗发现 agent 不在时在轮次目录写 agent_dead → status 立刻判 stuck（不等 30s/60s）
+        rid = runlog.new_round(round_id="t-dead")
+        runlog.emit("mwctl", "cmd", "mwctl state 完成")
+        self.assertEqual(runlog.status_info(rid)["judge"], "ok")
+        with open(os.path.join(self.tmp, rid, "agent_dead"), "w", encoding="utf-8") as f:
+            f.write("agent pid=1@s2 不在了 @ 12:00:00")
+        info = runlog.status_info(rid)
+        self.assertEqual(info["judge"], "stuck")
+        self.assertIn("agent 不在", info["judge_text"])
+        self.assertIn("mwctl state 完成", info["judge_text"])  # 卡在哪：带最后事件
+        self.assertIn("卡住", runlog.format_status(info))
+        # 轮次关闭后不再判 stuck
+        os.remove(os.path.join(self.tmp, rid, "agent_dead"))
+        self.assertEqual(runlog.status_info(rid)["judge"], "ok")
+
     def test_close_round(self):
         rid = runlog.new_round(round_id="t-close")
         runlog.emit("vdesk", "stop", "关闭子会话")
