@@ -63,6 +63,28 @@ def _clean_zh(z):
     return out or None
 
 
+def _runlog_emit(tool, entry):
+    """v1.3.0：actlog 双写进运行档案 events.jsonl（src=ai）——「AI 干了什么」进本轮时间线。"""
+    try:
+        tdir = os.path.join(ROOT, "tools")
+        if tdir not in sys.path:
+            sys.path.insert(0, tdir)
+        import runlog  # noqa
+        zh = entry.get("zh") if isinstance(entry.get("zh"), dict) else None
+        title = (zh or {}).get("title") or entry.get("summary") or ""
+        head = entry.get("tool") or ""
+        if entry.get("cmd"):
+            head = "%s %s" % (head, entry.get("cmd"))
+        msg = ("%s：%s" % (head, title)) if title else head
+        ok = entry.get("ok")
+        lvl = "info" if ok is not False else "error"
+        detail = {"tool": entry.get("tool"), "cmd": entry.get("cmd"), "argv": (entry.get("argv") or [])[:20],
+                  "ok": ok}
+        runlog.emit("ai", "act", msg[:400], level=lvl, detail=detail, dur_ms=entry.get("ms"))
+    except Exception:
+        pass
+
+
 def log(tool, argv=None, summary="", ok=None, ms=None, cmd="", detail=None, zh=None):
     """追加一条操作记录；返回该记录 dict。任何异常都被吞掉，绝不影响主流程。
 
@@ -104,6 +126,7 @@ def log(tool, argv=None, summary="", ok=None, ms=None, cmd="", detail=None, zh=N
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         pass
+    _runlog_emit(tool, entry)
     _console(entry)
     return entry
 

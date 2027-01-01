@@ -390,3 +390,16 @@ PowerShell 里一条短语就够：`python mwctl.py do "跑脚本 C:\path\my.lua
    - `modgen world aim X Y Z`（v1.2.0 重写）：UGC 读 `Actor:GetFaceYaw/GetFacePitch` + `Player:GetRayOriginPos` + `Player:GetAimPos` → 目标角 → `mwctl relmove --steps 8` → 每轮实测 Δ角/px 更新增益（clamp 0.05–0.8）→ 直到 `GetAimPos == 目标方块`。默认灵敏度 0.165°/px（实测 0.16–0.36 漂移，所以必须闭环）。
    - `modgen world click-block X Y Z [--button left|right] [--expect-log S ...]`：对准后对屏幕中心（设计坐标 648,391）`click --allow-captured`，点前清空调试日志、等 `--wait`（默认 0.8s）后读 `read_debug_log` 断言。
    - 实测（2026-12-27 冰封末日试玩态）：`click-block -687 64 664 --expect-log 点击机器` → `[冰封] 点击机器 kind=convert OpenUIView=true`，ok=true；`relmove(240,40)` 转偏后 `aim` 2 轮收敛命中（round1 px=-160 → dyaw=-57.2° → 增益 0.3577；round2 已在目标上）。
+
+---
+
+## v1.3 变更（MWCE 1.3.0 · 2027-01-01，运行档案 + vdesk 监视窗 + P0 修复）
+
+> 云主机（Linux）编码 + 单测，Windows 真机待周末验收（见 NOTES ㉖⑦）。
+
+- **每条 mwctl 命令自动进运行档案**：`main()` 包装器 → `tools/runlog.py emit`（`src=mwctl cat=cmd`，带 `dur_ms`/退出码/参数摘要）；退出码 2/3/4=warn、其它非 0=error。走 vdesk 转发的命令由子会话里的内层 mwctl 记录（不重复）。
+- **`mwctl info`**：末尾新增「用户手动提示(user_hint): …」（监视窗「已手动处理」写的那句）与「运行档案: <rid> | 阶段 <phase> | 判定 [ok/warn/stuck] …」；`界面状态` 识别失败（MemoryError）改为中文提示；新增 `main_menu`（主菜单/大厅，深蓝底 + 亮按钮横条启发式，**待真机复核**）；`STATE_ALIASES` 加 `main_menu/主菜单/主界面/大厅`。
+- **`mwctl launch`**：新增 `--timeout <秒>`（默认 env `MWCTL_LAUNCH_TIMEOUT` 或 120）、`--no-wait`；必须走 vdesk（游戏已在 vdesk 子会话才能直接 launch）；Popen 后轮询 `game_window()`，每 10s 打印进程，超时给进程状态并清理无窗口残留 `MicroMiniNew.exe` → 退出码 4。
+- **`mwctl.py` 配合 vdesk**：`vdesk.py send()` 现在校验子会话 WTS Active（Disconnected → 中文报错）；`shot` 校验本次新帧；`mwctl` 本体改动基本只有上面这些 + 入口/埋点。
+- 队列通道说明：`vdesk.py click/move/drag/wheel/key/keydown/keyup/shot/...` 与监视窗接管共用 `%TEMP%\mwce_vdesk\req\<id>.txt → resp\<id>.txt`（agent `proto:2` 时）。
+

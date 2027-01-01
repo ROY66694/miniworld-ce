@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.2 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.3 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.2.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.3.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -278,7 +278,16 @@ python <PKG>\tools\vdesk\vdesk.py status|stop  # 看状态 / 关（退 agent →
 python <PKG>\tools\vdesk\vdesk.py exec '"<游戏目录>\MicroMiniNew.exe"' --cwd '<游戏目录>'
 python <PKG>\tools\vdesk\vdesk.py shot out.png | click X Y | key 0D | fg 迷你世界 | list | state
 python <PKG>\tools\vdesk\vdesk.py set-password # [--stdin|--user X|--force|--clear] 交互输入 → LogonUserW 校验 → DPAPI 当前用户加密写 config.local.json
+python <PKG>\tools\vdesk\vdesk.py restart      # v1.3.0：stop（等子会话注销完）→ start；子会话 Disconnected / stale 时一键恢复
+python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监视窗（能看能点；start 成功也会自动拉起）
 ```
+
+**v1.3.0 新增（运行档案 / 监视窗 / 队列通道）**：
+- **运行档案 runlog**：`vdesk.py start` 成功即开一轮 `%LOCALAPPDATA%\MWCE\logs\rounds\<round_id>\`（`round.json` / `events.jsonl` / `run.log` / `timeline.html` / `shots\`）；`vdesk` / `mwctl` 每条命令 / `modgen` actlog / `mwrc\start.ps1` 自动埋点（`src` = vdesk/mwctl/ai/mwrc）。查看：`python <PKG>\tools\runlog.py status [--json] | tail [-n 20] | render`。**卡点判定：最后一条非心跳事件 >30s=warn、>60s=stuck**（心跳只证明监视窗/agent 活着）。日志长期保留不清理。`runlog.py hint "…"` 可写一条 user_hint。
+- **监视窗 `tools\vdesk_viewer.ps1`**：看 agent 每 ~0.8s 抓的子会话画面（`live.jpg`，`live.on` 开关）+ 状态条（轮次/阶段/会话/agent/bridge/心跳/最后事件/卡点）+ 最近事件。默认只读；用户点「进入接管模式」后画面变红，点击/拖动/滚轮/按键经 `req\<id>.txt → resp\<id>.txt` 队列发给子会话 agent（与 `vdesk.py send()` 同一条队列，先到先做）；失焦/Esc/10 分钟无操作自动退出。AI 正在操作（`live.json` `busy=1` 或 `last_op` <1.5s）时接管输入会被拦截。配置 `vdesk_viewer`（默认开），`MWCE_VDESK_VIEWER=0` 关。
+- **user_hint（用户手动处理）**：用户在监视窗写一句提示 → `events.jsonl`（`src=user cat=hint`）+ `%TEMP%\mwce_vdesk\user_hint.txt`。AI 在**等待/重试循环里先看 `runlog.py status`（或 `mwctl info` 的「用户手动提示」行）**——有 hint 说明用户手动动过，先重新 `mwctl info`/`snap` 确认现状再继续，别当没发生过。
+- **队列通道**：新 `vdesk_agent.cs` 写 `agent.json {proto:2}` + 处理 `req\`；`vdesk.py send()` 见 proto≥2 自动走队列（超时会撤回自己那条 req，不会延后误触发），老 agent 回退 `cmd.txt/res.txt`。别手工往 `req\` 里塞文件。
+- **vdesk P0 修复**：`send()` 前校验子会话是 Active（Disconnected 直接中文报错）；`start` 自动识别并清理 stale（host 已死/别人的 Disconnected/Idle 会话），失败给中文诊断+清理；`shot` 会检查图确实是本次新帧（旧帧→报错）；`status` 标 stale；`stop/kill-session` 等注销完成才返回。
 
 - **虚拟桌面要 Windows 密码（2026-12-27 ㉑ 节）**：主桌面用 **PIN / Windows Hello** 登录时，子会话 loopback 自动登录会 4625（`0xc000006a`）——`child_session_host.cs` 通过 `IMsTscNonScriptable::put_ClearTextPassword` 显式传密码即可解决。密码用 **DPAPI（CurrentUser）** 加密存 `config.local.json` 的 `vdesk_password_dpapi`（只在本机、不上传、别的用户/电脑解不开）。让用户跑 `vdesk.py set-password`（或安装向导的密码页）填一次即可；`status` 的「凭据」行显示：`DPAPI 加密保存的密码` / `空密码模式` / `未保存`。优先级：`MWCE_VDESK_PASSWORD`（临时）> DPAPI 字段 > `vdesk_blank_password`。
 - **空密码电脑**：Windows 默认 `LimitBlankPasswordUse=1` 会挡空密码回环登录（未实测，实验性）→ 安装向导任务 `blankpwd` 可改 `0`，或建议设 Windows 密码再 `set-password`。
@@ -349,6 +358,15 @@ python <PKG>\tools\vdesk\vdesk.py set-password # [--stdin|--user X|--force|--cle
 4. **验收口径**：一个闭环用例 = **0～2 张回归截图 + 全程日志/状态断言**；别再用「截图 → 裁剪放大几十倍 → 盯像素」当主判定手段
 5. 菜单/世界卡片这类大厅导航仍可用 `mwctl find <文字> --click` / `mwctl do <短语>`（OCR 找字，已经脚本化）
 
+### H. 1.3.0 排查顺序：先看运行档案，再看监视窗（用户也能帮点一下）
+
+出问题/等很久时，按这个顺序排查，别一上来就反复截图：
+
+1. `python <PKG>\tools\runlog.py status` —— 看 轮次 / 阶段 / 最后一条非心跳事件（多久以前）/ 判定（ok/warn/stuck）/ user_hint；`tail -n 20` 看最近事件；`render` 出 `timeline.html` 回放
+2. `python <PKG>\tools\vdesk\vdesk.py status` —— 看子会话 WTS 状态、agent alive、stale 警告、凭据
+3. 需要人帮忙时：让用户开监视窗（`vdesk.py viewer` / 主界面「虚拟桌面监视窗」）→ 用户在画面上点不了/想手动点时进「接管模式」（AI 操作期间会被拦），处理完点「已手动处理」写一句 hint
+4. AI 自己在长等待循环里：每轮先 `runlog.py status --json` 查 `user_hint`，有变化就重新 `mwctl info`/目标探测再继续
+
 ## 5. AI 干了什么（actlog 操作日志）
 
 - 每个 modgen / tools 命令结束自动往 `modgen/logs/actions.jsonl` 追加一条（tool / cmd / summary / ok / ms）+ **人话中文字段 `zh`**
@@ -363,6 +381,9 @@ python <PKG>\tools\vdesk\vdesk.py set-password # [--stdin|--user X|--force|--cle
 - 别直接改 `%APPDATA%\miniworddata110\data\w<owid>\ugc\**` 的 `.script / .uprefab`（加密 ZIP；内存里的世界才是真源）→ 改脚本一律走 `modgen run`
 - **发布交给用户**：AI 完成后只交付成品与位置说明（`.mod` 路径 / prefab uuid / UI 工程名 / 模组名），**不自动发布、不代点「发布」按钮**；正式发布必须由用户在游戏内走「发布」UI + 审核（云同步 ≠ 发布）
 - 别并发多个 modgen / mwctl（串行调用）
+- **别在 AI 正在操作时抢着点监视窗**（接管输入会被拦截）；反过来 AI 看到 `user_hint` 变了要先重新确认现场再继续
+- **别删 `%LOCALAPPDATA%\MWCE\logs\rounds`**（运行档案长期保留；用户要清理自己删）
+- **别手工往 `%TEMP%\mwce_vdesk\req` 塞命令**（队列只给 `vdesk.py` 和监视窗用）
 - 别重启 / 杀 `minigameapp.exe`（会要重新注入）
 - 别臆造没验证过的 Lua API
 - UI 工程别直接写盘（`customui\userdefault\<uiid>\project.proj` 是 `\xe7MWE` 魔数的加密私有二进制）→ 一律走 `modgen ui`；试玩回编辑器后 `ui list` 可能少工程、`get_ui_tree` 可能报 C++ exception → `ui tree` 内部会自动 `open_editor` 兜底
@@ -377,7 +398,7 @@ python <PKG>\tools\vdesk\vdesk.py set-password # [--stdin|--user X|--force|--cle
 
 | 文件 | 内容 |
 |---|---|
-| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范） |
+| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范）、㉖ 1.3.0（runlog 运行档案、监视窗/接管队列/user_hint、vdesk P0 修复；云主机编码+Linux 单测，待周末真机验收） |
 | `references/lua-api.md` | 迷你世界 Lua 脚本 API 边界 + 最小模板 |
 | `references/modgen-pipeline.md` | 六层流水线总览（规格/脚本/触发器/贴图模型/地形建筑/装配发布） |
 | `references/save-generation.md` | 存档/世界 ID/wdesc/云同步/发布 硬事实 |

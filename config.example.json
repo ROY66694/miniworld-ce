@@ -1,10 +1,11 @@
 {
-  "_说明": "把本文件复制为 config.local.json 填你自己的值（config.local.json 已被 .gitignore 忽略，不会提交）—— 用安装包安装时安装向导会自动生成。环境变量 MWCE_OWID / MWCE_GAME_DIR / MINIDIVE_ROOT / MINIDIVE_PY / MWCE_REQUIRE_VDESK / MWCE_SHOW_ACTLOG 可临时覆盖对应字段。vdesk_password_dpapi 是 Windows DPAPI（当前用户）密文，只能用命令 vdesk.py set-password 生成，别手填。",
+  "_说明": "把本文件复制为 config.local.json 填你自己的值（config.local.json 已被 .gitignore 忽略，不会提交）—— 用安装包安装时安装向导会自动生成。环境变量 MWCE_OWID / MWCE_GAME_DIR / MINIDIVE_ROOT / MINIDIVE_PY / MWCE_REQUIRE_VDESK / MWCE_SHOW_ACTLOG / MWCE_VDESK_VIEWER 可临时覆盖对应字段。vdesk_password_dpapi 是 Windows DPAPI（当前用户）密文，只能用命令 vdesk.py set-password 生成，别手填。",
   "owid": 0,
   "game_dir": "D:\\你的迷你世界启动器目录\\miniworldLauncher",
   "minidive_root": "D:\\你的\\minidive3.0mcp",
   "vdesk": true,
   "show_actlog": true,
+  "vdesk_viewer": true,
   "vdesk_user": "",
   "vdesk_password_dpapi": "",
   "vdesk_blank_password": false

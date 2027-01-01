@@ -7,7 +7,8 @@
 
     python tools/vdesk/vdesk.py start              # 开：起 RDP 子会话宿主 → 拿 session id → 投递常驻 agent
     python tools/vdesk/vdesk.py status             # 看状态
-    python tools/vdesk/vdesk.py stop               # 关：退 agent → 杀宿主 → 注销子会话
+    python tools/vdesk/vdesk.py stop               # 关：退 agent → 杀宿主 → 注销子会话（等 WTS 枚举消失）
+    python tools/vdesk/vdesk.py restart            # v1.3.0：stop（等注销）→ start；子会话 Disconnected 一键恢复
     python tools/vdesk/vdesk.py shot [out.png]     # 子会话桌面截图
     python tools/vdesk/vdesk.py click X Y [--button r] [--double]
     python tools/vdesk/vdesk.py move X Y
@@ -47,6 +48,12 @@ BIN = os.path.join(BASE, "bin")
 STATE = os.path.join(BASE, "state.json")
 CMD = os.path.join(BASE, "cmd.txt")
 RES = os.path.join(BASE, "res.txt")
+# v1.3.0：请求队列（vdesk.py send() 与监视窗共用）+ 实时预览
+REQ_DIR = os.path.join(BASE, "req")
+RESP_DIR = os.path.join(BASE, "resp")
+LIVE_ON = os.path.join(BASE, "live.on")
+LIVE_JPG = os.path.join(BASE, "live.jpg")
+LIVE_JSON = os.path.join(BASE, "live.json")
 AGENT_JSON = os.path.join(BASE, "agent.json")
 JOB = os.path.join(BASE, "launcher_job.txt")
 TASK = "mwce_vdesk_launch"
@@ -55,6 +62,92 @@ CSC = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 HOST_EXE = os.path.join(BIN, "child_session_host.exe")
 LAUNCHER_EXE = os.path.join(BIN, "vdesk_launcher.exe")
 AGENT_EXE = os.path.join(BIN, "vdesk_agent.exe")
+
+
+# ---- runlog 运行档案（v1.3.0）：所有埋点都吞异常，绝不影响 vdesk 主流程 ----
+
+def _rl():
+    try:
+        tools = os.path.normpath(os.path.join(HERE, ".."))
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        import runlog
+        return runlog
+    except Exception:
+        return None
+
+
+def _log(src, cat, msg, level="info", detail=None, dur_ms=None):
+    rl = _rl()
+    if rl is not None:
+        try:
+            return rl.emit(src, cat, msg, level=level, detail=detail, dur_ms=dur_ms)
+        except Exception:
+            pass
+    return {}
+
+
+def _phase(name):
+    rl = _rl()
+    if rl is not None:
+        try:
+            return rl.set_phase(name)
+        except Exception:
+            pass
+    return {}
+
+
+def _new_round(meta):
+    rl = _rl()
+    if rl is not None:
+        try:
+            return rl.new_round(meta)
+        except Exception:
+            pass
+    return None
+
+
+def _close_round(status, reason):
+    rl = _rl()
+    if rl is not None:
+        try:
+            return rl.close_round(status, reason)
+        except Exception:
+            pass
+    return None
+
+
+def wts_state(sid):
+    """WTS 枚举里该会话的状态码（0=Active）；枚举不到/失败返回 None。"""
+    try:
+        sid = int(sid or 0)
+    except Exception:
+        return None
+    if not sid:
+        return None
+    ss = wts_sessions()
+    if not ss:
+        return None
+    v = ss.get(sid)
+    return v[0] if v else None
+
+
+def _wait_gone(sid, timeout=10.0):
+    """等子会话真正消失/退出活跃态（注销是异步的）。返回是否已清干净。"""
+    try:
+        sid = int(sid or 0)
+    except Exception:
+        return True
+    if not sid:
+        return True
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st = wts_state(sid)
+        if st is None or st not in _CHILD_ALIVE_STATES:
+            return True
+        time.sleep(0.3)
+    return False
+
 
 # ---- win32 ----
 _wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
@@ -467,9 +560,85 @@ def agent_alive():
 
 
 def send(cmd: str, timeout: float = 10.0) -> str:
-    """发一条命令给子会话 agent，返回 payload（ok 后的内容）。"""
+    """发一条命令给子会话 agent，返回 payload（ok 后的内容）。
+
+    P0-2（v1.3.0）：发送前校验子会话 WTS 状态——Disconnected 等非 Active 状态直接中文报错，
+    不再一路走到 SendInput 才抛 traceback。
+    v1.3.0：agent.json 带 proto>=2 时走请求队列 req\\<id>.txt → resp\\<id>.txt（与监视窗共用，先到先做）；
+    老 agent 回退旧单槽 cmd.txt / res.txt。
+    """
     if not agent_alive():
         raise RuntimeError("子会话 agent 不在（先 vdesk.py start，或 status 看状态）")
+    _aj = agent_info() or {}
+    _sid = int(_aj.get("session") or 0)
+    _st = wts_state(_sid) if _sid else None
+    if _st is not None and _st != 0:
+        _sname = WTS_STATE_NAMES.get(_st, str(_st))
+        _msg = ("子会话 %d 当前状态是 %s（不是 Active）→ 没法执行「%s」。"
+                "先 vdesk.py stop 再 start（或 vdesk.py restart）重建虚拟桌面。" % (_sid, _sname, cmd.split("|")[0]))
+        _log("vdesk", "send", _msg, level="error", detail={"session_id": _sid, "state": _sname, "cmd": cmd[:80]})
+        raise RuntimeError(_msg)
+    if int(_aj.get("proto") or 1) >= 2:
+        return _send_queue(cmd, timeout)
+    return _send_legacy(cmd, timeout)
+
+
+def _parse_res(txt: str, cmd: str) -> str:
+    txt = (txt or "").strip()
+    if txt.startswith("ok"):
+        return txt[3:] if len(txt) > 3 and txt[2] == "|" else txt[2:]
+    if txt.startswith("err"):
+        _e = txt[4:] if len(txt) > 3 and txt[3] == "|" else txt[3:]
+        _log("vdesk", "send", "agent 返回错误：%s" % _e, level="error", detail={"cmd": cmd[:80]})
+        raise RuntimeError(_e)
+    raise RuntimeError("agent 返回异常: " + txt[:200])
+
+
+def _send_queue(cmd: str, timeout: float) -> str:
+    """v1.3.0 队列通道：写 req\\<id>.txt，等 resp\\<id>.txt（监视窗也走同一队列）。"""
+    import uuid
+    try:
+        os.makedirs(REQ_DIR, exist_ok=True)
+        os.makedirs(RESP_DIR, exist_ok=True)
+    except Exception:
+        pass
+    # 文件名按 19 位 .NET ticks 风格排序（与监视窗 [DateTime]::Now.Ticks 同量级 → 两边混发也能按先后排）
+    _name = "%019d_%s" % (621355968000000000 + time.time_ns() // 100, uuid.uuid4().hex[:6])
+    req = os.path.join(REQ_DIR, _name + ".txt")
+    resp = os.path.join(RESP_DIR, _name + ".txt")
+    tmp = req + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(cmd)
+    os.replace(tmp, req)
+    t0 = time.time()
+    try:
+        while time.time() - t0 < timeout:
+            if os.path.exists(resp):
+                try:
+                    with open(resp, "r", encoding="utf-8") as f:
+                        txt = f.read().strip()
+                except Exception:
+                    time.sleep(0.02)
+                    continue
+                try:
+                    os.remove(req)
+                except OSError:
+                    pass
+                return _parse_res(txt, cmd)
+            time.sleep(0.03)
+        _log("vdesk", "send", "agent 超时（%.1fs）: %s" % (timeout, cmd.split("|")[0]), level="error",
+             detail={"cmd": cmd[:80], "via": "queue"})
+        raise TimeoutError("agent 超时（%.1fs）: %s" % (timeout, cmd))
+    finally:
+        try:
+            if os.path.exists(req):
+                os.remove(req)      # 超时/异常离开时撤掉未处理的请求，避免监视窗/AI 的命令延后误触发
+        except OSError:
+            pass
+
+
+def _send_legacy(cmd: str, timeout: float) -> str:
+    """旧单槽通道（兼容 proto=1 的老 agent）。"""
     try:
         os.remove(RES)
     except FileNotFoundError:
@@ -487,13 +656,12 @@ def send(cmd: str, timeout: float = 10.0) -> str:
             except Exception:
                 time.sleep(0.02)
                 continue
-            if txt.startswith("ok"):
-                return txt[3:] if len(txt) > 3 and txt[2] == "|" else txt[2:]
-            if txt.startswith("err"):
-                raise RuntimeError(txt[4:] if len(txt) > 3 and txt[3] == "|" else txt[3:])
-            raise RuntimeError("agent 返回异常: " + txt[:200])
+            return _parse_res(txt, cmd)
         time.sleep(0.03)
+    _log("vdesk", "send", "agent 超时（%.1fs）: %s" % (timeout, cmd.split("|")[0]), level="error",
+         detail={"cmd": cmd[:80], "via": "legacy"})
     raise TimeoutError("agent 超时（%.1fs）: %s" % (timeout, cmd))
+
 
 
 # ---- 子命令 ----
@@ -534,6 +702,22 @@ def _start_fail_cleanup(st, sid):
     return notes
 
 
+def _require_active(sid=None):
+    """确保子会话处于 Active(0) 才能投递命令/操作；返回 session id。不满足抛 SystemExit(中文说明)。"""
+    st = load_json(STATE) or {}
+    cs = int(sid or _active_cs(st) or 0)
+    if not cs:
+        raise SystemExit("没有子会话，先 vdesk.py start")
+    stt = wts_state(cs)
+    if stt is not None and stt != 0:
+        sname = WTS_STATE_NAMES.get(stt, str(stt))
+        msg = ("子会话 %d 当前状态是 %s（不是 Active）→ 无法在虚拟桌面里执行；"
+               "先 vdesk.py stop 再 start（或 vdesk.py restart）。" % (cs, sname))
+        _log("vdesk", "session", msg, level="error", detail={"session_id": cs, "state": sname})
+        raise SystemExit(msg)
+    return cs
+
+
 def cmd_start(a):
     os.makedirs(BASE, exist_ok=True)
     ensure_built(a.verbose)
@@ -551,11 +735,58 @@ def cmd_start(a):
         save_state(None)
         _rm(AGENT_JSON)
         st = {}
-    if cs and st.get("session_id") == cs and proc_alive(st.get("host_pid")):
-        print("已在运行: session=%d host_pid=%d" % (cs, st["host_pid"]))
-    else:
-        if cs:
-            raise SystemExit("已有子会话 %d 被占用（可能是豆包等别的虚拟桌面）。先执行: python vdesk.py kill-session" % cs)
+
+    # P0-1（v1.3.0）：区分「真在运行」与「stale 残留」——真在运行要求 host 活着 + 会话存在 + WTS Active。
+    #   · 我们自己的 host 在但会话不是 Active（Disconnected/Idle…）→ 自动清理后重启；
+    #   · 别人的残留子会话（Disconnected/Idle/Init…）→ 自动注销清掉，不报「被占用」；
+    #   · 别人的 Active/Connected 子会话 → 仍然拒绝（提示 kill-session）。
+    already = False
+    if cs:
+        stt = wts_state(cs)
+        st_name = WTS_STATE_NAMES.get(stt, str(stt)) if stt is not None else "?"
+        ours = bool(st and st.get("session_id") == cs and proc_alive(st.get("host_pid")))
+        if ours and stt == 0:
+            already = True
+            print("已在运行: session=%d host_pid=%d" % (cs, st["host_pid"]))
+        elif ours or stt in (2, 3, 4, 5, 9) or stt is None:
+            print("检测到 stale 子会话 %d（状态 %s）→ 自动清理后重启" % (cs, st_name))
+            if st and proc_alive(st.get("host_pid")):
+                _kill_pid(st.get("host_pid"))
+            try:
+                if logoff(cs):
+                    print("已注销 stale 子会话 %d" % cs)
+            except Exception:
+                pass
+            if not _wait_gone(cs, 10.0):
+                _log("vdesk", "start", "stale 子会话 %d（%s）注销后仍未消失" % (cs, st_name), level="error",
+                     detail={"session_id": cs, "state": st_name})
+                raise SystemExit("子会话 %d 状态 %s 清理不掉（注销未生效？）。请用管理员身份执行 vdesk.py stop 或 vdesk.py kill-session %d 再试"
+                                 % (cs, st_name, cs))
+            save_state(None)
+            _rm(AGENT_JSON)
+            st = {}
+            cs = 0
+        else:
+            raise SystemExit("已有子会话 %d 被占用（状态 %s，可能是豆包等别的虚拟桌面）。先执行: python vdesk.py kill-session"
+                             % (cs, st_name))
+
+    # runlog：真在运行且有 running 轮次 → 复用；否则开新轮（上一轮残留 running 标 aborted）
+    rl = _rl()
+    if rl is not None:
+        try:
+            cur = rl.current_round_id()
+            cur_running = bool(cur and rl.status_info(cur).get("running"))
+            if already and cur_running:
+                pass
+            else:
+                if cur and cur_running:
+                    rl.close_round("aborted", "stale-before-new-start", round_id=cur)
+                rl.new_round({"started_by": "vdesk.py start"})
+        except Exception:
+            pass
+    _log("vdesk", "start", "vdesk start：开始（%s）" % ("复用已在运行的虚拟桌面" if already else "新建虚拟桌面"))
+
+    if not already:
         baseline = set(wts_sessions().keys())
         flags = [] if a.visible else ["-hidden"]
         env = os.environ.copy()
@@ -567,12 +798,15 @@ def cmd_start(a):
             print("凭据：%s（user=%s；只在本机内存/环境变量里使用，不联网）" % (cred_src, cred_user))
         else:
             print("凭据：未保存 Windows 密码 → 走当前登录会话 SSO（console 若是 PIN 登录会 4625；可 vdesk.py set-password）")
+        _phase("starting")
         p = subprocess.Popen([HOST_EXE] + flags, cwd=BIN, env=env)
         t0 = time.time()
         cs = 0
         while time.time() - t0 < 30:
             if p.poll() is not None:
                 _rm(AGENT_JSON)
+                _log("vdesk", "start", "host 提前退出 code=%s" % p.returncode, level="error")
+                _close_round("failed", "host-exited")
                 raise RuntimeError("host 提前退出 code=%s（看 %%TEMP%%\\g25_host.log）" % p.returncode)
             cs = child_session_id()
             if not cs:
@@ -586,13 +820,18 @@ def cmd_start(a):
             time.sleep(0.3)
         if not cs:
             _kill_pid(p.pid)
+            _log("vdesk", "start", "等不到 child session（host 可能卡在 Connecting）", level="error")
+            _close_round("failed", "no-child-session")
             raise RuntimeError("等不到 child session（host 可能卡在 Connecting；看 %%TEMP%%\\g25_host.log）")
         st = {"host_pid": p.pid, "session_id": cs, "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
         save_state(st)
         print("host up: session=%d host_pid=%d" % (cs, p.pid))
+        _log("vdesk", "session", "子会话 %d 已建立（host pid=%d）" % (cs, p.pid),
+             detail={"session_id": cs, "host_pid": p.pid})
     # 起 agent（若已在）
     aj = agent_info()
     if not (aj and proc_alive(aj.get("pid")) and aj.get("session") == cs):
+        _phase("waiting_agent")
         _rm(AGENT_JSON)
         # 坑：child session 刚出现时 WTSQueryUserToken 会报 err=1008（token 还没就绪，要等约 25s）→ 重试投递
         t0 = time.time()
@@ -618,6 +857,9 @@ def cmd_start(a):
         if not (aj and proc_alive(aj.get("pid"))):
             diag = _diag_logon_fail()
             notes = _start_fail_cleanup(st, cs)
+            _log("vdesk", "start", "vdesk 启动失败：子会话 %d 里的 agent 没起来（%s）" % (cs, fail_why or "原因未知"),
+                 level="error", detail={"session_id": cs, "fail_why": fail_why, "diag": diag})
+            _close_round("failed", fail_why or "agent-not-ready")
             msg = ["vdesk 启动失败：子会话 %d 里的 agent 没起来。" % cs]
             if fail_why:
                 msg.append("原因：" + fail_why)
@@ -634,7 +876,57 @@ def cmd_start(a):
                            "登录的 console，请改密码登录，或运行 vdesk.py set-password（DPAPI 本地加密保存，不联网）后再试。")
             msg.append("已清理：" + "；".join(notes))
             raise RuntimeError("\n".join(msg))
+    # P0-1：就绪时再核对一次 WTS 状态：必须 Active，否则明确报出来（disconnected 的 agent 是假活）
+    stt = wts_state(cs)
+    if stt is not None and stt != 0:
+        sname = WTS_STATE_NAMES.get(stt, str(stt))
+        _log("vdesk", "session", "子会话 %d 就绪后 WTS 状态是 %s（非 Active）→ 操作会失败" % (cs, sname), level="warn")
+        print("警告：子会话 %d 当前 WTS 状态是 %s（不是 Active）——agent 进程虽在，但桌面不可操作；建议 vdesk.py restart" % (cs, sname))
+    _log("vdesk", "session", "虚拟桌面就绪：session=%d host_pid=%s agent_pid=%s" % (cs, st.get("host_pid"), aj.get("pid")),
+         detail={"session_id": cs, "host_pid": st.get("host_pid"), "agent_pid": aj.get("pid")})
+    _phase("idle")
+    try:
+        _maybe_start_viewer()
+    except Exception:
+        pass
     print("vdesk ready: session=%d host_pid=%s agent_pid=%s" % (cs, st.get("host_pid"), aj.get("pid")))
+
+
+def cmd_viewer(a):
+    """手动拉起虚拟桌面监视窗（vdesk start 时默认也会自动拉开；配置 vdesk_viewer=false 可关）。"""
+    p = os.path.normpath(os.path.join(HERE, "..", "vdesk_viewer.ps1"))
+    if not os.path.exists(p):
+        print("找不到监视窗脚本：%s" % p)
+        return 1
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", p])
+    print("已拉起虚拟桌面监视窗：%s" % p)
+    return 0
+
+
+def _maybe_start_viewer():
+    """vdesk start 成功后自动拉起虚拟桌面监视窗（配置 vdesk_viewer，默认开；已有实例不重复开）。"""
+    try:
+        cfg = _load_cfg()
+        flag = cfg.get("vdesk_viewer", True)
+        if os.environ.get("MWCE_VDESK_VIEWER", "").strip().lower() in ("0", "false", "off", "no"):
+            flag = False
+        if flag in (False, 0, "0", "false", "False", "off", "no"):
+            return
+        if os.environ.get("MWCE_VDESK_INNER") == "1":
+            return
+        # 已有监视窗在跑就不重复开
+        r = run(["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*vdesk_viewer.ps1*' } | Select-Object -First 1 -ExpandProperty ProcessId"],
+                timeout=15)
+        if r.returncode == 0 and (r.stdout or "").strip():
+            return
+        p = os.path.normpath(os.path.join(HERE, "..", "vdesk_viewer.ps1"))
+        if not os.path.exists(p):
+            return
+        subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-STA",
+                          "-WindowStyle", "Hidden", "-File", p], creationflags=0x08000000)  # CREATE_NO_WINDOW
+    except Exception:
+        pass
 
 
 def cmd_status(a):
@@ -653,7 +945,16 @@ def cmd_status(a):
         print("host alive           : %s (pid=%s)" % (proc_alive(st.get("host_pid")), st.get("host_pid")))
     print("agent.json           : %s" % (aj or "-"))
     if aj:
-        print("agent alive          : %s" % proc_alive(aj.get("pid")))
+        a_sid = int(aj.get("session") or 0)
+        a_st = wts_state(a_sid) if a_sid else None
+        a_desc = WTS_STATE_NAMES.get(a_st, str(a_st)) if a_st is not None else "?"
+        alive = proc_alive(aj.get("pid"))
+        warn = ""
+        if alive and a_st is not None and a_st != 0:
+            warn = "  ⚠ 子会话 %d 状态=%s（非 Active）→ agent 进程虽在但桌面不可操作；建议 vdesk.py restart" % (a_sid, a_desc)
+        elif alive and cs and a_sid != cs:
+            warn = "  ⚠ agent.json 记的 session=%s 与当前子会话 %s 不一致（stale）" % (a_sid, cs)
+        print("agent alive          : %s%s" % (alive, warn))
     cfg = _load_cfg()
     if os.environ.get("MWCE_VDESK_PASSWORD") is not None:
         print("凭据                 : 环境变量 MWCE_VDESK_PASSWORD（明文）")
@@ -668,14 +969,28 @@ def cmd_status(a):
         print("凭据                 : 空密码（实验性；需允许空密码回环登录）")
     else:
         print("凭据                 : 未保存（走 console 会话 SSO；PIN 登录会失败 → vdesk.py set-password）")
-    if cs and agent_alive():
+    _cs_st = wts_state(cs) if cs else None
+    if cs and agent_alive() and (_cs_st is None or _cs_st == 0):
         try:
             print("state                : " + send("state", 3))
         except Exception as e:
             print("state                : <err> " + str(e))
+    elif cs and agent_alive() and _cs_st != 0:
+        print("state                : <skipped> 子会话 %d 是 %s（非 Active），无法查询" % (cs, WTS_STATE_NAMES.get(_cs_st, str(_cs_st))))
+    # v1.3.0：顺带打印运行档案一句话状态
+    rl = _rl()
+    if rl is not None:
+        try:
+            info = rl.status_info()
+            if info.get("round"):
+                print("运行档案             : %s | 阶段 %s | %s" % (info["round"], info.get("phase") or "-", info.get("judge_text")))
+        except Exception:
+            pass
 
 
 def cmd_stop(a):
+    _phase("stopping")
+    _log("vdesk", "stop", "vdesk stop：开始关闭虚拟桌面")
     st = load_json(STATE) or {}
     if agent_alive():
         try:
@@ -688,8 +1003,17 @@ def cmd_stop(a):
         subprocess.run(["taskkill", "/PID", str(hp), "/F"], capture_output=True)
         time.sleep(0.3)
     cs = child_session_id()
+    gone = True
     if cs and st:
-        print("logoff session %d -> %s" % (cs, logoff(cs)))
+        ok = logoff(cs)
+        print("logoff session %d -> %s" % (cs, ok))
+        gone = _wait_gone(cs, 10.0) if ok else False
+        if gone:
+            print("子会话 %d 已注销（WTS 枚举已消失）" % cs)
+        else:
+            print("警告：子会话 %d 注销后 10s 仍未消失（可能还在注销中）" % cs)
+        _log("vdesk", "stop", "注销子会话 %d：%s" % (cs, "已消失" if gone else "仍残留"),
+             level="info" if gone else "warn", detail={"session_id": cs, "logoff": bool(ok), "gone": gone})
     elif cs and not st:
         print("注意：有子会话 %d 但不是本工具起的（state 无记录），未注销。需要的话：python vdesk.py kill-session" % cs)
     save_state(None)
@@ -698,6 +1022,7 @@ def cmd_stop(a):
             os.remove(p)
         except FileNotFoundError:
             pass
+    _close_round("closed", "normal")
     print("stopped. child_session_id now:", child_session_id() or "-")
 
 
@@ -713,7 +1038,26 @@ def cmd_kill_session(a):
     if cs not in wts_sessions():
         print("会话 %d 不存在（WTSEnumerateSessions 里没有）→ 无法注销" % cs)
         return
-    print("logoff %d -> %s" % (cs, logoff(cs)))
+    ok = logoff(cs)
+    print("logoff %d -> %s" % (cs, ok))
+    gone = _wait_gone(cs, 10.0) if ok else False
+    print("子会话 %d %s" % (cs, "已注销（WTS 枚举已消失）" if gone else "注销后 10s 仍未消失"))
+    # P0-1（v1.3.0）：kill-session 后把 state/agent 记录一并清掉，避免 start/status 误判“已在运行”
+    st = load_json(STATE) or {}
+    if st and int(st.get("session_id") or 0) == int(cs):
+        save_state(None)
+        _rm(AGENT_JSON)
+        _rm(CMD); _rm(RES)
+        print("已清掉 state.json / agent.json（会话 %d 已注销）" % cs)
+    _log("vdesk", "kill-session", "已注销子会话 %d（gone=%s）" % (cs, gone), level="warn",
+         detail={"session_id": cs, "gone": gone})
+
+
+def cmd_restart(a):
+    """vdesk.py restart：stop（轮询等注销）→ start。P0-2 的一键恢复入口。"""
+    cmd_stop(a)
+    time.sleep(0.5)
+    return cmd_start(a)
 
 
 def cmd_set_password(a):
@@ -775,7 +1119,22 @@ def _vk(s: str) -> str:
 
 def cmd_shot(a):
     out = a.out or os.path.join(BASE, "shot.png")
+    try:
+        os.remove(out)
+    except FileNotFoundError:
+        pass
+    t0 = time.time()
     print(send("shot|" + out, 15))
+    # P0-2（v1.3.0）：确认截图确实是这一次新写的（防 Disconnected 时残留在盘上的旧帧被当新图）
+    try:
+        if not os.path.exists(out) or os.path.getmtime(out) < t0 - 1.0 or os.path.getsize(out) == 0:
+            msg = "截图未更新（旧帧/未生成）: %s —— 子会话可能失联，执行 vdesk.py status 看状态" % out
+            _log("vdesk", "shot", msg, level="warn", detail={"out": out})
+            raise RuntimeError(msg)
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
 
 
 def cmd_click(a):
@@ -881,10 +1240,7 @@ def _passthrough_env_lines():
 
 def cmd_mwctl(a):
     """在子会话里跑 mwctl.py <args...>，把它的 stdout/stderr/退出码带回来。"""
-    st = load_json(STATE) or {}
-    cs = _active_cs(st)
-    if not cs:
-        raise SystemExit("没有子会话，先 vdesk.py start")
+    cs = _require_active()
     mwctl = _mwctl_path()
     py = _child_python()
     out = os.path.join(BASE, "mwctl_out.txt")
@@ -923,10 +1279,7 @@ def cmd_mwctl(a):
 
 
 def cmd_exec(a):
-    st = load_json(STATE) or {}
-    cs = _active_cs(st)
-    if not cs:
-        raise SystemExit("没有子会话，先 vdesk.py start")
+    cs = _require_active()
     ensure_task()
     run_in_session(cs, a.cmdline, cwd=a.cwd)
     print("sent to session %d: %s" % (cs, a.cmdline))
@@ -939,10 +1292,7 @@ def cmd_run(a):
     机制同 cmd_mwctl：写一个 .cmd（mbcs）→ SYSTEM 计划任务投递到子会话 → 轮询 rc 文件。
     脚本里设 MWCE_VDESK_INNER=1（给会自我转发的脚本做防递归标记）。
     """
-    st = load_json(STATE) or {}
-    cs = _active_cs(st)
-    if not cs:
-        raise SystemExit("没有子会话，先 vdesk.py start")
+    cs = _require_active()
     argv = list(a.argv or [])
     if argv and argv[0] == "--":
         argv = argv[1:]
@@ -1001,10 +1351,16 @@ def main(argv=None):
 
     sub.add_parser("status").set_defaults(fn=cmd_status)
     sub.add_parser("stop").set_defaults(fn=cmd_stop)
+    s = sub.add_parser("restart", help="stop（等子会话注销完成）→ start（子会话 Disconnected 时的一键恢复）")
+    s.add_argument("--visible", action="store_true")
+    s.add_argument("--verbose", action="store_true")
+    s.set_defaults(fn=cmd_restart)
 
     s = sub.add_parser("kill-session")
     s.add_argument("sid", nargs="?", type=int, default=0)
     s.set_defaults(fn=cmd_kill_session)
+
+    sub.add_parser("viewer", help="打开虚拟桌面监视窗（vdesk start 成功会自动拉起；能看画面+接管点一下）").set_defaults(fn=cmd_viewer)
 
     s = sub.add_parser("set-password", help="保存 Windows 密码（DPAPI 本地加密进 config.local.json，不联网）")
     s.add_argument("--user", default=None, help="账户名，默认 当前 域\\用户名；也可写 电脑名\\用户名")

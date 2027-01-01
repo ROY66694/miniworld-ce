@@ -1658,3 +1658,77 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - `installer\build.ps1` 默认 `-Version 1.2.0`、`installer\mwce.iss` 默认 `MyAppVersion "1.2.0"`；README 标题/exe 名/㉕ 更新日志。
 - 同步：`.user_skills\miniworld-ce` 与 `.user_skills\mini-world-console`（SKILL.md 用各自的 frontmatter name；references\* 与 scripts\mwctl.py 直接覆盖）。
 - 已知未查：第一次进试玩时 `minigameapp.exe` 曾崩溃消失一次（重启 + 重新注入后正常；怀疑与编辑器态多次调 `Actor:SetFaceYaw/SetFacePitch` 或加载时序有关，未定论）。
+
+---
+
+## ㉖ 2027-01-01 · MWCE 1.3.0：运行档案 runlog + 虚拟桌面监视窗（能看能点）+ vdesk 队列通道 + P0 修复
+
+> 施工环境：**云主机 Linux（没有迷你世界、没有 Windows）** → 只做了编码 + Linux 可跑的 `tests/test_runlog.py`（8 项全过）；`vdesk_agent.cs` / `vdesk_viewer.ps1` / `mwctl.py`（ctypes.windll）/ `mwrc/start.ps1` **没在 Windows 上跑过**，周末必须按下面「周末验收清单」逐项过一遍再宣布 1.3.0 可用。设计稿见仓库外 `MWCE-1.3.0-运行档案与虚拟桌面监视窗-设计.md`（§4 验收口径、§7 为 1.4.0 候选，未动工）。
+
+### ① `tools/runlog.py`（新建，纯标准库）
+
+- 根：`%LOCALAPPDATA%\MWCE\logs\rounds\`（env `MWCE_RUNLOG_ROOT` 覆盖；`MWCE_ROUND_ID` 强制轮次）。
+- 结构：`rounds/<round_id>/{round.json, events.jsonl, run.log, timeline.html, shots/}` + `index.tsv` + `current.txt` + `.runlog.lock`。**长期保留，不自动清理**。
+- API：`new_round(meta, round_id=None)` / `close_round(status, reason, round_id=None, note=None)` / `emit(src, cat, msg, level="info", detail=None, dur_ms=None, round_id=None)` / `set_phase(phase, msg=None)` / `heartbeat(phase=None)` / `add_user_hint(text)` / `status_info(round_id=None)` / `format_status(info)` / `render_timeline(round_id=None)` / `read_events(rid, limit=None)` / `rebuild_index()` / `user_hint_file()`。
+- 并发：`_Lock()` 短文件锁（msvcrt/fcntl）+ 单次追加写；坏行容错；`emit` 无进行中轮次返回 `{}` 不抛。
+- CLI：`new-round [--id --meta --note]` / `emit --src --cat --msg [--level info|warn|error|phase --detail --dur-ms --round]` / `set-phase <phase> [--msg --src]` / `heartbeat [phase]` / `close-round [--status closed|aborted|failed --reason --note --round]` / `status [--json]` / `render [--round]` / `rebuild-index` / `tail [-n 20]` / `hint <text|->`（`-` = 从 stdin 读）。
+- **心跳语义（重要）**：`status_info` 里 `last_any` **跳过 `cat=heartbeat`**，心跳单独算 `heartbeat_age_s`；`judge` 只看「最后一条非心跳事件」距现在多久（>30s warn、>60s stuck，running 时）。→ 监视窗每 5s heartbeat 只证明 watchdog 活着，**不会掩盖真正的卡点**。`timeline.html` 也不渲染 heartbeat。`recent` 只取非心跳最后 5 条。
+- 单测 `tests/test_runlog.py`（unittest，`python -m unittest tests.test_runlog`）：新轮次/事件/并发 emit（4 进程×100 条 seq 连续）、坏行容错、warn/stuck 判定 + 心跳不掩盖卡点、close_round 清 current + timeline 生成、CLI。**8 项全过**（Linux）。
+
+### ② `tools/vdesk/vdesk.py`（v1.3.0 改动）
+
+- 顶部新增 `REQ_DIR / RESP_DIR / LIVE_ON / LIVE_JPG / LIVE_JSON`；`send()` 前置 `agent.json` 的 `proto>=2` → `_send_queue`（`req/<19位ticks>_<6hex>.txt` → 等 `resp/<同id>.txt`，超时/异常 `finally` 撤回未处理的 req，避免延后误触发）；老 agent 回退 `_send_legacy`（`cmd.txt/res.txt`）。`_parse_res` 抽出共用。
+- `cmd_start`：stale 识别（ours+Active=已在跑；ours 非 Active / 别人的 Disconnected·Idle·Init → 自动 kill host+logoff+等消失后重建；别人 Active/Connected → 拒绝并提示 `kill-session`）；runlog `new_round`（已有 running 复用；stale running 标 aborted）；`_phase("starting"/"waiting_agent"/"idle")`；host 提前退出/无会话/agent 没起来 → `close_round("failed", …)`；就绪后再核 WTS；`_maybe_start_viewer()`（config `vdesk_viewer` 默认开，`MWCE_VDESK_VIEWER=0` 关，`tools/vdesk_viewer.ps1` 存在才拉，按进程命令行防重复）。
+- `cmd_status`：agent alive 旁标 Disconnected/stale 警告；末尾打运行档案一行。
+- `cmd_stop`：`_phase("stopping")` → logoff → `_wait_gone(10s)` 轮询 → `close_round("closed","normal")`。`cmd_kill_session`：等消失 + 清 state/agent/cmd/res。
+- `cmd_restart`（新）：stop → start。`cmd_viewer`（新）：手动拉起监视窗。
+- `cmd_shot`：先删旧图，send 后查 mtime/size，旧帧 → warn + RuntimeError。
+- `cmd_mwctl/cmd_run/cmd_exec` 用 `_require_active()`（非 Active 中文 SystemExit + error 事件）。
+- `send()` 前置校验子会话 WTS 状态非 Active → 中文 RuntimeError + error 事件（P0-2）。
+
+### ③ `tools/vdesk/vdesk_agent.cs`（重写，v1.3.0；**未编译未实测**）
+
+- `agent.json` 写 `{"pid","session","proto":2,"ts"}`；`ping` → `ok|pong proto=2`。
+- **请求队列** `req/*.txt`（按文件名排序）→ 执行 `Do(p)` → `resp/<id>.txt`（原子写：`WriteAtomic` 先 `.tmp` 再替换）→ 删 req；已有 resp 的 req 直接清掉；`quit` 写 resp 后置 `quitFlag`。旧 `cmd.txt→res.txt` 仍保留（兼容老 vdesk.py）。
+- `ExecOne`：`Interlocked` 维护 `busy` 与 `lastOpMs`（给监视窗判断「AI 正在操作」）。
+- **实时预览线程 `LiveLoop`**：`live.on` 存在且 25s 内被 touch 过 → 每 ≥800ms 抓全屏 → 缩到宽 960（双线性）→ JPEG 质量 55 → `live.jpg.tmp`→`live.jpg` + 原子写 `live.json`（`ts,epoch,sw,sh,w,h,fg,fgpid,cursor[2],busy,last_op,seq,ok`）；live.on 超 25s 没人刷新 → 自动停采。
+- 未做（待周末）：在 Windows 用 `csc.exe` 编译（`vdesk.py` 的 `ensure_built()` 会编）、真实子会话里验证 `CopyFromScreen` + 队列 + 预览。
+
+### ④ `tools/vdesk_viewer.ps1`（新建，WinForms，UTF-8 BOM + CRLF；**未在 Windows 跑过**）
+
+- 单实例互斥 `Local\MWCE_vdesk_viewer`；`TopMost`；1000×830；TableLayout 5 行（状态条 3 行 / 模式条 / 画面 / 按钮+提示 / 最近事件）。
+- 状态条：轮次（`current.txt`）｜阶段（events 里最后 `cat=phase` 的 `detail.phase`）｜会话（`state.json.session`）｜agent（`agent.json.pid` + Get-Process）｜画面帧 `#seq`；bridge（最后 `src=mwrc` 事件 msg 截 42 字）｜心跳（最后 heartbeat 的 age）｜最后事件（age + `[src/cat] msg`）；判定 `[ok|warn|stuck|closed]`（非心跳事件 age，>30/>60s；颜色绿/橙/红/灰）｜手动提示。
+- 画面：`live.json` + `live.jpg`，PictureBox Zoom；**坐标换算** = 显示矩形（按图 w/h 等比居中）→ live 图坐标 → 乘 `sw/w`、`sh/h` 回屏幕像素。
+- 模式条：只读（灰蓝）/ 接管（**红底**：`接管中 ● …`；AI busy 或 `last_op<1.5s` → 「AI 正在操作——已拦截」；带「上次: cmd → ok…」）/ 暂停（橙）/ 帧 >4s 未更新警告。
+- 接管：`btnTakeover` 进入（agent 不在则拒绝）→ 鼠标左键点击 = `click|x|y|l`、右键 = `click|x|y|r`、按住移动超 6px = `drag|x1|y1|x2|y2|ms(120–1500)`、滚轮（窗体级 MouseWheel；PictureBox 不可获焦）= `wheel|±n`、键盘（KeyPreview，跳过 txtHint.Focused 与 Alt）= `keydown|0xVV` / `keyup|0xVV`（`Keys` 枚举值即 VK）；Esc / **窗口失焦** / **10 分钟无操作** → 退出接管并自动 `keyup` 松开还按着的键。**只读模式不发任何命令**。
+- 发送：`Send-AgentCmd` 与 `vdesk.py _send_queue` 同一格式（`[DateTime]::Now.Ticks D19 + '_' + 6hex`），25ms 轮询 resp，2.5s 超时撤回 req。
+- 「已手动处理」：`python tools/runlog.py hint -`（stdin 写 UTF-8，`PYTHONIOENCODING=utf-8`）→ `add_user_hint`（events `src=user cat=hint` + `user_hint.txt`）；runlog 不可用则退化为只写 `user_hint.txt`；文本框为空用默认话术。
+- 「打开本轮回放」：`timeline.html` 不存在先 `runlog.py render --round` 再 `Start-Process`。
+- watchdog：窗体存续期间每 1s touch `live.on`（25s 窗口内保活，agent 才会持续抓帧）；每 5s `runlog.py heartbeat`（不等待、不堆积）；关闭时删 `live.on`。
+- 入口：`vdesk.py start` 自动拉起（`_maybe_start_viewer`）；`vdesk.py viewer`；`tools/mwce_home.ps1` 底部新按钮「虚拟桌面监视窗」（原 5 按钮宽度收窄：150/140/104/86/86 + 新 134）；安装包开始菜单也加了快捷方式。
+- 已知小坑（周末留意）：PS5 无 `pwsh` 语法校验，靠人工复核；如窗体控件错位/滚轮不触发，优先看 TableLayout 行高与 MouseWheel 焦点。
+
+### ⑤ 命令埋点（`mwctl.py` / `modgen/actlog.py` / `mwrc/start.ps1`）
+
+- `mwctl.py`：`main()` 包装器 — `_load_runlog()` + `_emit_runlog()`（候选路径 `../tools`、`./tools`、`../../tools`）；每条子命令结束（含 `SystemExit`/异常/KeyboardInterrupt）`emit("mwctl","cmd", "mwctl <cmd> 完成|→ 退出码 N[：err]", detail={argv[:20], rc, err}, dur_ms)`；rc 2/3/4 → warn，其余非 0 → error。**不含** `-h/--help`；走 `_vdesk_forward` 的外层不记（内层子会话的 mwctl 会记，避免双份）。
+- `mwctl.py` 其它：`cmd_info` 末尾读 `%TEMP%\mwce_vdesk\user_hint.txt` → 打「用户手动提示(user_hint)」行 + 运行档案一行；`classify()` 深藏青底时先看主菜单/大厅亮按钮横条（(650,545)±50 或 (795,270)±50 三点均值≥150）→ `main_menu`（**启发式，待真机截图复核**）；`cmd_info` MemoryError → 中文提示不再裸抛；`launch` 新增 `--timeout`（默认 env `MWCTL_LAUNCH_TIMEOUT` 或 120）/`--no-wait`。
+- `modgen/actlog.py`：`log()` 末尾加 `_runlog_emit(tool, entry)` → 双写进 events（`src=ai cat=act`，msg=`"<tool> <cmd>：<zh.title>"`，level 由 ok 决定，dur_ms=ms，detail={tool,cmd,argv[:20],ok}）；`ROOT/tools` 进 sys.path 后 import runlog，任何异常吞掉。
+- `mwrc/start.ps1`：`Write-Rl`（找 `modgen\.venv\Scripts\python.exe` 或 PATH python → `runlog.py emit --src mwrc ...`）；埋点：开始、11460 外来占用 warn、仍占用 error、服务已启动/启动失败、bridge already alive、-NoInject warn、找不到 MiniGameApp error、InjectorAPC 退出码（非 0 error）、loader log 尾 3 行（含 fail/error/失败 → warn）、bridge alive、25s 超时 error。
+
+### ⑥ 配置 / 版本 / 文档
+
+- `config.example.json` 新增 `"vdesk_viewer": true`；`_说明` 加 `MWCE_VDESK_VIEWER`。
+- 版本：README 标题 v1.3.0（+ 1.3.0 更新节 + 「上游项目与致谢」节：mwrc 链接已核实 `github.com/ReYueY1ng/mwrc`；miniworld-mcp 写「同作者 mwrc-plugins」未给链接；minidive3.0mcp **链接待补**）；SKILL.md 标题 v1.3、§E2 v1.3.0 段、新增 §H「1.3.0 排查顺序」、§6 红线 4 条、§7 NOTES 索引加 ㉖；`installer/build.ps1` 默认 1.3.0；`installer/mwce.iss` MyAppVersion 1.3.0 + 开始菜单快捷方式；`references/mwctl-readme.md` 「v1.3 变更」节。
+- **不包含**：1.4.0 候选（测试工位/测试模组/无数字指令协议）只记录在设计稿 §7，一行代码没写。
+
+### ⑦ 周末验收清单（1.3.0，Windows 真机）
+
+1. `csc` 编 `vdesk_agent.exe` 成功（`vdesk.py start` 的 `ensure_built()`），`vdesk.py restart` 能重建；`agent.json` 有 `"proto":2`；`vdesk.py state` / `shot` 走队列正常。
+2. `vdesk.py start` 后 `%LOCALAPPDATA%\MWCE\logs\rounds\<rid>\` 有 round.json/events.jsonl/run.log；`python tools\runlog.py status` 正常；`vdesk.py stop` 后 `timeline.html` 生成、`current.txt` 清空。
+3. 人为把子会话断开（或关游戏窗口）→ 10s 内 `runlog.py status` 与监视窗出现中文「卡在哪」（stuck/warn + 最后事件）。
+4. 监视窗自动弹出：1s 内出画面；状态条字段对；`live.jpg` 宽 960；关闭监视窗后 25s 内 agent 停采。
+5. 接管模式：变红；点击/拖动/滚轮/按键在子会话生效且换算位置正确（和 `vdesk.py click X Y` 对拍）；失焦/Esc/10min 退出；AI 连续跑 mwctl 时接管输入被拦截并提示「AI 正在操作」；连续运行命令时画面仍刷新。
+6. 点「已手动处理」写一句话 → `runlog.py status` 的 `user_hint` 与 `mwctl info` 的「用户手动提示」行都能看到；`timeline.html` 有该事件。
+7. `mwctl launch` 正常时等到窗口；`mwctl info` 在大厅不再误报 debug（用真实截图复核 `main_menu` 启发式，误判就把截图存下来重标像素）。
+8. 1.4.0 的 8 项验证（设计稿 §7.8：UGC 全量扫描、耗时打点、编辑器态 exec_lua、聊天框数字拦截、测试模组、高空平台/视角/UI 回调、联动契约种子、天气/刷怪锁定）—— 与 1.3.0 无关，另开一轮。
+

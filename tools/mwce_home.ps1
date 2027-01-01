@@ -188,11 +188,12 @@ function New-EntryButton([string]$text, [int]$x, [int]$w) {
     $script:Form.Controls.Add($b)
     return $b
 }
-$script:BtnLog    = New-EntryButton 'AI 操作日志悬浮窗' 24 162
-$script:BtnReadme = New-EntryButton '使用说明（README）' 194 152
-$script:BtnDir    = New-EntryButton '打开安装目录' 354 118
-$script:BtnCheck  = New-EntryButton '检查环境' 480 96
-$script:BtnCfg    = New-EntryButton '编辑配置' 584 96
+$script:BtnLog    = New-EntryButton 'AI 操作日志悬浮窗' 24 150
+$script:BtnReadme = New-EntryButton '使用说明（README）' 184 140
+$script:BtnDir    = New-EntryButton '打开安装目录' 334 104
+$script:BtnCheck  = New-EntryButton '检查环境' 448 86
+$script:BtnCfg    = New-EntryButton '编辑配置' 544 86
+$script:BtnViewer = New-EntryButton '虚拟桌面监视窗' 640 134
 
 $script:LblStatus = New-Object System.Windows.Forms.Label
 $script:LblStatus.Text = '安装目录：' + $script:AppDir
@@ -236,6 +237,14 @@ $script:BtnLog.Add_Click({
     } else {
         [void][System.Windows.Forms.MessageBox]::Show('没找到：' + $p, 'MWCE', 'OK', 'Warning')
     }
+})
+
+$script:BtnViewer.Add_Click({
+    # v1.3.0：虚拟桌面监视窗（能看子会话画面 + 接管点一下）
+    $p = Join-Path $script:AppDir 'tools\vdesk_viewer.ps1'
+    if (Test-Path -LiteralPath $p) {
+        try { Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -STA -File "' + $p + '"') } catch { }
+    } else { [void][System.Windows.Forms.MessageBox]::Show('没找到：' + $p, 'MWCE', 'OK', 'Warning') }
 })
 
 $script:BtnReadme.Add_Click({

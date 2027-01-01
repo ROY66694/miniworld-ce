@@ -6,7 +6,7 @@
 ;   - 真正的环境配置逻辑在 install_config.ps1（安装后执行），卸载清理在 uninstall_cleanup.ps1（卸载前弹窗勾选）
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 #define MyAppName "MWCE"
 #define MyAppPublisher "ROY66694"
@@ -69,6 +69,7 @@ Type: files; Name: "{userdesktop}\MWCE 操作日志.lnk"
 [Icons]
 Name: "{group}\打开 MWCE 主界面"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File ""{app}\tools\mwce_home.ps1"""; WorkingDir: "{app}"; Comment: "MWCE 主界面：选 AI → 复制接入提示词，外加常用入口"
 Name: "{group}\打开「AI 操作日志」悬浮窗"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\tools\actlog_viewer.ps1"""; WorkingDir: "{app}"; Comment: "MWCE 置顶操作日志悬浮窗"
+Name: "{group}\打开「虚拟桌面监视窗」"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File ""{app}\tools\vdesk_viewer.ps1"""; WorkingDir: "{app}"; Comment: "MWCE 虚拟桌面监视窗（v1.3.0：能看子会话画面 + 接管点一下）"
 Name: "{group}\使用说明（README）"; Filename: "{app}\README.md"
 Name: "{group}\MWCE 项目主页（GitHub）"; Filename: "{#MyAppURL}"
 Name: "{group}\卸载 MWCE"; Filename: "{uninstallexe}"

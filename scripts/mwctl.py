@@ -460,6 +460,7 @@ def snapshot():
 STATE_DESC = {
     "confirm": "导入覆盖确认框（脚本编辑器）",
     "debug": "调试面板（试玩中）",
+    "main_menu": "主菜单/大厅（未进世界）",
     "pause": "暂停卡片（试玩中）",
     "menu": "开发者菜单（世界编辑视图·右侧面板）",
     "editor": "脚本编辑器",
@@ -472,6 +473,7 @@ STATE_DESC = {
 STATE_ALIASES = {
     "confirm": {"confirm"}, "确认": {"confirm"}, "确认框": {"confirm"},
     "debug": {"debug"}, "调试": {"debug"}, "调试面板": {"debug"},
+    "main_menu": {"main_menu"}, "主菜单": {"main_menu"}, "主界面": {"main_menu"}, "大厅": {"main_menu"},
     "pause": {"pause"}, "暂停": {"pause"}, "暂停卡片": {"pause"},
     "menu": {"menu"}, "菜单": {"menu"}, "开发者菜单": {"menu"},
     "editor": {"editor"}, "编辑器": {"editor"}, "脚本编辑器": {"editor"},
@@ -509,6 +511,17 @@ def classify(img, captured, g=None):
     # 2) 调试面板：整屏深藏青底 (52,61,86)-ish
     mid = _patch(img, g, 600, 500, "cc")
     if mid and (mid[2] - mid[0] >= 20) and 30 <= mid[0] <= 80 and mid[1] <= 95 and mid[2] <= 115:
+        # P2-1（v1.3.0）：主界面/大厅也是深蓝底 → 以前误报 debug。先看大厅/主菜单的「明亮大按钮横条」特征：
+        #   主菜单「进入游戏」(650,545) / 大厅「开始游戏」(795,270) 都是横向亮块（中心±50 三点都亮）；
+        #   调试面板整屏深色，不会在这两处出现连续亮条。
+        #   ※ 启发式初版 —— 周末真机截图复核；若仍有误判，把截图存下来按像素重新标定。
+        def _bright_row(x, y):
+            a = _patch(img, g, x - 50, y, "lt")
+            b = _patch(img, g, x, y, "lt")
+            c = _patch(img, g, x + 50, y, "lt")
+            return all(p and (sum(p) / 3.0) >= 150 for p in (a, b, c))
+        if (not captured) and (_bright_row(650, 545) or _bright_row(795, 270)):
+            return "main_menu"
         return "debug"
     # 3) 暂停卡片 / 开发者菜单：右侧浅薄荷色面板。面板按 k 缩放、锚定「右上角」，
     #    所以探测点必须用 rt 锚（不能用 rb：820x1000 窄高窗下面板在右上，rb 会落到草地上）。
@@ -1556,21 +1569,124 @@ def cmd_info(args):
             try:
                 st = classify(_grab_window_image(g), captured, g)
                 print("界面状态: %s (%s)" % (st, STATE_DESC.get(st, st)))
+            except MemoryError:
+                # P1-2（v1.3.0）：大厅/高画质场景截图可能 MemoryError → 不再裸抛/只打空括号，基础信息已输出
+                print("界面状态: 识别失败（内存不足 MemoryError —— 大厅/高画质场景常见；以上基础信息已输出，可忽略界面状态）")
             except Exception as e:
                 print("界面状态: 识别失败 (%s)" % e)
+    # v1.3.0：监视窗写的「用户手动提示」+ 运行档案一句话（每轮 info 都能看到有没有人手动过 / 是否卡住）
+    try:
+        _hf = os.path.join(tempfile.gettempdir(), "mwce_vdesk", "user_hint.txt")
+        if os.path.exists(_hf):
+            with open(_hf, "r", encoding="utf-8", errors="replace") as _f:
+                _ht = _f.read().strip()
+            if _ht:
+                print("用户手动提示(user_hint): %s" % _ht[:200])
+    except Exception:
+        pass
+    try:
+        _rl = _load_runlog()
+        if _rl is not None:
+            _ri = _rl.status_info()
+            if _ri.get("round"):
+                print("运行档案: %s | 阶段 %s | 判定 [%s] %s" % (
+                    _ri.get("round"), _ri.get("phase") or "-", _ri.get("judge"), _ri.get("judge_text") or ""))
+    except Exception:
+        pass
+
+
+def _task_procs(name):
+    """tasklist 查某映像名的进程（pid/session）。不依赖 psutil。"""
+    out = []
+    try:
+        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % name, "/FO", "CSV", "/NH"],
+                           capture_output=True, timeout=8)
+        txt = r.stdout.decode("mbcs", errors="replace") if r.stdout else ""
+        for line in txt.splitlines():
+            parts = [x.strip().strip('"') for x in line.split('","')]
+            if len(parts) >= 4 and name.lower() in parts[0].lower():
+                out.append({"name": parts[0], "pid": parts[1], "session": parts[2], "sid": parts[3]})
+    except Exception:
+        pass
+    return out
+
+
+def _launch_procs():
+    return _task_procs("MiniGameApp.exe") + _task_procs("MicroMiniNew.exe")
+
+
+def _procs_brief():
+    ps = _launch_procs()
+    if not ps:
+        return "（没有 MiniGameApp / MicroMiniNew 进程）"
+    return ", ".join("%s(pid=%s,sid=%s)" % (p["name"], p["pid"], p["sid"]) for p in ps)
+
+
+def _cleanup_launch_residue():
+    """P1-1（v1.3.0）：超时后清理残留的无窗口 MicroMiniNew.exe（启动器/更新器进程挂着但不给窗口）。不动 MiniGameApp（真实游戏进程）。"""
+    killed = []
+    for p in _task_procs("MicroMiniNew.exe"):
+        try:
+            r = subprocess.run(["taskkill", "/PID", str(p["pid"]), "/F"], capture_output=True, timeout=8)
+            if r.returncode == 0:
+                killed.append(str(p["pid"]))
+        except Exception:
+            pass
+    if killed:
+        print("已清理残留 MicroMiniNew.exe（pid=%s）" % ",".join(killed))
+    else:
+        print("没有可清理的 MicroMiniNew.exe 残留进程")
 
 
 def cmd_launch(args):
     if game_window():
         print("游戏窗口已在：", "跳过启动")
         return
+    # P0-3（v1.3.0）：启用「必须走 vdesk」时，拒绝在当前 Console 会话直接启动游戏（会抢焦点 + 把游戏开到 session 1）
+    if _require_vdesk():
+        try:
+            si = session_status()
+        except Exception:
+            si = None
+        if not (si and (si.get("vdesk") or si.get("game_in_vdesk"))):
+            print("[mwctl] 已启用「必须走 vdesk」：拒绝在当前会话（session %s）直接启动游戏 —— "
+                  "会把游戏开到 Console 桌面并抢焦点。\n"
+                  "        请先 vdesk.py start，再用 vdesk.py mwctl launch（在子会话里启动）。"
+                  % (si.get("session") if si else "?"))
+            sys.exit(1)
     exe, d = game_launch_paths()
     if not exe or not os.path.isfile(exe):
         print('找不到游戏启动器：设环境变量 MWCE_GAME_DIR，或在 <PKG>/config.local.json 写 "game_dir"'
               '（该目录里要有 MicroMiniNew.exe，形如 ...\\miniworldLauncher）')
         return
-    subprocess.Popen([exe], cwd=d)
+    timeout = getattr(args, "timeout", None)
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("MWCTL_LAUNCH_TIMEOUT") or 120)
+        except Exception:
+            timeout = 120.0
+    no_wait = bool(getattr(args, "no_wait", False))
+    p = subprocess.Popen([exe], cwd=d)
     print("已启动:", exe)
+    if no_wait:
+        return
+    # P1-1（v1.3.0）：轮询 WinPlayer 窗口就绪（不再启动完就撒手）；超时打印进程状态并清理无窗口残留
+    t0 = time.time()
+    last_note = t0
+    while time.time() - t0 < timeout:
+        w = game_window()
+        if w:
+            print("游戏窗口就绪（%.1fs）: %s hwnd=%s" % (time.time() - t0, w.get("title"), w.get("hwnd")))
+            return
+        if time.time() - last_note >= 10:
+            print("  ...等游戏窗口（%.0fs）: %s" % (time.time() - t0, _procs_brief()))
+            sys.stdout.flush()
+            last_note = time.time()
+        time.sleep(0.5)
+    print("等待游戏窗口超时（%.0fs）—— 可能卡在「正在为您更新游戏资源」/启动器弹窗/未登录。进程状态: %s"
+          % (timeout, _procs_brief()))
+    _cleanup_launch_residue()
+    sys.exit(4)
 
 
 def cmd_focus(args):
@@ -2738,7 +2854,10 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("info", help="显示窗口位置/客户区/缩放系数/前台/光标/捕获状态").set_defaults(fn=cmd_info)
-    sub.add_parser("launch", help="启动迷你世界（未运行时）").set_defaults(fn=cmd_launch)
+    s = sub.add_parser("launch", help="启动迷你世界（未运行时）；轮询 WinPlayer 窗口就绪 + 超时诊断/清残留（v1.3.0）")
+    s.add_argument("--timeout", type=float, default=None, help="等 WinPlayer 窗口出现的超时秒数（默认环境变量 MWCTL_LAUNCH_TIMEOUT 或 120）")
+    s.add_argument("--no-wait", action="store_true", help="启动后立即返回（不轮询窗口就绪）")
+    s.set_defaults(fn=cmd_launch)
     sub.add_parser("focus", help="把游戏窗口切到前台").set_defaults(fn=cmd_focus)
 
     s = sub.add_parser("shot", help="截屏（PrintWindow，遮挡也能截；最小化会自动唤醒截完再最小化）")
@@ -2997,6 +3116,34 @@ def _vdesk_forward(argv):
         return None
 
 
+def _load_runlog():
+    """v1.3.0：定位并 import tools/runlog.py（找不到返回 None，绝不抛）。"""
+    try:
+        cand = [os.path.normpath(os.path.join(BASE_DIR, "..", "tools")),
+                os.path.normpath(os.path.join(BASE_DIR, "tools")),
+                os.path.normpath(os.path.join(BASE_DIR, "..", "..", "tools"))]
+        for c in cand:
+            if os.path.isfile(os.path.join(c, "runlog.py")):
+                if c not in sys.path:
+                    sys.path.insert(0, c)
+                import runlog
+                return runlog
+    except Exception:
+        pass
+    return None
+
+
+def _emit_runlog(src, cat, msg, level="info", detail=None, dur_ms=None):
+    """v1.3.0：统一命令埋点 → tools/runlog.py（找不到/异常一律吞掉，绝不影响命令本身）。"""
+    try:
+        rl = _load_runlog()
+        if rl is not None:
+            return rl.emit(src, cat, msg, level=level, detail=detail, dur_ms=dur_ms)
+    except Exception:
+        pass
+    return None
+
+
 def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
@@ -3029,11 +3176,46 @@ def main(argv=None):
     global _USER_CURSOR
     _USER_CURSOR = cursor_pos()      # v5：记下用户光标位置，命令收尾时还回去
     _set_auto_pos()
+    # v1.3.0 命令埋点：每条 mwctl 命令 → runlog events（src=mwctl，dur_ms/退出码/参数摘要）
+    _t0 = time.time()
+    _sub = getattr(args, "cmd", None) or "?"
+    _argv_s = " ".join(str(x) for x in argv)[:260]
+    _rc = 0
+    _err = ""
     try:
-        args.fn(args)
+        r = args.fn(args)
+        if isinstance(r, int) and r != 0:
+            _rc = r
+    except SystemExit as e:
+        c = e.code
+        if c is None:
+            _rc = 0
+        elif isinstance(c, int):
+            _rc = c
+        else:
+            _rc = 1
+            _err = str(c)[:300]
+            raise
+    except BaseException as e:
+        if isinstance(e, KeyboardInterrupt):
+            _rc = 130
+        else:
+            _rc = 1
+        _err = "%s: %s" % (type(e).__name__, str(e)[:300])
+        raise
     finally:
         # v5 鼠标礼让：光标还回用户位置；前台窗口还给用户（focus/launch 是用户明确要求切到游戏，不还）
-        restore_user_env(keep_foreground=args.fn in (cmd_focus, cmd_launch))
+        try:
+            restore_user_env(keep_foreground=args.fn in (cmd_focus, cmd_launch))
+        finally:
+            _dur = int((time.time() - _t0) * 1000)
+            _lvl = "info" if _rc == 0 else ("warn" if _rc in (2, 3, 4) else "error")
+            _msg = "mwctl %s %s" % (_sub, ("→ 退出码 %s" % _rc) if _rc else "完成")
+            if _err:
+                _msg += "：" + _err
+            _emit_runlog("mwctl", "cmd", _msg, level=_lvl,
+                         detail={"argv": argv[:20], "rc": _rc, "err": _err or None}, dur_ms=_dur)
+    return _rc
 
 
 if __name__ == "__main__":
