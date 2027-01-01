@@ -1960,3 +1960,45 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 文档：本节 + ㉖⑧ 已知小尾巴⑤修正；README/SKILL 同步；`git commit` + 推送 `origin main`（提交说明含 `MWCE-Setup-1.4.0.exe` 的 SHA256）。
 - 收尾状态：vdesk 已停（session 10 注销）、游戏/mwrc/监视窗无残留进程；`%TEMP%` 临时证据已清理。
 
+
+---
+
+## ㉘ 1.5.0 · 2027-01-01 · 实际使用反馈修复轮（UI 卡死红线 + 13 项痛点/增强）
+
+> 来源：另一对话在《冰封末日》开发中实际使用 MWCE 1.4.0 的反馈。**本轮只做了代码修改 + 离线单测（31 项 OK）**；下表标「待真机」的项目尚未在游戏里实测，下次实机时优先复核。
+
+### P0（已处理，文档红线）
+- **UI 编辑器顶栏「脚本」按钮一点就卡死**：拉起 VisualCode → minigameapp 未响应、mwrc 断开。已在 `SKILL.md` 顶部/§2/§F/§I.7/§6 红线用 ⛔ 写死「不要点，界面脚本只走 `ui-script get/save` CLI」。没有去改游戏 UI 入口本身（风险高）→ 待后续确认是否能从编辑器侧禁用。
+
+### P1（已实现，待真机复核）
+1. **`ui setcomp --property autoSizeType --value N`**：MCP `ui_set` 不认该属性 → 改走 global Lua `node:SetAutoSizeType(N)`（`UI_ANCHOR_LUA` 模板）；同时支持 `--property textAlign --value '[h,v]'` 调 `node:SetTextAlign(h,v)`；返回 `applied` + `readback`（`_hasAutoSizeType`/对齐等）。其他属性报错时给出 `ui raw-lua` 提示。
+2. **`ui get` 警告**：`_hasAutoSizeType:false` 时返回 `warnings[]`（说明对齐可能贴左上角 + 给修复命令）。
+3. **短节点 ID 通用**：`ui get/set/setcomp/move/del-node/dup/anchor/style/raw-lua` 的 node/parent/to 参数统一经 `_resolve_ui_node_id`：读 `get_ui_tree` 把 `_12`（或 `12`）补成完整 `<uiid>_12`；完整 ID 直接跳过树查询；找不到/歧义给明确错误。（`img-import --node` 尚未接短 ID）
+4. **`modgen run --fresh-ui`**：进试玩后、`--open-ui`/`--send-chat` 之前，对该世界所有 UI 工程调 `Player:HideUIView(u, uiid)`（`hide_all_ui_views`），清掉「试玩自动恢复上次打开的 UI」。结果写 `fresh_ui{ok,uiids,detail}`。
+5. **`mwctl ensure-play`**：自动 focus → 关闭可关闭覆盖层（`pause`/`debug` 用 Esc、`confirm` 点确认、`menu` 关菜单）→ 最多 `--retries` 轮 `tap("`")` + `post_key` 直到 `captured=True`。退出码 0=成功 / 2=当前不在试玩（editor/world/...） / 3=在试玩但进不了捕获态（提示自定义 UI 残留走 `--fresh-ui`/`ui test-open --close`）。该命令在 `restore_user_env` 里保持游戏前台。
+6. **`world click-block` 遮挡诊断 + 自动站位**：`aim_to_block` 连续 3 轮被同一非目标方块挡住就早停，返回 `blocked_by{coords,block_id}`、`error` 明确写「被方块 <id> 遮挡在坐标 [...]，到不了目标 [...]」；`world aim` / `click-block` 新增 `--move-to X Y Z` / `--stand-offset DX DY DZ`（用 UGC `Actor:SetPosition` 先换站位）；新增 `world stand X Y Z` 单独传送（走 11460 MCP 分支，不是 minidive）。`click-block` 顶层也带 `blocked_by`。
+7. **截图/日志旧帧**：`mwctl snap` 截前 `ensure_foreground()`；结果新增 `window_foreground`、`frame_age_ms`、`captured_at`（`--json` 与普通输出都带）；`mwctl logs` 调 modgen 前也先 focus 唤醒（避免失焦暂停/日志不刷新）。
+8. **`run --expect` 语义拆分**：结果新增 `deployed` / `deployment_stage` / `phase` / `error_kind`；`expect_missing` 的 message 改为「组件已部署并进入试玩，但 --expect 期望的子串没有出现在该组件的 print 日志里（注意：Chat:SendSystemMsg 聊天栏消息不会进调试日志）」；`_modgen_summary` 明确显示「已部署并进入试玩，但 --expect 断言失败」。
+9. **`ui add` 百分比默认值**：数值型 `x/y/width/height` 且没显式写对应 `*IsPer` 时，自动补 `posXIsPer/posYIsPer/widthIsPer/heightIsPer=false`（递归 children）；显式 `*IsPer:true` 不覆盖；返回 `auto_percent_flags`。
+
+### 增强项（已实现，待真机复核）
+- **`modgen ui inspect --uiid U`**：遍历树里所有 label，逐个 `ui_node get`，汇总 `labels[]`（hasAutoSizeType/autoSizeType/horizontalAlign/verticalAlign/outlineSize）+ `issues[]`（`autoSizeType_disabled` 带 fix 命令）。
+- **`modgen ui style --uiid U --node N [--auto-size] [--align-h] [--align-v] [--font-size] [--outline-size] [--save]`**：autoSize/对齐走 Lua setter，fontSize/outlineSize 走 ui_set，失败写入 `component_errors`。
+- **`modgen ui raw-lua --uiid U --node N (--code|--file) [--save]`**：自动 `ResolveModelFresh` + `FindNode`，snippet 里可直接用 `model`/`node`/`R`，返回 `OK\t<ret>` 或 `ERR\t...`。
+- **`modgen logs --wait-new / --follow [--interval] [--timeout]`**：先记当前匹配日志签名基线，轮询 `read_debug_log` 只返回新条目；`--wait-new` 超时 `ok:false`/退出码 1；`mwctl logs` 已透传。
+- **`modgen state` 区分界面脚本**：每个组件加 `role`（`world_script`/`trigger`/`ui_script`/`unattached_script`），顶层加 `world_component_count` / `ui_script_count` / `ui_scripts` / `component_notes`（说明 attached=false 的 script 是 ScriptDev 界面脚本，正常）。
+- **未做**：`modgen play` 组合冒烟命令（进入试玩→隐藏 UI→切准星→走站位→点方块→断言日志→截图）暂未封装，本轮先把组成它的单步命令补齐；`ui inspect` 目前只用 MCP 树+逐节点 get，若 label 数量很大可后续改单次 Lua。
+
+### 验证记录
+- `python -m py_compile modgen\modgen.py scripts\mwctl.py` → OK。
+- `python -m unittest discover -s tests -v` → **Ran 31 tests in 0.835s OK**（原 24 + 新增 `tests\test_feedback_15.py` 7 项：短节点 ID 解析、add 百分比修正、attrs 兼容+autoSizeType warning、日志新增判定、expect_missing 文案、--move-to/--stand-offset 解析、summary 已部署断言失败）。
+- 用安装版 venv Python 核对 `modgen ui/world/logs/run --help` 新子命令/参数均能正常解析；`mwctl.py ensure-play --help` 正常。
+- **待真机**：autoSizeType/textAlign Lua 写法（依赖 1.4.0 已证实的 `UIEditorNodeData` metatable 方法）、短节点 ID 树匹配（依赖 `get_ui_tree` 的 id 格式为 `<uiid>_<n>`）、fresh-ui HideUIView、ensure-play 的覆盖层关闭顺序、click-block blocked_by 早停、world stand、logs wait-new、snap 新字段。
+
+### 1.5.0 收尾（2027-01-01）
+- 版本号：`installer\build.ps1` 默认 `-Version 1.5.0`、`installer\mwce.iss` `MyAppVersion "1.5.0"`、`tools\runlog.py` `MWCE_VER="1.5.0"`、`tools\vdesk_viewer.ps1` 标题 v1.5.0、`SKILL.md` v1.5、`README.md` v1.5.0。
+- 构建：`installer\build.ps1 -Version 1.5.0` → `dist\MWCE-Setup-1.5.0.exe`（3.07 MB；SHA256 记在该次 git 提交说明里，避免文档自指）。
+- 首次静默覆盖安装时旧 `mwrc`（PID 2984，运行中）锁住 `.venv\Scripts\mwrc.exe` → pip 报 WinError 32、`venv 依赖验证失败` WARN；停掉旧 mwrc 后重跑 `pip install -e mwrc-main -e miniworld-mcp-main pillow` 成功，清掉残留 `~wrc_console-2.0.1.dist-info`，验证 `import mwrc, mcp, PIL + metadata ok 3.2.0 2.0.1`。
+- 修正 `logs --follow` help 文案为「到 timeout 后统一返回（非流式逐条打印）」后重建安装包并二次静默安装（先确认无 mwrc/game 进程）：exit 0、`venv 依赖验证通过（ok 3.2.0 2.0.1）`；9 个关键文件（SKILL/README/modgen/testmod/mwctl/runlog/vdesk_viewer/NOTES/test_feedback_15）哈希与仓库全部一致；`config.local.json` 保留（脚本提示未勾选空密码回环属既有配置，沿用 `vdesk_blank_password=true`）。
+- 安装后 CLI 冒烟：用安装目录 venv Python 跑 `modgen ui/world/logs/run --help`、`mwctl ensure-play --help`、`mwctl snap --help` 均 exit 0；新子命令/参数都在。`vdesk.py status` 显示无残留会话（vdesk 未启动）。`user_skills\miniworld-ce` 的 SKILL/NOTES/mwctl 已同步为本轮版本。
+

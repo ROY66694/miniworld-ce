@@ -794,11 +794,15 @@ def build_diagnosis(entries, expects, last_timeout):
         if missing:
             return {
                 "phase": "expect_missing",
-                "message": "期望的子串没有出现在日志里",
+                "error_kind": "expect_assertion",
+                "message": ("组件已部署并进入试玩，但 --expect 期望的子串没有出现在该组件的 print 日志里"
+                            "（注意：Chat:SendSystemMsg 聊天栏消息不会进调试日志）"),
                 "missing": missing,
                 "got": [e["message"][:300] for e in entries[:30]],
                 "hints": [
-                    "--expect 比对的是该组件日志 message 的原文（尾部 ,nil 噪声已自动去掉）；注意全角/半角、空格、大小写。",
+                    "--expect 只比对调试日志里该组件日志 message 的原文（尾部 ,nil 噪声已自动去掉）；"
+                    "Chat:SendSystemMsg 只显示在聊天栏，不会出现在 read_debug_log 里 → 断言要用 print() 或 --log-tag。",
+                    "注意全角/半角、空格、大小写。",
                     "建议 print 里带上 displayName 或固定标记（如 print(\"世界组件 BF_MAIN_START_OK\")）："
                     "既方便 --expect，也方便用 read_debug_log(grep=displayName) 单独看某个组件的日志。",
                 ],
@@ -1107,13 +1111,22 @@ def _aim_errors(st, target_center):
 
 
 async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
-                       max_step=160, settle=0.35, dry_run=False):
+                       max_step=160, settle=0.35, dry_run=False, move_to=None):
     """闭环把准星对准方块 (tx,ty,tz)：读 UGC 实况 → 算误差 → mwctl relmove → 读回校正增益，直到
-    Player:GetAimPos == 目标方块坐标。返回结果 dict（ok=True 即准星已命中该方块）。"""
+    Player:GetAimPos == 目标方块坐标。返回结果 dict（ok=True 即准星已命中该方块）。
+    v1.5.0：可传 move_to=(x,y,z) 先 Actor:SetPosition 传送到无遮挡站位；连续 3 轮被同一邻格挡住就早停并报 blocked_by。"""
     target = [int(tx), int(ty), int(tz)]
     tc = (tx + 0.5, ty + 0.5, tz + 0.5)      # 瞄准方块中心
     out = {"ok": False, "hit": False, "mode": "ugc-closed-loop", "target": target,
            "rounds": 0, "history": [], "hint": None}
+    if move_to is not None:
+        okm, detail = await _set_ugc_player_pos(b, move_to)
+        out["move_to"] = {"target": [int(v) for v in move_to[:3]], "ok": bool(okm), "detail": detail}
+        if not okm:
+            out["error"] = "传送到站位 %s 失败: %s" % (list(move_to[:3]), detail)
+            out["hint"] = "确认当前在试玩态（Actor:SetPosition 只在试玩里可用）"
+            return out
+        await asyncio.sleep(0.6)
     st, err = await ugc_aim_state(b)
     if st is None:
         out["error"] = "读 UGC 状态失败: %s" % err
@@ -1124,6 +1137,8 @@ async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
     hist = out["history"]
     max_rounds = max(1, int(rounds or 1))
     max_step = max(8, int(max_step or 160))
+    blocked_streak = 0
+    blocked_last = None
     for rnd in range(1, max_rounds + 1):
         t_yaw, t_pitch, e_yaw, e_pitch, (dx, dy, dz) = _aim_errors(st, tc)
         rec = {"round": rnd, "yaw": round(st["yaw"], 3), "pitch": round(st["pitch"], 3),
@@ -1144,6 +1159,27 @@ async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
             out["hit"] = True
             out["hint"] = None
             return out
+        # v1.5.0：连续被同一邻格挡住 → 早停并给出遮挡物，不再空转 8 轮
+        if st["aim"] is not None and isinstance(st["aim"], (list, tuple)) and len(st["aim"]) >= 3:
+            cur_blocked = tuple(int(v) for v in st["aim"][:3])
+            if cur_blocked == blocked_last:
+                blocked_streak += 1
+            else:
+                blocked_last = cur_blocked
+                blocked_streak = 1
+            if blocked_streak >= 3:
+                rec["result"] = "blocked"
+                hist.append(rec)
+                out["blocked_by"] = {"coords": list(cur_blocked),
+                                     "block_id": st.get("aim_block_id")}
+                out["error"] = ("准星连续 %d 轮被方块 %s 遮挡在坐标 %s，到不了目标 %s"
+                                % (blocked_streak, st.get("aim_block_id") or "?",
+                                   list(cur_blocked), target))
+                out["hint"] = ("先用 `modgen world stand <x> <y> <z>` 或给 aim/click-block 加 "
+                               "--move-to / --stand-offset 换到无遮挡站位（例如目标上方/侧面一格）")
+                return out
+        else:
+            blocked_streak, blocked_last = 0, None
         # 按当前误差换算像素增量（yaw/pitch 正 → 鼠标往右/往下）
         px = int(round(e_yaw / gx))
         py = int(round(e_pitch / gy))
@@ -1210,41 +1246,88 @@ async def aim_to_block(b, tx, ty, tz, *, rounds=8, deg_per_px=0.165, steps=8,
         out["error"] = "没拿到 Player:GetAimPos —— 不在试玩态（编辑器里没有准星命中）"
         out["hint"] = "先在编辑器点「试玩」进游戏（mwctl info 的 state 应为 play）；world aim 只在试玩准星模式可用"
     else:
-        out["error"] = "转了 %d 轮还没命中目标方块（准星现在对着 %s）" % (max_rounds, st["aim"])
-        out["hint"] = ("可能：目标被别的方块挡住 / 超出射线距离 / 增益漂移；"
-                       "看 history 每轮 err→aim；可加大 --rounds 或调小 --max-step")
+        out["blocked_by"] = {"coords": st["aim"], "block_id": st.get("aim_block_id")}
+        out["error"] = ("转了 %d 轮还没命中目标方块（准星现在对着 %s，方块 %s）"
+                        % (max_rounds, st["aim"], st.get("aim_block_id") or "?"))
+        out["hint"] = ("可能：目标被方块 %s 挡住 / 超出射线距离 / 增益漂移；"
+                       "可用 `modgen world stand` 或 --move-to/--stand-offset 换站位，或加大 --rounds/调小 --max-step"
+                       % (st.get("aim_block_id") or "?"))
+    return out
+
+
+def _move_to_from_args(args, target):
+    """v1.5.0：--move-to 直接给站位；--stand-offset 相对目标方块加偏移；都不给返回 None。"""
+    mt = getattr(args, "move_to", None)
+    off = getattr(args, "stand_offset", None)
+    if mt and off:
+        return None, "--move-to 和 --stand-offset 只能给一个"
+    if mt:
+        return [int(v) for v in mt[:3]], None
+    if off:
+        return [int(target[i]) + int(off[i]) for i in range(3)], None
+    return None, None
+
+
+async def cmd_world_stand(b, args):
+    """v1.5.0：`modgen world stand X Y Z`，试玩中把玩家传送到指定站位（UGC Actor:SetPosition）。"""
+    pos = [int(v) for v in args.coords[:3]]
+    ok, detail = await _set_ugc_player_pos(b, pos)
+    out = {"ok": bool(ok), "via": "ugc", "move_to": pos, "detail": detail}
+    if not ok:
+        out["error"] = "传送玩家失败: %s" % detail
+        out["hint"] = "world stand 只在试玩态可用（编辑器里没有 host 玩家实体）"
+        return out
+    await asyncio.sleep(0.4)
+    st, err = await ugc_aim_state(b)
+    if st is not None:
+        out["player"] = [round(v, 3) for v in st.get("pos", [])]
+    elif err:
+        out["state_warning"] = err
     return out
 
 
 async def cmd_world_aim(b, args):
-    """`modgen world aim X Y Z`（v1.2.0）：UGC 实况闭环对准方块。"""
+    """`modgen world aim X Y Z`（v1.2.0）：UGC 实况闭环对准方块；v1.5.0 支持 --move-to/--stand-offset。"""
     tx, ty, tz = args.coords
+    move_to, merr = _move_to_from_args(args, [tx, ty, tz])
+    if merr:
+        return {"ok": False, "error": merr}
     out = await aim_to_block(b, tx, ty, tz,
                              rounds=getattr(args, "rounds", 8),
                              deg_per_px=getattr(args, "deg_per_px", 0.165),
                              steps=getattr(args, "steps", 8),
                              max_step=getattr(args, "max_step", 160),
                              settle=getattr(args, "settle", 0.35),
-                             dry_run=getattr(args, "dry_run", False))
+                             dry_run=getattr(args, "dry_run", False),
+                             move_to=move_to)
     out["via"] = "ugc"
     return out
 
 
 async def cmd_world_click_block(b, args):
-    """`modgen world click-block X Y Z`（v1.2.0）：先对准方块 → 对屏幕中心真点一下 → 可选日志断言。"""
+    """`modgen world click-block X Y Z`（v1.2.0）：先对准方块 → 对屏幕中心真点一下 → 可选日志断言。
+    v1.5.0：支持 --move-to/--stand-offset；瞄准被挡时把 blocked_by 提到顶层并给出明确遮挡信息。"""
     tx, ty, tz = args.coords
     target = [int(tx), int(ty), int(tz)]
     btn = getattr(args, "button", "left") or "left"
     out = {"ok": False, "target": target, "button": btn, "click_design": list(CENTER_DESIGN)}
     if not getattr(args, "no_aim", False):
+        move_to, merr = _move_to_from_args(args, target)
+        if merr:
+            return {"ok": False, "target": target, "error": merr}
         aim = await aim_to_block(b, tx, ty, tz,
                                  rounds=args.rounds, deg_per_px=args.deg_per_px,
                                  steps=args.steps, max_step=args.max_step,
-                                 settle=args.settle, dry_run=getattr(args, "dry_run", False))
+                                 settle=args.settle, dry_run=getattr(args, "dry_run", False),
+                                 move_to=move_to)
         out["aim"] = aim
         if not aim.get("ok"):
             out["stage"] = "aim"
-            out["error"] = "瞄准未命中：%s" % (aim.get("error") or "准星不在目标方块上")
+            if aim.get("blocked_by"):
+                out["blocked_by"] = aim["blocked_by"]
+                out["error"] = "瞄准被挡：%s" % (aim.get("error") or "准星被邻格挡住")
+            else:
+                out["error"] = "瞄准未命中：%s" % (aim.get("error") or "准星不在目标方块上")
             out["hint"] = aim.get("hint")
             return out
         if getattr(args, "dry_run", False):
@@ -1312,13 +1395,49 @@ async def cmd_world_click_block(b, args):
     return out
 
 
+async def hide_all_ui_views(b):
+    """v1.5.0：对当前世界所有 UI 工程调 Player:HideUIView（清掉试玩自动恢复的上次 UI）。"""
+    try:
+        r = await b.call("ui_project", {"action": "list", "include_templates": False})
+    except ToolError as e:
+        return {"ok": False, "error": "ui_project list failed: " + e.message[:200]}
+    ids = []
+    for p in (r.get("projects") or []):
+        pid = p.get("uiid") or p.get("uuid")
+        if pid and str(pid) not in ids:
+            ids.append(str(pid))
+    if not ids:
+        return {"ok": True, "uiids": [], "detail": "no UI projects"}
+    code = (
+        'local P = Player\n'
+        'if not P then return "ERR: Player nil" end\n'
+        'local u = P:GetHostUin()\n'
+        'if u == nil then return "ERR: no host uin" end\n'
+        'local ids = %s\n'
+        'local out = {}\n'
+        'for _, id in ipairs(ids) do\n'
+        '  local ok, ret = pcall(function() return P:HideUIView(u, id) end)\n'
+        '  out[#out + 1] = id .. "=" .. tostring(ok) .. ":" .. tostring(ret)\n'
+        'end\n'
+        'return table.concat(out, " | ")\n'
+    ) % lua_lit(ids)
+    try:
+        res = await b.ugc(code, name="modgen_fresh_ui")
+    except ToolError as e:
+        return {"ok": False, "uiids": ids, "error": e.message[:300]}
+    rv = res.get("returns") if isinstance(res, dict) else None
+    detail = str(rv[0]) if isinstance(rv, list) and rv else (str(rv) if rv else "")
+    return {"ok": "ERR" not in detail, "uiids": ids, "detail": detail[:500]}
+
+
 # --------------------------------------------------------------------------- #
 # do_run: create-or-update → attach → playtest → read logs → diagnose → back
 # --------------------------------------------------------------------------- #
 async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects=None,
                  timeout=20.0, keep_playing=False, force_new=False,
                  release_cursor=True, open_ui=None, send_chat=None, recent_logs=15,
-                 allow_static=False, ignore_other_errors=False, keep_pos=False, log_tags=None):
+                 allow_static=False, ignore_other_errors=False, keep_pos=False, log_tags=None,
+                 fresh_ui=False):
     display_name = display_name or name
     expects = list(expects or [])
     send_chat = list(send_chat or [])
@@ -1329,7 +1448,7 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
             tags.append(t)
     rep = {
         "name": name, "display_name": display_name, "uiid": None, "created": None,
-        "ok": False, "steps": [], "diagnosis": None,
+        "deployed": False, "ok": False, "steps": [], "diagnosis": None,
         "log_messages": [], "errors": [], "duration_s": 0.0,
     }
     t0 = time.time()
@@ -1419,6 +1538,10 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
             rep["steps"].append("attach uiid -> attached=%s saved=%s"
                                 % (rep["attached"], rep["world_saved"]))
 
+        # v1.5.0：组件已建/已更新并尝试挂世界 → 后续任何失败都属于「已部署但运行/断言失败」
+        rep["deployed"] = True
+        rep["deployment_stage"] = "created" if rep.get("created") else "updated"
+
         # 4) 窗口归位（P2-13：窗口被莫名缩小 → 设计坐标全歪）+ 清日志缓存 → 进试玩
         okw, ow = _mwctl("fixwin", quiet=True)
         rep["steps"].append("mwctl fixwin -> %s" % (ow or "skip"))
@@ -1466,6 +1589,11 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
                 rep["steps"].append("keep-pos SetPosition(%s) -> ok=%s %s" % (_saved_pos, okp, detail[:120]))
             else:
                 rep["keep_pos"] = {"pos": None, "restored": False, "error": _pos_err}
+        if fresh_ui:
+            rep["fresh_ui"] = await hide_all_ui_views(b)
+            rep["steps"].append("fresh-ui HideUIView -> ok=%s %s"
+                                % (rep["fresh_ui"].get("ok"),
+                                   (rep["fresh_ui"].get("detail") or rep["fresh_ui"].get("error") or "")[:160]))
         if release_cursor:
             okc, oc = _mwctl("cursor", "release", quiet=True)
             rep["steps"].append("mwctl cursor release -> %s" % (oc or ("ok" if okc else "skip")))
@@ -1516,6 +1644,9 @@ async def do_run(b, code, *, name, display_name=None, owid=DEFAULT_OWID, expects
                 ],
             }
         rep["diagnosis"] = diag
+        rep["phase"] = diag.get("phase") if diag else "passed"
+        if diag and diag.get("error_kind"):
+            rep["error_kind"] = diag.get("error_kind")
         rep["ok"] = diag is None
 
         # 6) 退出试玩 → 编辑器
@@ -1560,7 +1691,23 @@ async def _world_brief(timeout=8.0):
 async def cmd_state(b, args):
     st = await get_state(b)
     comps = await list_components(b)
+    # v1.5.0：区分「挂世界的组件」和「UI 界面脚本（ScriptDev，正常就不挂世界）」
+    ui_scripts = []
+    for c in comps:
+        if c.get("kind") == "script" and not c.get("attached"):
+            c["role"] = "ui_script"
+            ui_scripts.append({"uiid": c.get("uiid"), "display_name": c.get("display_name")})
+        elif c.get("kind") == "trigger":
+            c["role"] = "trigger"
+        elif c.get("attached"):
+            c["role"] = "world_script"
+        else:
+            c["role"] = "unattached_script"
     out = {"state": st, "editor": st == "true", "count": len(comps), "components": comps,
+           "world_component_count": sum(1 for c in comps if c.get("attached")),
+           "ui_script_count": len(ui_scripts), "ui_scripts": ui_scripts,
+           "component_notes": ("attached=false 的 script 组件是 UI 工程界面脚本（ScriptDev，正常不挂世界对象，"
+                               "不是没挂上）；界面脚本读写用 `modgen ui-script get/save`。"),
            "owid": int(getattr(args, "owid", 0) or 0) or None}
     # P2-⑤：带上当前玩家坐标（minidive）。只在「游戏和本命令在同一会话」或 --with-world 时尝试，
     # 免得游戏在 vdesk 子会话时每次 state 都白等一次超时。
@@ -1585,18 +1732,33 @@ async def cmd_state(b, args):
     return out
 
 
-async def cmd_logs(b, args):
-    """P1-3/4：读游戏内真实脚本调试日志（ScriptLog 缓存，read_debug_log）。
-    游戏侧返回的条目组间乱序（脚本条目没有 timestamp，table.sort 当 0 排）、limit 也不是 tail 语义。
-    这里一次拉满 500 组 → flatten_log 按消息里的 [(HH:MM:SS.mmm)] 排序 → 过滤 → 取最后 N 条。"""
-    try:
-        lg = await b.call("read_debug_log", {"limit": 500})
-    except ToolError as e:
-        return {"ok": False, "error": e.message[:400],
-                "hint": "游戏内调试日志没开：先在调试面板打开「全量监控」并触发一次脚本，再读日志。"}
-    total_groups = len(lg.get("entries") or [])
-    flat = flatten_log(lg)
-    total = len(flat)
+def _log_entry_sig(e):
+    return (e.get("ts"), e.get("cmpid"), e.get("cmp_name"), e.get("message"), str(e.get("param")))
+
+
+def _logs_baseline(entries):
+    cnt = {}
+    for e in entries:
+        sig = _log_entry_sig(e)
+        cnt[sig] = cnt.get(sig, 0) + 1
+    return cnt
+
+
+def _new_log_entries(seen, entries):
+    """对比已见签名计数，挑出 entries 里多出来的新条目（纯函数，便于单测）。"""
+    left = dict(seen or {})
+    out = []
+    for e in entries:
+        sig = _log_entry_sig(e)
+        c = left.get(sig, 0)
+        if c > 0:
+            left[sig] = c - 1
+        else:
+            out.append(e)
+    return out
+
+
+def _filter_logs(flat, args):
     comp = getattr(args, "component", None)
     if comp:
         c = str(comp).lower()
@@ -1609,6 +1771,76 @@ async def cmd_logs(b, args):
     if lv:
         need = {"print": 1, "warn": 2, "error": 3}.get(str(lv).lower(), 1)
         flat = [e for e in flat if (e.get("level") or 0) >= need]
+    return flat
+
+
+async def _cmd_logs_watch(b, args):
+    """v1.5.0：--wait-new / --follow。先记下当前匹配日志，轮询 read_debug_log，只返回新出现的条目。"""
+    follow = bool(getattr(args, "follow", False))
+    wait_new = bool(getattr(args, "wait_new", False))
+    interval = max(0.1, float(getattr(args, "interval", 0.5) or 0.5))
+    timeout = float(getattr(args, "timeout", 15.0) or 15.0)
+    t0 = time.time()
+    try:
+        lg = await b.call("read_debug_log", {"limit": 500})
+    except ToolError as e:
+        return {"ok": False, "error": e.message[:400],
+                "hint": "游戏内调试日志没开：先在调试面板打开「全量监控」并触发一次脚本。"}
+    seen = _logs_baseline(_filter_logs(flatten_log(lg), args))
+    collected = []
+    timed_out = False
+    while True:
+        remain = timeout - (time.time() - t0)
+        if remain <= 0:
+            timed_out = True
+            break
+        await asyncio.sleep(min(interval, remain))
+        try:
+            lg = await b.call("read_debug_log", {"limit": 500})
+        except ToolError as e:
+            return {"ok": False, "error": e.message[:400]}
+        filt = _filter_logs(flatten_log(lg), args)
+        new = _new_log_entries(seen, filt)
+        for e in new:
+            sig = _log_entry_sig(e)
+            seen[sig] = seen.get(sig, 0) + 1
+            collected.append(e)
+        if wait_new and not follow and collected:
+            break
+    tail = int(getattr(args, "tail", 50) or 0)
+    shown = collected[-tail:] if tail > 0 else collected
+    out = {
+        "ok": bool(collected) if (wait_new and not follow) else True,
+        "watch": "follow" if follow else "wait-new",
+        "timed_out": timed_out and not collected,
+        "waited": round(time.time() - t0, 2),
+        "new_count": len(collected), "returned": len(shown),
+        "entries": [{"time": e.get("ts"), "level": e.get("level_name"), "cmp_name": e.get("cmp_name"),
+                     "cmpid": e.get("cmpid"), "script_type": e.get("script_type"),
+                     "message": e.get("message"), "param": e.get("param")} for e in shown],
+    }
+    if wait_new and not follow and not collected:
+        out["error"] = "等了 %.1fs 没有出现新的匹配日志" % timeout
+        out["hint"] = "确认游戏在前台未暂停（mwctl focus），或用 --grep/--component 放宽过滤条件。"
+    return out
+
+
+async def cmd_logs(b, args):
+    """P1-3/4：读游戏内真实脚本调试日志（ScriptLog 缓存，read_debug_log）。
+    游戏侧返回的条目组间乱序（脚本条目没有 timestamp，table.sort 当 0 排）、limit 也不是 tail 语义。
+    这里一次拉满 500 组 → flatten_log 按消息里的 [(HH:MM:SS.mmm)] 排序 → 过滤 → 取最后 N 条。
+    v1.5.0：--wait-new / --follow 轮询等待新日志。"""
+    if getattr(args, "wait_new", False) or getattr(args, "follow", False):
+        return await _cmd_logs_watch(b, args)
+    try:
+        lg = await b.call("read_debug_log", {"limit": 500})
+    except ToolError as e:
+        return {"ok": False, "error": e.message[:400],
+                "hint": "游戏内调试日志没开：先在调试面板打开「全量监控」并触发一次脚本，再读日志。"}
+    total_groups = len(lg.get("entries") or [])
+    flat = flatten_log(lg)
+    total = len(flat)
+    flat = _filter_logs(flat, args)
     matched = len(flat)
     tail = int(getattr(args, "tail", 50) or 0)
     shown = flat[-tail:] if tail > 0 else flat
@@ -1662,7 +1894,8 @@ async def cmd_run(b, args):
                        allow_static=getattr(args, "allow_static", False),
                        ignore_other_errors=getattr(args, "ignore_other_errors", False),
                        keep_pos=getattr(args, "keep_pos", False),
-                       log_tags=getattr(args, "log_tag", None))
+                       log_tags=getattr(args, "log_tag", None),
+                       fresh_ui=getattr(args, "fresh_ui", False))
     return rep
 
 
@@ -2338,6 +2571,118 @@ async def _ui_open_tree(b, uiid):
     return None, note
 
 
+# ---- v1.5.0：UI 节点短 ID 解析 / autoSizeType 警告 / add 百分比默认值修正 ----
+def _walk_ui_nodes(node, out=None):
+    """深度遍历 get_ui_tree 的 root dict → 节点列表（纯函数，便于单测）。"""
+    if out is None:
+        out = []
+    if not isinstance(node, dict):
+        return out
+    out.append(node)
+    for c in node.get("children") or []:
+        _walk_ui_nodes(c, out)
+    return out
+
+
+def _find_ui_node_matches(root, wanted):
+    """按完整 id、`_12` 短 ID 或裸 `12` 查节点 → 匹配节点列表。
+    只认 id，不按 name 匹配，避免同名节点误伤。"""
+    w = str(wanted or "").strip()
+    if not w:
+        return []
+    low = w.lstrip("_")
+    matches = []
+    for n in _walk_ui_nodes(root or {}):
+        nid = str(n.get("id") or "")
+        if not nid:
+            continue
+        if nid == w:
+            matches.append(n)
+        elif w.startswith("_"):
+            if nid.endswith(w):
+                matches.append(n)
+        elif low and (nid.endswith("_" + low) or nid == low):
+            matches.append(n)
+    return matches
+
+
+def _ui_attrs_of(r):
+    """兼容 MCP ui_node get / ui_set 的几种返回层级，抠出 attrs dict（纯函数）。"""
+    if not isinstance(r, dict):
+        return {}
+    if isinstance(r.get("attrs"), dict):
+        return r["attrs"]
+    res = r.get("result")
+    if isinstance(res, dict):
+        if isinstance(res.get("attrs"), dict):
+            return res["attrs"]
+        if any(k in res for k in ("_hasAutoSizeType", "uiTypeName", "horizontalAlign", "verticalAlign")):
+            return res
+    if any(k in r for k in ("_hasAutoSizeType", "uiTypeName", "horizontalAlign", "verticalAlign")):
+        return r
+    return {}
+
+
+def _ui_node_warnings(attrs, node_id=None, uiid=None):
+    """预检 label 的「设置成功但不渲染」陷阱：autoSizeType 未启用时对齐可能贴左上角（纯函数）。"""
+    warnings = []
+    if not isinstance(attrs, dict):
+        return warnings
+    has_auto = attrs.get("_hasAutoSizeType")
+    if has_auto is False:
+        cmd = "modgen ui setcomp --uiid %s --node %s --property autoSizeType --value 3" % (
+            uiid or "<uiid>", node_id or "<node>")
+        warnings.append(
+            "该 label 未启用 autoSizeType（_hasAutoSizeType:false）：horizontalAlign/verticalAlign 设置成功但渲染仍可能贴左上角。"
+            "先执行 `%s`，再 ui save。" % cmd)
+    return warnings
+
+
+def _ui_normalize_add_spec(spec, notes=None):
+    """v1.5.0：ui add 的新节点默认 posXIsPer/posYIsPer/widthIsPer/heightIsPer=true。
+    给的是数值 x/y/width/height 且没显式写 *IsPer 时，自动补 *IsPer=false（像素语义）。返回原 spec。"""
+    if notes is None:
+        notes = []
+    if not isinstance(spec, dict):
+        return spec
+    attrs = spec.get("attrs")
+    if isinstance(attrs, dict):
+        pairs = (("x", "posXIsPer"), ("y", "posYIsPer"),
+                 ("width", "widthIsPer"), ("height", "heightIsPer"))
+        for key, flag in pairs:
+            v = attrs.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and flag not in attrs:
+                attrs[flag] = False
+                notes.append("%s=%s → %s=false" % (key, v, flag))
+    for ch in spec.get("children") or []:
+        _ui_normalize_add_spec(ch, notes)
+    return spec
+
+
+def _looks_full_ui_node_id(s):
+    s = str(s or "")
+    return ("-" in s and "_" in s and len(s) > 16)
+
+
+async def _resolve_ui_node_id(b, uiid, node):
+    """把 `_12` 这类短节点 ID 自动补全成 get_ui_tree 里的完整 ID。
+    返回 (full_id|None, error|None)。完整 ID 直接原样返回，不多一次 MCP 调用。"""
+    if node is None or str(node).strip() == "":
+        return node, "缺少节点 ID"
+    s = str(node).strip()
+    if _looks_full_ui_node_id(s):
+        return s, None
+    tree, note = await _ui_open_tree(b, uiid)
+    if not tree:
+        return None, "无法读取 UI 树来解析短节点 ID %r: %s" % (s, note or "get_ui_tree 失败")
+    ms = _find_ui_node_matches(tree.get("root") or {}, s)
+    if len(ms) == 1:
+        return ms[0].get("id"), None
+    if not ms:
+        return None, "UI 树里找不到节点 %r（可先 modgen ui tree --uiid %s 看完整 ID）" % (s, uiid)
+    return None, "节点 %r 匹配到多个 ID: %s（请写完整 ID）" % (s, [n.get("id") for n in ms])
+
+
 # ---- 缺口 2~7 的补全脚本（global-Lua 直调 UIEditorResolver / UIEditorModel，实测见 NOTES ⑰）----
 UI_ANCHOR_LUA = r'''
 local R = require("luascript.ugc.mcp.tools.UIEditorResolver")
@@ -2349,6 +2694,21 @@ local out = {}
 local function try(label, fn) local ok2, err = pcall(fn) out[#out + 1] = label .. "=" .. tostring(ok2) .. (ok2 and "" or (":" .. tostring(err))) end
 %s
 return table.concat(out, " | ")
+'''
+
+# v1.5.0：ui raw-lua 逃生口（自动 ResolveModelFresh + FindNode；snippet 里可直接用 model / node / R）
+UI_RAW_LUA = r'''
+local R = require("luascript.ugc.mcp.tools.UIEditorResolver")
+local ok, model = pcall(R.ResolveModelFresh, %s)
+if not ok or not model then return "ERR\tNO_MODEL\t" .. tostring(model) end
+local node = R.FindNode(model, %s)
+if not node then return "ERR\tNO_NODE" end
+local fn = function()
+%s
+end
+local ok2, ret = pcall(fn)
+if not ok2 then return "ERR\t" .. tostring(ret) end
+return "OK\t" .. tostring(ret)
 '''
 
 UI_OPT_LUA = r'''
@@ -2841,56 +3201,130 @@ async def cmd_ui(b, args):
             return {"ok": False, "error": "ui add 需要 --type（如 label/texture/button）"}
         a = {"action": "add", "uiid": uiid, "ui_type": args.type}
         if args.parent:
-            a["parent_id"] = args.parent
+            pid, perr = await _resolve_ui_node_id(b, uiid, args.parent)
+            if perr:
+                return {"ok": False, "action": "add", "error": perr}
+            a["parent_id"] = pid
         if args.name:
             a["name"] = args.name
+        auto_per_flags = []
         if args.attrs:
             try:
-                a["attrs"] = json.loads(args.attrs)
+                attrs_obj = json.loads(args.attrs)
             except Exception as exc:
                 return {"ok": False, "error": "--attrs 不是合法 JSON: %s" % exc}
+            _ui_normalize_add_spec({"attrs": attrs_obj}, auto_per_flags)
+            a["attrs"] = attrs_obj
         if args.children:
             raw = args.children
             if raw.startswith("@"):
                 raw = read_text(raw[1:])
             try:
-                a["children"] = json.loads(raw)
+                child_obj = json.loads(raw)
             except Exception as exc:
                 return {"ok": False, "error": "--children 不是合法 JSON: %s" % exc}
+            if isinstance(child_obj, list):
+                for ch in child_obj:
+                    _ui_normalize_add_spec(ch, auto_per_flags)
+            else:
+                _ui_normalize_add_spec(child_obj, auto_per_flags)
+            a["children"] = child_obj
         r = await b.call("ui_node", a)
-        return {"ok": True, "action": "add", "result": r}
+        out = {"ok": True, "action": "add", "result": r}
+        if auto_per_flags:
+            out["auto_percent_flags"] = auto_per_flags
+            out["note"] = ("数值型 x/y/width/height 已自动补 *IsPer=false（像素语义）；"
+                           "如本来就要百分比定位，请在 attrs 里显式写 *_IsPer:true。")
+        return out
 
     if act == "set":
         if not args.node or not args.props:
             return {"ok": False, "error": "ui set 需要 --node 与 --props '{...}'"}
+        nid, nerr = await _resolve_ui_node_id(b, uiid, args.node)
+        if nerr:
+            return {"ok": False, "action": "set", "error": nerr}
         try:
             props = json.loads(args.props)
         except Exception as exc:
             return {"ok": False, "error": "--props 不是合法 JSON: %s" % exc}
-        r = await b.call("ui_set", {"target": "node", "uiid": uiid, "node_id": args.node, "props": props})
-        return {"ok": True, "action": "set", "result": r}
+        r = await b.call("ui_set", {"target": "node", "uiid": uiid, "node_id": nid, "props": props})
+        return {"ok": True, "action": "set", "node_id": nid, "result": r}
 
     if act == "setcomp":
         if not args.node or not args.property:
             return {"ok": False, "error": "ui setcomp 需要 --node 与 --property"}
+        nid, nerr = await _resolve_ui_node_id(b, uiid, args.node)
+        if nerr:
+            return {"ok": False, "action": "setcomp", "error": nerr}
         raw = args.value if args.value is not None else ""
         val = raw
         try:
             val = json.loads(raw)
         except Exception:
             pass
-        r = await b.call("ui_set", {"target": "component", "uiid": uiid, "node_id": args.node,
-                                    "property": args.property, "value": val})
-        return {"ok": True, "action": "setcomp", "result": r}
+        prop = str(args.property or "").strip()
+        prop_low = prop.lower()
+        # v1.5.0：autoSizeType / textAlign 走 global-Lua 的 UIEditorNodeData setter
+        # （MCP ui_set 不认这些属性，会报 unsupported property；而 label 不启用 autoSizeType 时对齐不生效）
+        if prop_low in ("autosizetype", "auto_size_type", "autosize"):
+            try:
+                av = int(val)
+            except Exception:
+                return {"ok": False, "action": "setcomp", "error": "autoSizeType 需要整数（如 3）"}
+            snippet = 'try("autoSizeType(%d)", function() node:SetAutoSizeType(%d) end)' % (av, av)
+            txt = await b.lua(UI_ANCHOR_LUA % (lua_str(uiid), lua_str(nid), snippet))
+            attrs = {}
+            try:
+                g = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": nid})
+                attrs = _ui_attrs_of(g)
+            except ToolError:
+                pass
+            return {"ok": isinstance(txt, str) and not txt.startswith("ERR") and "=false" not in txt,
+                    "action": "setcomp", "uiid": uiid, "node_id": nid,
+                    "property": "autoSizeType", "value": av, "applied": txt,
+                    "readback": {k: attrs.get(k) for k in ("_hasAutoSizeType", "autoSizeType",
+                                                           "horizontalAlign", "verticalAlign") if k in attrs},
+                    "note": "改完记得 modgen ui save（若当前在试玩，需重进试玩/重新 OpenUIView 才看得到）。"}
+        if prop_low in ("textalign", "text_align"):
+            vals = val
+            if isinstance(vals, str):
+                vals = [x.strip() for x in vals.replace("，", ",").split(",") if x.strip() != ""]
+            if not isinstance(vals, (list, tuple)) or len(vals) != 2:
+                return {"ok": False, "action": "setcomp",
+                        "error": "textAlign 需要两个整数，如 --value '[1,1]' 或 --value '1,1'"}
+            try:
+                h, v = int(vals[0]), int(vals[1])
+            except Exception:
+                return {"ok": False, "action": "setcomp", "error": "textAlign 两个值都要是整数"}
+            snippet = 'try("textAlign(%d,%d)", function() node:SetTextAlign(%d, %d) end)' % (h, v, h, v)
+            txt = await b.lua(UI_ANCHOR_LUA % (lua_str(uiid), lua_str(nid), snippet))
+            return {"ok": isinstance(txt, str) and not txt.startswith("ERR") and "=false" not in txt,
+                    "action": "setcomp", "uiid": uiid, "node_id": nid,
+                    "property": "textAlign", "value": [h, v], "applied": txt}
+        try:
+            r = await b.call("ui_set", {"target": "component", "uiid": uiid, "node_id": nid,
+                                        "property": prop, "value": val})
+        except ToolError as e:
+            return {"ok": False, "action": "setcomp", "uiid": uiid, "node_id": nid,
+                    "property": prop, "error": e.message[:400],
+                    "hint": "label 对齐不生效先试 --property autoSizeType --value 3；"
+                            "任意 UIEditorNodeData 方法可用 `modgen ui raw-lua` 逃生。"}
+        return {"ok": True, "action": "setcomp", "node_id": nid, "result": r}
 
     if act == "move":
         if not args.node or not args.to:
             return {"ok": False, "error": "ui move 需要 --node 与 --to（新父节点 id）"}
-        a = {"action": "move", "uiid": uiid, "node_id": args.node, "new_parent_id": args.to}
+        nid, nerr = await _resolve_ui_node_id(b, uiid, args.node)
+        if nerr:
+            return {"ok": False, "action": "move", "error": nerr}
+        tid, terr = await _resolve_ui_node_id(b, uiid, args.to)
+        if terr:
+            return {"ok": False, "action": "move", "error": terr}
+        a = {"action": "move", "uiid": uiid, "node_id": nid, "new_parent_id": tid}
         if args.index is not None:
             a["index"] = args.index
         r = await b.call("ui_node", a)
-        return {"ok": True, "action": "move", "result": r}
+        return {"ok": True, "action": "move", "node_id": nid, "to": tid, "result": r}
 
     if act == "save":
         r = await b.call("ui_project", {"action": "save", "uiid": uiid})
@@ -2913,21 +3347,38 @@ async def cmd_ui(b, args):
     if act == "get":
         if not args.node:
             return {"ok": False, "error": "ui get 需要 --node"}
-        r = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": args.node})
-        return {"ok": True, "action": "get", "uiid": uiid, "node_id": args.node, "result": r}
+        nid, nerr = await _resolve_ui_node_id(b, uiid, args.node)
+        if nerr:
+            return {"ok": False, "action": "get", "error": nerr}
+        r = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": nid})
+        attrs = _ui_attrs_of(r)
+        warns = _ui_node_warnings(attrs, node_id=nid, uiid=uiid)
+        return {"ok": True, "action": "get", "uiid": uiid, "node_id": nid,
+                "result": r, "warnings": warns}
 
     if act == "del-node":
         if not args.node:
             return {"ok": False, "error": "ui del-node 需要 --node"}
         if not args.confirm:
             return {"ok": False, "error": "ui del-node 需要 --confirm（删节点不可恢复）"}
-        r = await b.call("delete_asset", {"kind": "ui_node", "uiid": uiid, "node_id": args.node, "confirm": True})
-        return {"ok": True, "action": "del-node", "uiid": uiid, "node_id": args.node, "result": r}
+        nid, nerr = await _resolve_ui_node_id(b, uiid, args.node)
+        if nerr:
+            return {"ok": False, "action": "del-node", "error": nerr}
+        r = await b.call("delete_asset", {"kind": "ui_node", "uiid": uiid, "node_id": nid, "confirm": True})
+        return {"ok": True, "action": "del-node", "uiid": uiid, "node_id": nid, "result": r}
 
     if act == "dup":
         if not args.node:
             return {"ok": False, "error": "ui dup 需要 --node"}
-        txt = await b.lua(UI_DUP_LUA % (lua_str(uiid), lua_str(args.node), lua_str(args.node), lua_str(args.to or "")))
+        nid, nerr = await _resolve_ui_node_id(b, uiid, args.node)
+        if nerr:
+            return {"ok": False, "action": "dup", "error": nerr}
+        to_id = ""
+        if args.to:
+            to_id, terr = await _resolve_ui_node_id(b, uiid, args.to)
+            if terr:
+                return {"ok": False, "action": "dup", "error": terr}
+        txt = await b.lua(UI_DUP_LUA % (lua_str(uiid), lua_str(nid), lua_str(nid), lua_str(to_id)))
         if not isinstance(txt, str) or not txt.startswith("OK\t"):
             return {"ok": False, "action": "dup", "error": "复制失败（需工程编辑器开着：先 ui open）", "raw": str(txt)[:500]}
         parts = txt.split("\t")
@@ -2950,12 +3401,15 @@ async def cmd_ui(b, args):
             reopened = r2.get("opened_editor") if r2.get("opened_editor") is not None else r2.get("opened")
         except ToolError as e:
             paste_note = (paste_note + " | reopen: " + e.message[:160]).strip(" |")
-        return {"ok": True, "action": "dup", "uiid": uiid, "source_node": args.node, "new_node_id": new_id,
+        return {"ok": True, "action": "dup", "uiid": uiid, "source_node": nid, "new_node_id": new_id,
                 "renamed": renamed, "saved": saved, "reopened": reopened, "paste_note": paste_note}
 
     if act == "anchor":
         if not args.node:
             return {"ok": False, "error": "ui anchor 需要 --node"}
+        nid, nerr = await _resolve_ui_node_id(b, uiid, args.node)
+        if nerr:
+            return {"ok": False, "action": "anchor", "error": nerr}
         lines = []
         if args.relation_h is not None:
             lines.append('try("relationH(1,%d)", function() node:SetRelation(1, %d) end)' % (args.relation_h, args.relation_h))
@@ -2974,18 +3428,137 @@ async def cmd_ui(b, args):
                 lines.append('try("%s", function() node:%s(%s) end)' % (label, setter, lua_lit(_flag_on(v))))
         if not lines:
             return {"ok": False, "error": "ui anchor 至少给一个：--relation-h/--relation-v/--size-relation/--pivot-x/--pivot-y/--pos-x-per/--pos-y-per/--w-per/--h-per"}
-        txt = await b.lua(UI_ANCHOR_LUA % (lua_str(uiid), lua_str(args.node), "\n".join(lines)))
+        txt = await b.lua(UI_ANCHOR_LUA % (lua_str(uiid), lua_str(nid), "\n".join(lines)))
         # 回读
         attrs = {}
         try:
-            g = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": args.node})
-            attrs = g.get("attrs") or (g.get("result") or {}).get("attrs") or {}
+            g = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": nid})
+            attrs = _ui_attrs_of(g)
         except ToolError:
             pass
         keys = ("relation", "sizeRelation", "pivotX", "pivotY", "posXIsPer", "posYIsPer", "widthIsPer", "heightIsPer")
         return {"ok": isinstance(txt, str) and not txt.startswith("ERR") and "=false" not in txt,
-                "action": "anchor", "uiid": uiid, "node_id": args.node, "applied": txt,
+                "action": "anchor", "uiid": uiid, "node_id": nid, "applied": txt,
                 "readback": {k: attrs.get(k) for k in keys if k in attrs}}
+
+    if act == "inspect":
+        # v1.5.0：批量检查所有 label 的 autoSizeType / 对齐 / outlineSize，提前发现「设置成功但渲染不生效」
+        t, note = await _ui_open_tree(b, uiid)
+        if not t:
+            return {"ok": False, "action": "inspect", "uiid": uiid, "error": note or "get_ui_tree failed"}
+        nodes = _walk_ui_nodes(t.get("root") or {})
+        labels = [n for n in nodes
+                  if str(n.get("uiTypeName") or n.get("uiType") or "").lower() == "label"]
+        rows, issues = [], []
+        for n in labels:
+            nid = n.get("id")
+            attrs = {}
+            try:
+                g = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": nid})
+                attrs = _ui_attrs_of(g)
+            except ToolError as e:
+                issues.append({"node_id": nid, "issue": "get_failed", "message": e.message[:200]})
+                continue
+            has_auto = attrs.get("_hasAutoSizeType", attrs.get("hasAutoSizeType"))
+            row = {
+                "node_id": nid, "name": n.get("name"), "text": n.get("text"),
+                "hasAutoSizeType": has_auto, "autoSizeType": attrs.get("autoSizeType"),
+                "horizontalAlign": attrs.get("horizontalAlign"), "verticalAlign": attrs.get("verticalAlign"),
+                "outlineSize": attrs.get("outlineSize"),
+            }
+            rows.append(row)
+            if has_auto is False:
+                issues.append({
+                    "node_id": nid, "issue": "autoSizeType_disabled",
+                    "message": "label 未启用 autoSizeType，horizontalAlign/verticalAlign 可能不生效（仍贴左上角）",
+                    "fix": "modgen ui setcomp --uiid %s --node %s --property autoSizeType --value 3" % (uiid, nid),
+                })
+        return {"ok": True, "action": "inspect", "uiid": uiid, "nodecount": t.get("nodecount"),
+                "label_count": len(labels), "issues": issues, "labels": rows,
+                "note": note, "hint": "issues 为空 = 所有 label 的 autoSizeType 已启用；outlineSize/对齐值见 labels。"}
+
+    if act == "style":
+        # v1.5.0：常用 FGUI 样式一次改（autoSizeType/对齐走 Lua setter，fontSize/outlineSize 走 ui_set）
+        if not getattr(args, "node", None):
+            return {"ok": False, "action": "style", "error": "ui style 需要 --node"}
+        nid, nerr = await _resolve_ui_node_id(b, uiid, args.node)
+        if nerr:
+            return {"ok": False, "action": "style", "error": nerr}
+        want_auto = getattr(args, "auto_size", None)
+        want_h = getattr(args, "align_h", None)
+        want_v = getattr(args, "align_v", None)
+        want_fs = getattr(args, "font_size", None)
+        want_os = getattr(args, "outline_size", None)
+        if all(v is None for v in (want_auto, want_h, want_v, want_fs, want_os)):
+            return {"ok": False, "action": "style",
+                    "error": "ui style 至少给一个：--auto-size/--align-h/--align-v/--font-size/--outline-size"}
+        attrs = {}
+        try:
+            g = await b.call("ui_node", {"action": "get", "uiid": uiid, "node_id": nid})
+            attrs = _ui_attrs_of(g)
+        except ToolError:
+            pass
+        lua_lines, applied_parts = [], []
+        if want_auto is not None:
+            lua_lines.append('try("autoSizeType(%d)", function() node:SetAutoSizeType(%d) end)' % (int(want_auto), int(want_auto)))
+        if want_h is not None or want_v is not None:
+            hv = int(want_h) if want_h is not None else int(attrs.get("horizontalAlign") or 1)
+            vv = int(want_v) if want_v is not None else int(attrs.get("verticalAlign") or 1)
+            lua_lines.append('try("textAlign(%d,%d)", function() node:SetTextAlign(%d, %d) end)' % (hv, vv, hv, vv))
+        if lua_lines:
+            txt = await b.lua(UI_ANCHOR_LUA % (lua_str(uiid), lua_str(nid), "\n".join(lua_lines)))
+            applied_parts.append(txt)
+        comp_errors = {}
+        for prop, val in (("fontSize", want_fs), ("outlineSize", want_os)):
+            if val is not None:
+                try:
+                    await b.call("ui_set", {"target": "component", "uiid": uiid, "node_id": nid,
+                                            "property": prop, "value": int(val)})
+                    applied_parts.append("%s=%s" % (prop, val))
+                except ToolError as e:
+                    comp_errors[prop] = e.message[:240]
+        saved = None
+        if getattr(args, "save", False):
+            try:
+                r = await b.call("ui_project", {"action": "save", "uiid": uiid})
+                saved = r.get("saved")
+            except ToolError as e:
+                comp_errors["save"] = e.message[:240]
+        bad = any(isinstance(x, str) and x.startswith("ERR") for x in applied_parts) or any(
+            isinstance(x, str) and "=false" in x for x in applied_parts) or bool(comp_errors)
+        out = {"ok": not bad, "action": "style", "uiid": uiid, "node_id": nid,
+               "applied": " | ".join(str(x) for x in applied_parts if x), "saved": saved}
+        if comp_errors:
+            out["component_errors"] = comp_errors
+        if getattr(args, "save", False):
+            out["note"] = "已保存；当前若在试玩中，需重进试玩/重新 OpenUIView 才看得到。"
+        return out
+
+    if act == "raw-lua":
+        # v1.5.0：对 UIEditorNodeData 执行一段 Lua（snippet 内可直接用 model / node / R）
+        if not getattr(args, "node", None):
+            return {"ok": False, "action": "raw-lua", "error": "ui raw-lua 需要 --node"}
+        nid, nerr = await _resolve_ui_node_id(b, uiid, args.node)
+        if nerr:
+            return {"ok": False, "action": "raw-lua", "error": nerr}
+        code = getattr(args, "code", None)
+        if getattr(args, "file", None):
+            try:
+                code = read_text(args.file)
+            except Exception as e:
+                return {"ok": False, "action": "raw-lua", "error": "读 --file 失败: %s" % e}
+        if not code:
+            return {"ok": False, "action": "raw-lua", "error": "ui raw-lua 需要 --code '<lua>' 或 --file <x.lua>"}
+        txt = await b.lua(UI_RAW_LUA % (lua_str(uiid), lua_str(nid), code))
+        ok = isinstance(txt, str) and txt.startswith("OK")
+        out = {"ok": ok, "action": "raw-lua", "uiid": uiid, "node_id": nid, "applied": txt}
+        if ok and getattr(args, "save", False):
+            try:
+                r = await b.call("ui_project", {"action": "save", "uiid": uiid})
+                out["saved"] = r.get("saved")
+            except ToolError as e:
+                out["save_error"] = e.message[:240]
+        return out
 
     if act in ("opt", "getopt"):
         opt_defs = (
@@ -3453,6 +4026,8 @@ def add_run_args(p):
                    help="忽略 Python 静态检查的错误（如 Script:PushCustomEvent 误报时用）")
     p.add_argument("--ignore-other-errors", action="store_true",
                    help="其他脚本组件（如界面脚本）报错时不算本次 run 失败")
+    p.add_argument("--fresh-ui", dest="fresh_ui", action="store_true",
+                   help="进试玩后先对本世界所有 UI 工程调 HideUIView（清掉试玩自动恢复的上次 UI），再执行 --open-ui/--send-chat")
 
 
 def _add_ui_script_parsers(p_parent):
@@ -3490,6 +4065,13 @@ def build_parser():
     lgp.add_argument("--level", default=None, choices=["print", "warn", "error"], help="最低级别（error 只留 error）")
     lgp.add_argument("--tail", type=int, default=50, help="时间排序后取最后 N 条（默认 50；0=全部）")
     lgp.add_argument("--clear", action="store_true", help="读完后清空游戏内调试日志缓存（ScriptLog:ClearRunData）")
+    # v1.5.0：等待新日志（替代人工 Sleep + 反复拉取）
+    lgp.add_argument("--wait-new", dest="wait_new", action="store_true",
+                     help="先记下当前日志，等到出现新的匹配日志再返回（超时返回 ok:false）")
+    lgp.add_argument("--follow", action="store_true",
+                     help="持续轮询收集新出现的匹配日志，--timeout 到后统一返回（非流式逐条打印）")
+    lgp.add_argument("--interval", type=float, default=0.5, help="--wait-new/--follow 轮询间隔秒（默认 0.5）")
+    lgp.add_argument("--timeout", type=float, default=15.0, help="--wait-new/--follow 最长等待秒（默认 15）")
     add_out(lgp)
 
     chp = sub.add_parser("chat", help="1.4.0：往聊天框发一条 mw 指令给测试模组 mwtest，等 [MWTEST] RSP <seq> 并解码返回（一步到位）")
@@ -3642,6 +4224,10 @@ def build_parser():
     wa.add_argument("--max-step", dest="max_step", type=int, default=160, help="单轮 relmove 像素上限（默认 160）")
     wa.add_argument("--settle", type=float, default=0.35, help="每轮 relmove 后等多久再读状态（秒，默认 0.35）")
     wa.add_argument("--dry-run", action="store_true", help="只读实况状态 + 算目标角/第一轮像素，不动鼠标")
+    wa.add_argument("--move-to", dest="move_to", nargs=3, type=int, metavar=("X", "Y", "Z"),
+                    help="v1.5.0：瞄准前先用 Actor:SetPosition 把玩家传送到这个站位（绕开邻格遮挡）")
+    wa.add_argument("--stand-offset", dest="stand_offset", nargs=3, type=int, metavar=("DX", "DY", "DZ"),
+                    help="v1.5.0：传送到 目标方块+偏移 的位置，如 1 1 0")
     # 兼容 1.1 旧参数（接受但忽略：v1.2 起角度/眼位直接从 UGC 读，不用手传）
     wa.add_argument("--eye", type=float, default=None, help=argparse.SUPPRESS)
     wa.add_argument("--cur-yaw", dest="cur_yaw", type=float, default=None, help=argparse.SUPPRESS)
@@ -3663,7 +4249,15 @@ def build_parser():
                      help="点完后要求出现在调试日志里的子串（可多次=都要出现）；点击前会先清空调试日志缓存，避免旧日志误判")
     wcb.add_argument("--no-aim", dest="no_aim", action="store_true", help="不瞄准，直接对屏幕中心点一下")
     wcb.add_argument("--dry-run", action="store_true", help="只瞄准不点击")
+    wcb.add_argument("--move-to", dest="move_to", nargs=3, type=int, metavar=("X", "Y", "Z"),
+                     help="v1.5.0：瞄准前先 Actor:SetPosition 传送玩家到该站位")
+    wcb.add_argument("--stand-offset", dest="stand_offset", nargs=3, type=int, metavar=("DX", "DY", "DZ"),
+                     help="v1.5.0：传送到 目标方块+偏移 的位置，如 1 1 0")
     add_out(wcb)
+
+    wst = ws.add_parser("stand", help="v1.5.0：试玩中用 Actor:SetPosition 把玩家传送到指定站位，配合 aim/click-block 绕开遮挡")
+    wst.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
+    add_out(wst)
 
     wse = ws.add_parser("set", help="设一格方块: x y z id [--data D]（自动备份 journal，可 world restore 还原）")
     wse.add_argument("coords", nargs=3, type=int, metavar=("X", "Y", "Z"))
@@ -3686,7 +4280,7 @@ def build_parser():
     add_out(wr)
 
     # ---- ui: 自定义 UI 工程（CustomUI / UGC 3.0）----
-    ui = sub.add_parser("ui", help="自定义 UI：list/create/tree/add/set/setcomp/move/get/del-node/dup/anchor/opt/save/open/close/delete/templates/types/images")
+    ui = sub.add_parser("ui", help="自定义 UI：list/create/tree/add/set/setcomp/move/get/del-node/dup/anchor/style/raw-lua/inspect/opt/save/open/close/delete/templates/types/images")
     us = ui.add_subparsers(dest="ui_cmd")
 
     ul = us.add_parser("list", help="列出世界里的 UI 工程（uiid/name/nodecount）")
@@ -3782,6 +4376,30 @@ def build_parser():
     uan.add_argument("--h-per", dest="h_per", default=None, help="on/off：高度用百分比")
     add_out(uan)
 
+    # ---- v1.5.0：inspect / style / raw-lua ----
+    uin = us.add_parser("inspect", help="批量检查所有 label 的 autoSizeType/对齐/outlineSize，提前发现「设置成功但不渲染」")
+    uin.add_argument("--uiid", required=True)
+    add_out(uin)
+
+    ust = us.add_parser("style", help="常用 FGUI 样式一次改：autoSizeType / 文本对齐 / fontSize / outlineSize（可 --save）")
+    ust.add_argument("--uiid", required=True)
+    ust.add_argument("--node", required=True)
+    ust.add_argument("--auto-size", dest="auto_size", type=int, default=None, help="autoSizeType：默认 label 对齐生效值常见为 3")
+    ust.add_argument("--align-h", dest="align_h", type=int, choices=[0, 1, 2], default=None, help="0=左 1=中 2=右")
+    ust.add_argument("--align-v", dest="align_v", type=int, choices=[0, 1, 2], default=None, help="0=上 1=中 2=下")
+    ust.add_argument("--font-size", dest="font_size", type=int, default=None)
+    ust.add_argument("--outline-size", dest="outline_size", type=int, default=None)
+    ust.add_argument("--save", action="store_true", help="改完自动 ui_project save")
+    add_out(ust)
+
+    url = us.add_parser("raw-lua", help="逃生口：对单个节点执行一段 Lua（可直接用 model / node / R；可 --save）")
+    url.add_argument("--uiid", required=True)
+    url.add_argument("--node", required=True)
+    url.add_argument("--code", default=None, help="Lua 代码片段（在 node 上执行，如 'node:SetTextAlign(1,1)'）")
+    url.add_argument("--file", default=None, help="从 .lua 文件读代码片段")
+    url.add_argument("--save", action="store_true", help="执行成功（返回 OK）后自动 ui_project save")
+    add_out(url)
+
     uo = us.add_parser("opt", help="工程级开关：openShowMouse/openOtherCloseMe/mask/maskTouch/level（UIEditorModel setter，改完自动 save）")
     uo.add_argument("--uiid", required=True)
     uo.add_argument("--open-show-mouse", dest="open_show_mouse", default=None, help="on/off：打开 UI 时显示鼠标（玩家能点按钮的前提）")
@@ -3857,9 +4475,15 @@ def _modgen_summary(args, out):
     sub = (getattr(args, "mp_cmd", None) or getattr(args, "tex_cmd", None)
            or getattr(args, "bp_cmd", None) or getattr(args, "world_cmd", None)
            or getattr(args, "ui_cmd", None) or "")
+    if (c in ("run", "closed-loop") and out.get("deployed") and not out.get("ok")
+            and (out.get("diagnosis") or {}).get("phase") == "expect_missing"):
+        return ("脚本 %s → 已部署并进入试玩，但 --expect 断言失败（聊天栏消息不会进调试日志）"
+                % os.path.basename(str(getattr(args, "script", "") or "")))
     if out.get("ok") is False or out.get("error"):
         err = out.get("error") or out.get("message") or out.get("raw") or ""
         stage = (" @%s" % out["stage"]) if out.get("stage") else ""
+        if out.get("deployed"):
+            return "已部署但失败%s: %s" % (stage, str(err)[:220])
         return "失败%s: %s" % (stage, str(err)[:220])
 
     if c == "chat":
@@ -3896,6 +4520,14 @@ def _modgen_summary(args, out):
                                               ("（改名 %s）" % out.get("renamed")) if out.get("renamed") else "")
         if sub == "anchor":
             return "UI 锚点 %s → %s" % (getattr(args, "node", ""), str(out.get("applied"))[:140])
+        if sub == "style":
+            return "UI 样式 %s → %s%s" % (getattr(args, "node", ""), str(out.get("applied"))[:120],
+                                           (" saved=%s" % out.get("saved")) if out.get("saved") is not None else "")
+        if sub == "raw-lua":
+            return "UI raw-lua %s → %s" % (getattr(args, "node", ""), str(out.get("applied"))[:140])
+        if sub == "inspect":
+            return "UI 预检 %s：%s 个 label，%s 个问题" % (
+                getattr(args, "uiid", ""), out.get("label_count"), len(out.get("issues") or []))
         if sub == "opt":
             return "UI 工程开关 → %s" % str(out.get("changed") or out.get("applied"))[:140]
         if sub == "getopt":
@@ -3925,10 +4557,16 @@ def _modgen_summary(args, out):
         return "UI %s %s" % (sub, json.dumps(out, ensure_ascii=False)[:120])
 
     if c == "state":
-        return "编辑器=%s · 组件 %s 个" % ("是" if out.get("editor") else "否", out.get("count"))
+        return "编辑器=%s · 组件 %s 个（世界 %s / 界面脚本 %s）" % (
+            "是" if out.get("editor") else "否", out.get("count"),
+            out.get("world_component_count"), out.get("ui_script_count"))
     if c == "list":
         return "组件 %s 个" % out.get("count")
     if c == "logs":
+        if out.get("watch"):
+            return "调试日志 %s：新增 %s 条（等 %.2fs%s）" % (
+                out.get("watch"), out.get("new_count"), out.get("waited") or 0,
+                "，超时" if out.get("timed_out") else "")
         return "调试日志 共%s条 匹配%s 返回%s%s" % (
             out.get("total_messages"), out.get("matched"), out.get("returned"),
             "，已清空缓存" if out.get("cleared") else "")
@@ -4259,7 +4897,7 @@ async def main(argv):
             if not getattr(args, "world_cmd", None):
                 ap.print_help()
                 return 0
-            if args.world_cmd in ("aim", "click-block"):
+            if args.world_cmd in ("aim", "click-block", "stand"):
                 # v1.2.0：aim / click-block 走 11460 的 MCP（exec_lua ugc 读实况 + read_debug_log），不用 minidive
                 async with streamablehttp_client(URL) as (read, write, _):
                     async with ClientSession(read, write) as session:
@@ -4267,6 +4905,8 @@ async def main(argv):
                         b = Bridge(session)
                         if args.world_cmd == "aim":
                             out = await cmd_world_aim(b, args)
+                        elif args.world_cmd == "stand":
+                            out = await cmd_world_stand(b, args)
                         else:
                             out = await cmd_world_click_block(b, args)
             else:

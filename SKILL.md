@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.4 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.5 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.4.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.5.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -69,20 +69,30 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
 
+> **v1.5.0 反馈轮重点（先看）**
+> - **⛔ 绝对不要点 UI 编辑器顶栏「脚本」按钮！** 实测会拉起 VisualCode 导致 `minigameapp` 未响应、`mwrc` 断开，只能强杀重来。界面脚本一律走稳定 CLI：`modgen ui-script get/save`。
+> - UI 短节点 ID（`_12`）现在所有 `ui get/set/setcomp/move/anchor/style/raw-lua` 自动补全；`ui setcomp --property autoSizeType --value 3` 走 Lua setter，`ui get` 会对 `_hasAutoSizeType:false` 给 warning。
+> - 新增 `modgen ui inspect/style/raw-lua`、`modgen world stand`、`world aim/click-block --move-to/--stand-offset`、`modgen logs --wait-new/--follow`、`modgen run --fresh-ui`、`mwctl ensure-play`。
 ```
-state [--with-world] [--owid N]          isEditorMode + 脚本组件列表 + OWID + 玩家坐标（P2-⑤：同会话时自动查 minidive；否则 player=null，加 --with-world 强制试）
+state [--with-world] [--owid N]          isEditorMode + 脚本组件列表 + OWID + 玩家坐标；v1.5.0 额外返回 world_component_count / ui_script_count / ui_scripts，
+                                        并给每个组件标 role（world_script / trigger / ui_script）。attached=false 的 script 是 UI 界面脚本（ScriptDev，正常）
 list                                    列脚本组件（uiid / displayName / runEnv / sourceType / attached / scope）
 logs [--grep S] [--component X] [--tail 50] [--level print|warn|error] [--clear]
+     [--wait-new] [--follow] [--interval 0.5] [--timeout 15]
                                         读游戏内真实脚本调试日志（read_debug_log）：按消息时间戳排序 + tail 取最后 N 条（P1-3/4）
+                                        v1.5.0：--wait-new 先记下当前日志，等到出现新的匹配日志再返回（超时 ok:false）；--follow 持续收集到 timeout
                                         ⚠ 触发器组的 message 是「输出%1%2」模板，实际值在 param；--grep 同时匹配 message 与 param
 check   --script F                      静态检查：CheckCmpCode（语法 + 必须 return table）+ Python 静态检查（Script:xxx 静默陷阱等）
 run     --script F --name N [--display-name X] [--expect S ...] [--timeout 20]
         [--keep-playing] [--keep-pos] [--new] [--owid N] [--out FILE]
-        [--open-ui UIID] [--send-chat TEXT ...] [--recent-logs 15] [--no-release-cursor]
+        [--open-ui UIID] [--send-chat TEXT ...] [--recent-logs 15] [--no-release-cursor] [--fresh-ui]
         [--allow-static] [--ignore-other-errors]
                                         建/更新组件 → 挂世界 → 窗口归位 → 试玩 → 释放光标 → (开UI/发聊天) → 读全量日志按组件过滤 → 诊断 → 回编辑器
                                         --keep-pos（P2-①）：点试玩前用 minidive 记玩家坐标，进试玩后 UGC Lua Actor:SetPosition 放回原位
                                         （否则试玩会把玩家重置到出生点；相机朝向不还原）
+                                        --fresh-ui（v1.5.0）：进试玩后先对本世界所有 UI 工程调 HideUIView，清掉「试玩自动恢复上次 UI」再执行 --open-ui/--send-chat
+                                        结果 v1.5.0 起带 deployed / phase / error_kind；--expect 没匹配到但已部署时 diagnosis.phase=expect_missing、
+                                        error_kind=expect_assertion，并明确提示「聊天栏 Chat:SendSystemMsg 不会进调试日志」
 heal    --script F --name N [--expect S ...] [--rounds 3] [--fixer "<cmd>"] [--workdir D]
                                         跑失败 → 写 request_roundN.json → 改脚本 → 重试（自修循环）
 delete  --name N | --uiid ID            卸挂 + OnSaveEditData + 删资源索引
@@ -103,15 +113,20 @@ modpack create --name N --prefab U|名字 [--prefab ...] [--desc S]   → data/u
 modpack show --uuid U | delete --uuid U
 world info                              玩家坐标 + 世界 token
 world aim X Y Z [--rounds 8] [--deg-per-px 0.165] [--steps 8] [--max-step 160] [--settle 0.35] [--dry-run]
+          [--move-to X Y Z | --stand-offset DX DY DZ]
                                         v1.2.0 重写（UGC 实况闭环，需在试玩·准星态）：读 Actor:GetFaceYaw/Pitch + Player:GetRayOriginPos + Player:GetAimPos
                                         → 算目标角 → mwctl relmove → 读回按实测 Δ角/px 更新增益 → 直到 Player:GetAimPos == 目标方块 (X,Y,Z)
                                         输出 {ok,hit,rounds,aim_pos,aim_block_id,player,eye,yaw,pitch,target_yaw,target_pitch,err_*,deg_per_px,history}
+                                        v1.5.0：连续 3 轮被同一邻格挡住提前停，返回 blocked_by{coords,block_id} + 明确遮挡报错；
+                                        --move-to 直接传送到站位，--stand-offset 传送到 目标方块+偏移（如 1 1 0）
                                         编辑器态没有 GetAimPos → 返回 ok:false + hint「先点试玩」；灵敏度随鼠标加速漂 → 所以必须闭环别手算
 world click-block X Y Z [--button left|right] [--rounds 8] [--steps 8] [--max-step 160] [--wait 0.8]
-          [--expect-log SUBSTR ...] [--no-aim] [--dry-run]
+          [--expect-log SUBSTR ...] [--no-aim] [--dry-run] [--move-to X Y Z | --stand-offset DX DY DZ]
                                         v1.2.0 新增：先 world aim 对准 → 对屏幕中心（设计坐标 648,391）`mwctl click --allow-captured` 真点一下
                                         左键=PlayerClickBlock（默认），右键=使用/交互；--expect-log 点击前先清空 read_debug_log 缓存，点完 --wait 秒后断言（可多次=AND）
                                         输出 {ok,aim,clicked,after,matched_logs,missing_logs,logs_tail}；--dry-run 只瞄准不点
+                                        v1.5.0：被邻格挡住时顶层带 blocked_by；支持 --move-to/--stand-offset 自动换站位
+world stand X Y Z                       v1.5.0：试玩中用 Actor:SetPosition 把玩家传送到指定站位（配合 aim/click-block 绕开邻格遮挡，返回 player 复核）
 world get X Y Z [...]                   读若干方块
 world box X0 Y0 Z0 X1 Y1 Z1 [--top 20] [--max 4096] [--chunk-limit 65536]
                                         扫长方体区域 → 方块直方图（P2-④：格数 > --max 自动分块读，不再直接报错；> --chunk-limit 才拒绝并提示缩小）
@@ -124,18 +139,28 @@ ui create --name N [--template dialog_panel|hud_status_panel|shop_panel|evaluati
           [--open-editor] [--keep-open] [--no-bind]      建 UI 工程（默认 bind_to_scene）
 ui tree --uiid U [--json]               节点树（自动 open_editor 兜底）
 ui add --uiid U --type label|texture|button|progressbar|grid|... [--parent P] [--name N] [--attrs JSON] [--children JSON|@file]
-                                        加节点；--children 可一次加整棵子树
-ui set --uiid U --node N --props JSON   改节点 x/y/width/height/alpha/visible…
-ui setcomp --uiid U --node N --property text|resId|fontSize|color|... --value V     改元件属性
-ui move --uiid U --node N --to PARENT [--index I]    挪节点
+                                        加节点；--children 可一次加整棵子树。v1.5.0：数值型 x/y/width/height 且没显式写 *IsPer 时
+                                        自动补 posXIsPer/posYIsPer/widthIsPer/heightIsPer=false（不再默认百分比）；返回 auto_percent_flags
+ui set --uiid U --node N --props JSON   改节点 x/y/width/height/alpha/visible…（node 支持 _12 短 ID 自动补全）
+ui setcomp --uiid U --node N --property text|resId|fontSize|color|autoSizeType|textAlign|... --value V
+                                        改元件属性；v1.5.0：autoSizeType 走 Lua node:SetAutoSizeType(N)（不再报 unsupported property）；
+                                        textAlign 接受 [h,v] 或 "h,v" 走 node:SetTextAlign(h,v)；其他不支持属性会给 ui raw-lua 逃生提示
+ui move --uiid U --node N --to PARENT [--index I]    挪节点（node/to 支持短 ID）
 ui save|open|close --uiid U             保存 / 打开编辑器 / 关闭（改完必须 save）
 ui delete --uiid U --confirm            删 UI 工程
-ui get --uiid U --node N                 读单节点全量属性（含 relation/sizeRelation/pivotX/posXIsPer…）
+ui get --uiid U --node N                 读单节点全量属性（含 relation/sizeRelation/pivotX/posXIsPer…；支持短 ID）
+                                        v1.5.0：_hasAutoSizeType:false 时返回 warnings[]，提示对齐可能不生效及修复命令
 ui del-node --uiid U --node N --confirm  删单个节点（delete_asset kind=ui_node）
 ui dup --uiid U --node N [--to P] [--name 新名]   复制节点（模型层 PasteNode，自动 save+close+open 重建视图）
 ui anchor --uiid U --node N [--relation-h 1|2|3] [--relation-v 1|2|3] [--size-relation 1|2|3]
           [--pivot-x F --pivot-y F] [--pos-x-per on|off] [--pos-y-per on|off] [--w-per on|off] [--h-per on|off]
-                                          锚点/百分比/轴心（ui_set 不支持这些，必须走这里；改完要 ui save）
+                                          锚点/百分比/轴心（ui_set 不支持这些，必须走这里；改完要 ui save；支持短 ID）
+ui inspect --uiid U                      v1.5.0：批量检查所有 label 的 autoSizeType/对齐/outlineSize → label_count/issues/labels
+                                        issues 含 autoSizeType_disabled + fix 命令，提前发现「设置成功但渲染不生效」
+ui style --uiid U --node N [--auto-size 3] [--align-h 0|1|2] [--align-v 0|1|2] [--font-size N] [--outline-size N] [--save]
+                                        v1.5.0：常用 FGUI 样式一次改（autoSize/对齐走 Lua setter；font/outline 走 ui_set；--save 自动保存）
+ui raw-lua --uiid U --node N (--code 'Lua' | --file x.lua) [--save]
+                                        v1.5.0 逃生口：自动 ResolveModelFresh+FindNode，snippet 里可直接用 model/node/R；返回 OK/ERR 行
 ui opt --uiid U [--open-show-mouse on|off] [--open-other-close-me on|off] [--mask on|off] [--mask-touch on|off] [--level N] [--system-level 0~4]
                                           工程级开关（openShowMouse 默认 false=玩家点不到按钮；level 越大越上层）
                                           返回 before / after / changed / saved；⚠ 正在跑的试玩不会立刻变 → 重进试玩或重新 OpenUIView 才生效
@@ -151,6 +176,7 @@ shot                                    截屏（返回 PNG 路径）
 ```
 
 **退出码**：run / heal / trigger / blueprint / prefab / shot / world / texture / modpack / ui-script → 0=ok；2=`need_fix`（heal 需要外部修复）；1=失败。`state`/`list`/`check` 恒 0。
+**v1.5.0 run 结果口径**：顶层新增 `deployed`（组件已建/已更新并尝试挂世界）、`phase`（passed / expect_missing / runtime / no_output / ...）、`error_kind`；`--expect` 不匹配但组件已部署时退出码仍为 1，但 stdout/summary 明确写「已部署并进入试玩，但 --expect 断言失败（聊天栏消息不会进调试日志）」，不再和「部署失败」混为一谈。
 **会话保护（P0-4 / P2-18 / P0-1 修正）**：只有「游戏在 Console 会话（session 1）里跑 + 本命令也在 session 1」才算会话降级 → stderr 打「会话降级」警告（会抢鼠标/键盘/焦点），结果 JSON 多出 `session` / `vdesk` / `session_warning` 字段；`MWCE_REQUIRE_VDESK=1` 则直接拒绝执行（ok:false，退出码 1）。
 **P0-1 起**：vdesk 开着时，只要**游戏进程在 vdesk 子会话里**（或本进程就在子会话里），`state/list/check/…`（走 11460 MCP 的）都算 `vdesk=true`、不再误报降级；`session` = 真正执行侧会话（走 11460 时 = mwrc 服务进程所在会话；`world` 转发后 = 子会话），`caller_session` 才是本命令进程所在会话。`modgen world …` 仍自动转投子会话（minidive 共享内存按会话隔离）。
 **世界 owid 不再写死**：读 `MWCE_OWID` 环境变量或 `<PKG>\config.local.json` 的 `owid`（见 §0.5）；**没配时 `run / closed-loop / heal / texture / prefab / modpack create` 会直接报错并给出提示**；单次可用 `--owid N` 覆盖。（`state/list/check/delete/attach/cleanup/shot/trigger/blueprint/world/ui` 不吃 owid）
@@ -163,7 +189,7 @@ shot                                    截屏（返回 PNG 路径）
 4. 按 displayName 找已有组件（只认 `attached=true`，不误改 UI 脚本）→ 有则**更新**（`component_code save check=true` → `create_component(uiid, attach_to_world=true)` 重挂）；无则新建（`run_env=only_run`）
 5. `mwctl fixwin` 窗口归位（1296×759）+ `read_debug_log clear=true` 清缓存
 6. fgui 点 `runModel` → 轮询到 `isEditorMode=false`（最多 30s）
-7. 进试玩后：`mwctl cursor release`（`--no-release-cursor` 跳过）→ `--open-ui <uiid>`（exec_lua ugc `Player:OpenUIView`）→ 每条 `--send-chat <text>`（mwctl 真按键 Enter→type→Enter）
+7. 进试玩后：`--fresh-ui` 时先对世界所有 UI 工程调 HideUIView（清掉自动恢复的上次 UI）→ `mwctl cursor release`（`--no-release-cursor` 跳过）→ `--open-ui <uiid>`（exec_lua ugc `Player:OpenUIView`）→ 每条 `--send-chat <text>`（mwctl 真按键 Enter→type→Enter）
 8. 拉**全量** `read_debug_log(limit=500)` → 按「组件 id / 组件 displayName / 消息含 displayName」过滤得到本组件日志；再取全量里的错误（`all_errors` / `other_component_errors`）与最后 N 条（`recent_logs`，`--recent-logs`，默认 15，`total_log_entries`）
 9. 诊断：错误 / `--expect` 全中 / 超时；**其他组件有错而主诊断为空** → `diagnosis.phase="other_component_error"`、`ok=false`（`--ignore-other-errors` 跳过）
 10. 自动回编辑器（`--keep-playing` 跳过）
@@ -176,7 +202,7 @@ shot                                    截屏（返回 PNG 路径）
 | `syntax` | CheckCmpCode 失败。message 形如 `[string "CheckCmpCode"]:2: ')' expected near '<eof>'` 或 `脚本返回值不是表` |
 | `runtime` | 试玩期 Log Error：`line`（1-based 脚本行号）、`message`、`errors[]`、`hints[]` |
 | `no_output` | 超时且没有该组件日志 → 查 OnStart / runEnv / attached；`recent_logs` 看全量最后几条 |
-| `expect_missing` | `missing[]` / `got[]` |
+| `expect_missing` | `missing[]` / `got[]`；v1.5.0 带 `error_kind="expect_assertion"`，明确提示组件已部署但断言失败、`Chat:SendSystemMsg` 不会进调试日志 |
 | `other_component_error` | 本组件没事，但别的脚本组件（如界面脚本）有报错：看 `other_component_errors[].cmp_name/cmpid` 或 `all_errors` |
 | `not_in_editor` / `ui` / `playtest_not_started` | 界面/状态问题 |
 
@@ -246,16 +272,17 @@ python <PKG>\scripts\mwctl.py ask "帮我改一下代码 C:\work\x.lua 看到 MY
 
 ```powershell
 python <PKG>\scripts\mwctl.py info             # 窗口 rect/尺寸/缩放系数 k + 是否标准 1296x759 + captured + 会话行
+python <PKG>\scripts\mwctl.py ensure-play [--timeout 15] [--retries 4]   # v1.5.0：自动 focus → 关 pause/debug/confirm/menu → 循环按 ` 直到 captured=True；退出码 0=成功 / 2=不在试玩 / 3=进不了捕获态
 python <PKG>\scripts\mwctl.py fixwin           # 窗口被缩小/移出屏 → 恢复到 1296x759 并拉回屏内
 python <PKG>\scripts\mwctl.py cursor status    # captured=False/True（捕获态=准星，点击会变视角/攻击，点不到 UI）
 python <PKG>\scripts\mwctl.py cursor release   # 按 ` 切到「光标态」（= 游戏里手动按 ` 键）；仍捕获则退出码 3
 python <PKG>\scripts\mwctl.py click X Y --ensure-cursor   # 捕获态时先自动 release 再点
 python <PKG>\scripts\mwctl.py click X Y --allow-captured  # 确实要在捕获态点（游戏内操作）才加
 python <PKG>\scripts\mwctl.py click X Y --interact        # 捕获态右键交互 = --right --allow-captured（v1.1；左键=攻击/交互，右键=使用/交互）
-python <PKG>\scripts\mwctl.py logs [--grep S] [--component X] [--tail 50] [--level error] [--clear]   # v1.1：真实脚本调试日志（转发 modgen logs）
+python <PKG>\scripts\mwctl.py logs [--grep S] [--component X] [--tail 50] [--level error] [--clear] [--wait-new|--follow] [--interval 0.5] [--timeout 15]   # v1.1 真实脚本日志；v1.5.0 读前自动 focus + 等待新日志
 python <PKG>\scripts\mwctl.py ocr-logs [--expect S] [--timeout 15] [--up 2]                          # v1.1：OCR 读屏上调试面板（旧 logs 的语义改名；--up 过大会自动夹倍率，不再 MemoryError）
 python <PKG>\scripts\mwctl.py ocr-roi X1 Y1 X2 Y2 [--expect 字幕 ...] [--grep S] [--timeout 8] [--poll 0.4] [--up 2] [--json] [--save F]   # v1.2.0：只对固定 ROI（设计坐标 1296x759）OCR + 关键词断言；--expect 可多次=AND，轮询到超时；退出码 0=ok/1=没等到；--json 给脚本解析
-python <PKG>\scripts\mwctl.py snap 标签 [--roi X1 Y1 X2 Y2] [--dir D] [--json]                       # v1.2.0：回归截图 → <PKG>\modgen\logs\snaps\<时间>_<标签>.png（只截固定 ROI 也行）
+python <PKG>\scripts\mwctl.py snap 标签 [--roi X1 Y1 X2 Y2] [--dir D] [--json]                       # v1.2.0：回归截图；v1.5.0 截前自动 focus，--json 带 window_foreground / frame_age_ms / captured_at
 python <PKG>\scripts\mwctl.py state                                                                     # v1.4.0：界面状态含 loading（启动/更新/进世界加载中/白屏过渡），不再误判 main_menu
 ```
 
@@ -314,6 +341,9 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 
 ### F. 自定义 UI（界面工程，`modgen ui`）
 
+> **⛔ P0 红线（v1.5.0 实测）：不要点 UI 编辑器顶栏「脚本」按钮！**
+> 一点会拉起 VisualCode，`minigameapp` 直接未响应、`mwrc` 断开，只能强杀游戏重进世界重新注入。**界面脚本默认且只走 CLI**：`modgen ui-script get/save`（稳定）；`ui-script save` 已带语法检查 + 静态检查。若还没有 ScriptDev 界面脚本组件，先不要用顶栏按钮创建，避免把整个编辑器卡死。
+
 1. 建：`ui create --name my_hud --template hud_status_panel` → 记下 uiid（**空白工程不能直接 add，一定先套模板**）
 2. 看：`ui tree --uiid <U>`（缩进树：类型 / name / id / x y 宽 高 / text / resId）
 3. 改：
@@ -327,6 +357,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
    - ⚠ `HideUIView` 返回 true **不校验 uiid**；核验要看 `shot` 截图或 fgui snapshot 的 DeveloperUIRoot 子树（ref 要写 `{"ref":"2551","path":"groot/0/4"}`）
 6. 删：`ui delete --uiid <U> --confirm`
 7. 进阶（2026-12-26 ⑰ 节，全部实测）：
+   - **v1.5.0 UI 反馈修复**：`ui add` 数值 x/y/width/height 自动关百分比；`ui get/set/setcomp/move/anchor` 全部支持 `_12` 短节点 ID；`ui setcomp --property autoSizeType --value 3` / `textAlign` 走 Lua setter；`ui get` 对 `_hasAutoSizeType:false` 返回 warnings；`ui inspect` 批量预检所有 label；`ui style` 一次改 autoSizeType/对齐/fontSize/outlineSize；`ui raw-lua` 对单节点执行任意 Lua（自动 ResolveModelFresh+FindNode）。**改完都要 `ui save`，试玩里要重进/重新 OpenUIView 才生效。**
    - 锚点/百分比：`ui anchor --uiid <U> --node <N> --relation-h 3 --relation-v 1 --size-relation 2 --pivot-x 0 --pivot-y 0 --w-per on`（relation 水平 1居中/2左/3右；垂直 1居中/2上/3下；sizeRelation 1双向/2宽/3高）→ **改完记得 `ui save`**
    - 复制节点：`ui dup --uiid <U> --node <N> [--to 新父] [--name 新名]`（内部 CopyNodeInfoToPasteboard→PasteNode→save→close→open，返回 new_id；PasteNode 末尾的 pComponentNode 报错是无害的）
    - 删单节点：`ui del-node --uiid <U> --node <N> --confirm`
@@ -378,7 +409,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 4. ⚠ 脚本 print 的日志分组是 `cmp_name=cmpid="system"` → `modgen run` 按组件 id 过滤抓不到；**加 `--log-tag MWTEST`** 让它回退到 system 组按标签匹配（`pick_component_entries`），不加会误报 `no_output`；跨组件日志仍用 `modgen logs --grep`
 5. ⚠ 光标态（`mwctl info` state=`play_cursor` / captured=False）：`Player:GetAimPos` 是 nil、`world aim` 转不动视角、光标态点方块不触发 `PlayerClickBlock` → **`mwctl key esc` 回准星态**（captured=True / state=play），再 aim / click-block
 6. 模组命令：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt]` / `echo <token>`；改完世界状态记得改回（weather 1、moblock off）
-7. **UI 按钮回调**（缺口2 已证实）：要让按钮点击进 Lua，必须用 **官方绑定的界面脚本**——`modgen ui open --uiid <U>` → fgui 点 UI 编辑器顶栏「脚本」（`QuickBtns/n5`）会新建 ScriptDev「界面组件N」并**同时打开 VisualCode 窗口（自动保存模板，会覆盖 MCP 写入）** → 先关 VisualCode（`fgui find name=VisualCodeMainViewAutoGen` → snapshot 找 `closeBtn` → `fgui act op=click`）→ `modgen ui-script save --uiid <U> --script-id c... --file x.lua` 写入 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick)` → `modgen run ... --keep-playing --open-ui <U> --log-tag MWTEST` 应见 `UIBOOT`/`UIREG` → `fgui find text=确认` 拿按钮 ref → `fgui act op=click target={"ref":"..."}` → 日志出 `[MWTEST] EV UIButtonClick ... uielement=<uiid>_4`。MCP `create_component(component_scope="ui")` 建的 ScriptDev **不绑定 UI、打开不运行**
+7. **UI 按钮回调**（缺口2 已证实，但 v1.5.0 起有 P0 红线）：要让按钮点击进 Lua，必须用 **官方绑定的界面脚本**。**⛔ 不要点 UI 编辑器顶栏「脚本」按钮**（会拉起 VisualCode → `minigameapp` 未响应 / `mwrc` 断开，只能强杀重启）。已有 ScriptDev「界面组件N」时直接用 `modgen ui-script get/save --uiid <U> [--script-id c...] --file x.lua` 写入 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick)` → `modgen run ... --keep-playing --fresh-ui --open-ui <U> --log-tag MWTEST` 应见 `UIBOOT`/`UIREG` → `fgui find text=确认` 拿按钮 ref → `fgui act op=click target={"ref":"..."}` → 日志出 `[MWTEST] EV UIButtonClick ... uielement=<uiid>_4`。MCP `create_component(component_scope="ui")` 建的 ScriptDev **不绑定 UI、打开不运行**。若没有官方绑定脚本，应先用其他稳定路径创建/复用，不要点顶栏按钮。
 
 ## 5. AI 干了什么（actlog 操作日志）
 
@@ -398,6 +429,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 - **别删 `%LOCALAPPDATA%\MWCE\logs\rounds`**（运行档案长期保留；用户要清理自己删）
 - **别手工往 `%TEMP%\mwce_vdesk\req` 塞命令**（队列只给 `vdesk.py` 和监视窗用）
 - 别重启 / 杀 `minigameapp.exe`（会要重新注入）
+- **⛔ 别点 UI 编辑器顶栏「脚本」按钮**（v1.5.0 P0 实测）：会拉起 VisualCode 导致 minigameapp 未响应/mwrc 断开；界面脚本只用 `modgen ui-script get/save` CLI
 - 别臆造没验证过的 Lua API
 - UI 工程别直接写盘（`customui\userdefault\<uiid>\project.proj` 是 `\xe7MWE` 魔数的加密私有二进制）→ 一律走 `modgen ui`；试玩回编辑器后 `ui list` 可能少工程、`get_ui_tree` 可能报 C++ exception → `ui tree` 内部会自动 `open_editor` 兜底
 - `--expect` 用纯 ASCII 大写标记
@@ -411,7 +443,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 
 | 文件 | 内容 |
 |---|---|
-| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范）、㉖ 1.3.0（runlog 运行档案、监视窗/接管队列/user_hint、vdesk P0 修复；2027-01-01 Windows 真机清单 1–7 全过 + 真机修 8 处，见 ㉖⑧）、㉗ 1.4.0 候选八项（UGC 全量扫描 21 命名空间、耗时打点、编辑器态 exec_lua、聊天框数字拦截本机没拦、测试模组 mwtest、高空平台/视角通 + UI 回调未证实 + 光标态用 Esc 退出、聊天契约 chat_contract、天气/时间/刷怪锁定 API） |
+| `references/NOTES.md` | **全量实测档案**：CLI、run_env/OnTick/read_debug_log/CheckCmpCode/进出试玩、触发器 VisualCode 逆向、prefab/贴图/模组包/发布链、minidive 世界通道、actlog、⑯ 自定义 UI（工程面/OpenUIView/DeveloperUIRoot/fgui snapshot）、⑰ UI 七缺口（anchor/dup/del-node/opt/模组包/运行期 CustomUI）、⑳ 外部反馈 18 条修复 + vdesk 登录失败(4625)诊断、㉔ 1.1.0、㉕ 1.2.0（ocr-roi/snap、UGC 相机/射线 API 实测、world aim 闭环、click-block、测试规范）、㉖ 1.3.0（runlog 运行档案、监视窗/接管队列/user_hint、vdesk P0 修复；2027-01-01 Windows 真机清单 1–7 全过 + 真机修 8 处，见 ㉖⑧）、㉗ 1.4.0 候选八项（UGC 全量扫描 21 命名空间、耗时打点、编辑器态 exec_lua、聊天框数字拦截本机没拦、测试模组 mwtest、高空平台/视角通 + UI 回调未证实 + 光标态用 Esc 退出、聊天契约 chat_contract、天气/时间/刷怪锁定 API）、㉘ 1.5.0 使用反馈修复（UI 顶栏脚本卡死红线、autoSizeType/短 ID/fresh-ui/ensure-play/click-block 遮挡与站位/日志等待/state 界面脚本等） |
 | `references/lua-api.md` | 迷你世界 Lua 脚本 API 边界 + 最小模板（§8.1 相机/准星、§8.2 1.4.0 天气/刷怪/方块、§8.3 聊天事件与 mwtest 契约） |
 | `references/modgen-pipeline.md` | 六层流水线总览（规格/脚本/触发器/贴图模型/地形建筑/装配发布） |
 | `references/save-generation.md` | 存档/世界 ID/wdesc/云同步/发布 硬事实 |

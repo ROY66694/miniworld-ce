@@ -54,7 +54,7 @@ import os
 import sys
 import time
 
-MWCE_VER = "1.4.0"
+MWCE_VER = "1.5.0"
 _WARN_AFTER = 30.0   # 秒：超过 → warn
 _STUCK_AFTER = 60.0  # 秒：超过 → stuck
 

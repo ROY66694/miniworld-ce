@@ -1742,6 +1742,80 @@ def cmd_focus(args):
     print("已切前台:", ok)
 
 
+def cmd_ensure_play(args):
+    """v1.5.0：自动 focus → 关掉可关闭覆盖层（pause/debug/confirm/menu）→ 循环按 ` 直到 captured=true。
+    退出码：0=成功进入捕获态；2=当前不在试玩阶段（editor/world/...）；3=已聚焦但仍进不了准星捕获态。"""
+    w = need_window()
+    hwnd = w["hwnd"]
+    timeout = float(getattr(args, "timeout", 15.0) or 15.0)
+    max_toggles = max(1, int(getattr(args, "retries", 4) or 4))
+    t0 = time.time()
+    attempts = 0
+
+    def _fg():
+        return user32.GetForegroundWindow() == hwnd
+
+    def _focus_if_needed():
+        if not _fg():
+            ensure_foreground()
+            time.sleep(0.2)
+
+    _focus_if_needed()
+    while time.time() - t0 < timeout:
+        _focus_if_needed()
+        st = state_simple()
+        if st in ("editor", "world", "world_captured"):
+            print("ensure-play: FAIL 当前不在试玩阶段（state=%s）；先在编辑器点「试玩」再跑" % STATE_DESC.get(st, st))
+            sys.exit(2)
+        if st == "menu":
+            _close_menu()
+            time.sleep(0.25)
+            continue
+        if st == "confirm":
+            _click_key("confirm_ok", 0.2)
+            time.sleep(0.25)
+            continue
+        if st in ("pause", "debug"):
+            # 暂停卡片/调试面板：Esc 关掉回到 play_cursor
+            post_key(hwnd, vk_of("esc"), 0.05)
+            time.sleep(0.3)
+            continue
+        if st in ("loading", "main_menu", "unknown"):
+            time.sleep(0.25)
+            continue
+        if st in ("play", "play_cursor"):
+            if is_captured():
+                print("ensure-play: ok state=%s captured=True (%.2fs)" % (state_simple(), time.time() - t0))
+                return
+            if attempts >= max_toggles:
+                break
+            attempts += 1
+            # 先 SendInput tap（正常路径），不行再用 PostMessage（部分捕获态只吃消息）
+            if _fg():
+                tap("`")
+            else:
+                ensure_foreground()
+                post_key(hwnd, vk_of("`"), 0.05)
+            time.sleep(0.25)
+            if not is_captured():
+                post_key(hwnd, vk_of("`"), 0.05)
+                time.sleep(0.25)
+            if is_captured():
+                print("ensure-play: ok state=%s captured=True attempts=%d (%.2fs)"
+                      % (state_simple(), attempts, time.time() - t0))
+                return
+            continue
+        time.sleep(0.2)
+    st = state_simple()
+    if st not in ("play", "play_cursor"):
+        print("ensure-play: FAIL 超时仍不在试玩阶段（state=%s）" % STATE_DESC.get(st, st))
+        sys.exit(2)
+    print("ensure-play: FAIL 已聚焦并清理可关闭覆盖层，但尝试 %d 次 ` 仍未进入准星捕获态（state=%s captured=%s）；"
+          "若有自定义 UI 残留，可先 modgen run --fresh-ui 或用 modgen ui test-open --close --uiid <id>"
+          % (attempts, st, is_captured()))
+    sys.exit(3)
+
+
 def fix_window_to_ref(hwnd=None, w=REF_W, h=REF_H):
     """把游戏窗口恢复成参考尺寸 1296x759（保持左上角；跑到屏幕外就拉回来）。返回 (before, after, moved)。"""
     if hwnd is None:
@@ -2770,9 +2844,18 @@ def _default_snaps_dir():
 
 def cmd_snap(args):
     """v1.2.0 回归截图：按标签在关键节点存一张 PNG（可 --roi 只截一块）。
-    默认目录 <PKG>\\modgen\\logs\\snaps\\<YYYYmmdd_HHMMSS>_<标签>.png；--json 输出 {ok,path,w,h}。"""
+    默认目录 <PKG>\\modgen\\logs\\snaps\\<YYYYmmdd_HHMMSS>_<标签>.png；--json 输出 {ok,path,w,h}。
+    v1.5.0：截前自动 focus 唤醒窗口；结果带 window_foreground / frame_age_ms 便于发现旧帧。"""
     import json as _json
+    ensure_foreground()
+    time.sleep(0.12)
+    _t_cap = time.time()
     img, g, _cap = snapshot()
+    _age_ms = int(round((time.time() - _t_cap) * 1000))
+    try:
+        _fg_now = (user32.GetForegroundWindow() == need_window()["hwnd"])
+    except Exception:
+        _fg_now = False
     px = None
     if getattr(args, "roi", None):
         img, px = _roi_crop_from_snapshot(args.roi, img=img, g=g)
@@ -2787,11 +2870,15 @@ def cmd_snap(args):
         n += 1
         path = os.path.join(d, "%s_%s_%d.png" % (time.strftime("%Y%m%d_%H%M%S"), label, n))
     img.save(path)
-    res = {"ok": True, "path": path, "w": img.width, "h": img.height, "roi": getattr(args, "roi", None) or None, "px_roi": list(px) if px else None}
+    res = {"ok": True, "path": path, "w": img.width, "h": img.height, "roi": getattr(args, "roi", None) or None,
+           "px_roi": list(px) if px else None,
+           "window_foreground": bool(_fg_now), "frame_age_ms": _age_ms,
+           "captured_at": time.strftime("%Y-%m-%d %H:%M:%S")}
     if getattr(args, "json", False):
         print(_json.dumps(res, ensure_ascii=False))
     else:
-        print("saved %s %dx%d" % (path, img.width, img.height))
+        print("saved %s %dx%d (foreground=%s, frame_age=%dms)"
+              % (path, img.width, img.height, _fg_now, _age_ms))
 
 
 def _mwce_root_and_modgen():
@@ -2818,10 +2905,16 @@ def _mwce_python():
 
 def cmd_logs_real(args):
     """P1-2：`mwctl logs` = 真实脚本调试日志（ScriptLog 缓存），转发给 `modgen.py logs`（同一套排序/tail）。
-    旧「OCR 读屏上调试面板」改名为 `ocr-logs`。"""
+    旧「OCR 读屏上调试面板」改名为 `ocr-logs`。
+    v1.5.0：读之前先 focus 唤醒窗口（避免窗口失焦时游戏暂停/日志不刷新），并透传 --wait-new/--follow。"""
     modgen = _mwce_root_and_modgen()
     if not modgen:
         sys.exit("[mwctl] 找不到 modgen.py（mwctl logs 依赖它；或改用 mwctl ocr-logs 读屏上文字）")
+    try:
+        ensure_foreground()
+        time.sleep(0.1)
+    except Exception:
+        pass
     passthru = []
     if getattr(args, "grep", None):
         passthru += ["--grep", args.grep]
@@ -2832,6 +2925,14 @@ def cmd_logs_real(args):
     passthru += ["--tail", str(getattr(args, "tail", 50))]
     if getattr(args, "clear", False):
         passthru += ["--clear"]
+    if getattr(args, "wait_new", False):
+        passthru += ["--wait-new"]
+    if getattr(args, "follow", False):
+        passthru += ["--follow"]
+    if getattr(args, "interval", None) is not None:
+        passthru += ["--interval", str(args.interval)]
+    if getattr(args, "timeout", None) is not None:
+        passthru += ["--timeout", str(args.timeout)]
     cmd = [_mwce_python(), "-X", "utf8", modgen, "logs"] + passthru
     r = subprocess.run(cmd, cwd=os.path.dirname(os.path.dirname(modgen)))
     sys.exit(r.returncode)
@@ -2906,6 +3007,10 @@ def build_parser():
     s.add_argument("--no-wait", action="store_true", help="启动后立即返回（不轮询窗口就绪）")
     s.set_defaults(fn=cmd_launch)
     sub.add_parser("focus", help="把游戏窗口切到前台").set_defaults(fn=cmd_focus)
+    s = sub.add_parser("ensure-play", help="v1.5.0：自动 focus → 关 pause/debug/confirm 等可关闭覆盖层 → 循环按 ` 直到准星捕获态（退出码 0成功/2不在试玩/3进不了捕获态）")
+    s.add_argument("--timeout", type=float, default=15.0, help="最长尝试秒数（默认 15）")
+    s.add_argument("--retries", type=int, default=4, help="最多按 ` 轮数（默认 4，每轮先 tap 再 PostMessage）")
+    s.set_defaults(fn=cmd_ensure_play)
 
     s = sub.add_parser("shot", help="截屏（PrintWindow，遮挡也能截；最小化会自动唤醒截完再最小化）")
     s.add_argument("file", nargs="?", default="shot.png")
@@ -3030,6 +3135,10 @@ def build_parser():
     s.add_argument("--level", default=None, choices=["print", "warn", "error"], help="最低级别（error 只留 error）")
     s.add_argument("--tail", type=int, default=50, help="时间排序后取最后 N 条（默认 50；0=全部）")
     s.add_argument("--clear", action="store_true", help="读完后清空游戏内调试日志缓存")
+    s.add_argument("--wait-new", dest="wait_new", action="store_true", help="v1.5.0：等待新出现的匹配日志再返回（超时退出码 1）")
+    s.add_argument("--follow", action="store_true", help="v1.5.0：持续收集新匹配日志直到 --timeout")
+    s.add_argument("--interval", type=float, default=0.5, help="--wait-new/--follow 轮询间隔秒（默认 0.5）")
+    s.add_argument("--timeout", type=float, default=15.0, help="--wait-new/--follow 最长等待秒（默认 15）")
     s.set_defaults(fn=cmd_logs_real)
 
     s = sub.add_parser("ocr-logs", help="OCR 读调试面板【屏幕上的】日志（旧 logs 的语义；--expect 文本：先轮询等它出现）")
@@ -3253,7 +3362,7 @@ def main(argv=None):
     finally:
         # v5 鼠标礼让：光标还回用户位置；前台窗口还给用户（focus/launch 是用户明确要求切到游戏，不还）
         try:
-            restore_user_env(keep_foreground=args.fn in (cmd_focus, cmd_launch))
+            restore_user_env(keep_foreground=args.fn in (cmd_focus, cmd_launch, cmd_ensure_play))
         finally:
             _dur = int((time.time() - _t0) * 1000)
             _lvl = "info" if _rc == 0 else ("warn" if _rc in (2, 3, 4) else "error")
