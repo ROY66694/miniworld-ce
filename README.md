@@ -1,4 +1,4 @@
-# 迷你造物引擎 MWCE（miniworld-ce）v1.3.0
+# 迷你造物引擎 MWCE（miniworld-ce）v1.4.0
 
 > MiniWorld Creation Engine · GitHub: https://github.com/ROY66694/miniworld-ce · License: MIT
 
@@ -6,7 +6,7 @@
 > **免责声明**：本应用通过**进程注入**（向《迷你世界》游戏进程手动映射加载 mwrc 注入器并执行 Lua 脚本）实现功能，**可能触发游戏反作弊机制并导致封号等账号处罚**。**介意者勿用**；使用本工具即视为你已了解并自行承担全部风险，作者不对任何账号处罚或损失负责。
 
 《迷你世界》PC 1.61（开发 3.0）的 **AI 模组生成工具链** —— 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 道具 prefab / 模组包（.mod）/ 触发器 / 自定义 UI 界面 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（**正式发布由用户在游戏里手工完成**）。
-2026-12-26 打包（2026-12-27 更新：⑳ 外部反馈 18 条修复 + vdesk 诊断 → ㉑ 安装向导 → ㉒ 主界面 1.0.1 → ㉓ 提示词先查 Skill 1.0.2 → ㉔ 1.1.0《冰封末日》反馈全修 → ㉕ 1.2.0 少看图：ocr-roi / snap / world aim 闭环 / click-block / 测试规范 → ㉖ 1.3.0 运行档案 runlog / 虚拟桌面监视窗（能看能点）/ vdesk 队列通道 / P0 修复）。
+2026-12-26 打包（2026-12-27 更新：⑳ 外部反馈 18 条修复 + vdesk 诊断 → ㉑ 安装向导 → ㉒ 主界面 1.0.1 → ㉓ 提示词先查 Skill 1.0.2 → ㉔ 1.1.0《冰封末日》反馈全修 → ㉕ 1.2.0 少看图：ocr-roi / snap / world aim 闭环 / click-block / 测试规范 → ㉖ 1.3.0 运行档案 runlog / 虚拟桌面监视窗（能看能点）/ vdesk 队列通道 / P0 修复 → ㉗ 1.4.0 测试模组 testmod + 聊天联动契约 + `modgen chat` + `run --log-tag` + UI 回调证实 + OCR 修复）。
 
 ---
 
@@ -22,11 +22,11 @@
 |---|---|
 | `SKILL.md` | **给 AI 看的主入口**（frontmatter 的 name/description 用于触发；正文 = 命令速查 + 工作流 + 红线 + 文档索引） |
 | `AGENTS.md` | 给 Codex / 其它 agent 的指针：先读 `SKILL.md` |
-| `modgen/` | `modgen.py` 主 CLI · `actlog.py` 操作日志 · `teximport.py` 贴图导入 · `minidive_link.py` 世界数据通道 · 模板 `hello_template.lua` · `specs/` `logs/` |
-| `tools/` | `lua.py`（exec_lua global）· **`lua_ugc.py`（exec_lua ugc 沙箱：Player/Actor/CustomUI/Backpack）** · `fgs.py`（fgui 界面查）· `fgclick.py`（按路径点）· `mwcall.py`（任意 MCP 工具）· `minidive_*.py` · `actlog_report.py` / `actlog_viewer.ps1/.cmd`（看板）· `mw_*` 解密/反编译研究脚本 · **`vdesk/`（虚拟桌面：child session 开关 + 子会话内 agent，点击不抢用户焦点）** · `child_session/`（子会话 RDP 宿主源码） |
+| `modgen/` | `modgen.py` 主 CLI · `actlog.py` 操作日志 · `teximport.py` 贴图导入 · `minidive_link.py` 世界数据通道 · **`testmod.lua`（1.4.0 测试模组：聊天指令收/回执 + 点击/UI 事件回执 + 造平台/时间/天气/锁刷怪）** · 模板 `hello_template.lua` · `specs/` `logs/` |
+| `tools/` | `lua.py`（exec_lua global）· **`lua_ugc.py`（exec_lua ugc 沙箱：Player/Actor/CustomUI/Backpack）** · **`chat_contract.py`（1.4.0 聊天数字编码/解码 + `[MWTEST]` 日志解析）** · `fgs.py`（fgui 界面查）· `fgclick.py`（按路径点）· `mwcall.py`（任意 MCP 工具）· `minidive_*.py` · `actlog_report.py` / `actlog_viewer.ps1/.cmd`（看板）· `mw_*` 解密/反编译研究脚本 · **`vdesk/`（虚拟桌面：child session 开关 + 子会话内 agent，点击不抢用户焦点）** · `child_session/`（子会话 RDP 宿主源码） |
 | `mwrc/` | `start.ps1` 一键起服务+注入 · `mw.py`/`mw.ps1` 调试 CLI · `README.md` |
 | `inject/` | 注入所需 4 个文件副本（`InjectorAPC.exe` `MwrcLoader_mm.dll` `inject.lua` `mwrc_connect.json`） |
-| `scripts/` | 旧通道：`mwctl.py` `ocr.ps1` `probe_direct.py` `probe_world.py` `examples/` |
+| `scripts/` | 旧通道：`mwctl.py` `ocr.ps1` `ocr_winrt.cs`（PS7/IFEO 重定向时的 WinRT OCR 回退助手） `probe_direct.py` `probe_world.py` `examples/` |
 | `references/` | 文档：`NOTES.md`（~127KB 实测全记录）+ 11 份专题（lua-api / ui-tree / save-generation / pitfalls / mwctl-readme …） |
 | `third_party/` | `mwrc-main/`（mwrc 服务端源码）· `miniworld-mcp-main/`（MCP 插件源码）——**不含 `.venv`** |
 
@@ -37,9 +37,9 @@
 - Python 3.11 ~ 3.13（建 venv 用）
 - 可选：`minidive3.0mcp`（只有 `modgen.py world …` 子命令需要；路径在 `config.local.json` 的 `minidive_root` 或环境变量 `MINIDIVE_ROOT` 里配，见下方「配置」）
 
-## 一键安装（Windows 安装包 `MWCE-Setup-1.3.0.exe`）
+## 一键安装（Windows 安装包 `MWCE-Setup-1.4.0.exe`）
 
-装好环境最省事的方式：拿 `MWCE-Setup-1.3.0.exe`（发行版或仓库 `dist\`；自己从源码打见文末「构建安装包」），双击按向导走。
+装好环境最省事的方式：拿 `MWCE-Setup-1.4.0.exe`（发行版或仓库 `dist\`；自己从源码打见文末「构建安装包」），双击按向导走。
 
 1. **安装目录**：默认 `%LOCALAPPDATA%\Programs\MWCE`（per-user 可写 —— modgen 运行时要在这里写 `config.local.json`、`modgen\logs\`）。需要管理员权限（写 SYSTEM 计划任务、装 Python、改空密码策略要用）。
 2. **迷你世界目录**：向导自动探测（运行中的游戏进程 / 卸载注册表）并预填，可改、可留空（之后在 `config.local.json` 的 `"game_dir"` 改）。
@@ -53,7 +53,7 @@
    - 桌面快捷方式「MWCE」（打开主界面）/ 开机自启日志窗
 7. 安装末尾自动运行 `installer\install_config.ps1`：写 `config.local.json` → 随机生成 mwrc token（替换占位符 `CHANGE_ME_MWRC_TOKEN`）并同步 `inject\mwrc_connect.json` 与 `%USERPROFILE%\mwrc_inject\mwrc_connect.json` → 把 `InjectorAPC.exe / MwrcLoader_mm.dll / inject.lua / mwrc_connect.json` 放进 `%USERPROFILE%\mwrc_inject` → 建 venv 装依赖并验证 → 结果写到 `<安装目录>\install_result.txt` 并弹窗摘要（有 `[WARN]` 也不影响已完成的项，可按提示补）。
 
-静默安装（脚本 / 批量）：`MWCE-Setup-1.3.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<目录>" /TASKS="vdesk,showlog"`。
+静默安装（脚本 / 批量）：`MWCE-Setup-1.4.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<目录>" /TASKS="vdesk,showlog"`。
 
 ### 卸载
 
@@ -161,6 +161,12 @@ $mg = '<PKG>\modgen\modgen.py'
 
 # 跑一个脚本组件（建/更新 → 挂世界 → 试玩 → 读日志 → 诊断 → 回编辑器）
 & $py $mg run --script C:\work\mod.lua --name my_mod --expect MYMOD-OK
+
+# 1.4.0：测试模组（聊天指令通道）——部署 testmod.lua 后发一条 mw 指令并等回复
+& $py $mg run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --log-tag MWTEST
+& $py $mg chat ping                # → mw <seq> ping，返回 pos/hours/daytime/weather 等
+& $py $mg chat sky 5 150           # 造高空平台并传送（数字自动 alpha 编码）
+& $py $mg chat time 23             # 改时间；moblock on/off 锁/恢复刷怪
 
 # 贴图 → 自定义方块 prefab
 & $py $mg texture import --png C:\work\pic128.png
@@ -313,6 +319,19 @@ $mg = '<PKG>\modgen\modgen.py'
 7. **2027-01-01 Windows 真机验收（清单 1–7 全过）顺手修掉 8 处**：① `runlog.close_round` 在 Windows 上删仍打开中的 `current.txt` 被 PermissionError 吞掉 → 句柄外再删；② 监视窗会话字段读 `state.json.session_id`（回退 `agent.json.session`）；③ `vdesk.py _send_queue` 读完 `resp\<id>.txt` 即删；④ 监视窗 `Send-AgentCmd` 同样删 resp；⑤ 监视窗接管联锁加 1.7s 自回声窗口（`OwnEchoUntil`），自己连点不再被自己刚发的命令误判「AI 正在操作」；⑥ agent 进程不在（子会话断连/被杀）→ 监视窗立刻写 `<round>\agent_dead` + emit `[vdesk/agent][warn]`，判定立刻红字「卡住：agent … 不在了」不等 30/60s；⑦ `runlog.py status_info` 读 `agent_dead` 立刻判 stuck（末事件去重）；⑧ `vdesk.py viewer` 用 `CREATE_NO_WINDOW` 拉起，不再挂住调用方 shell。单测 `tests\test_runlog.py` 增至 9 项全过。详见 `references\NOTES.md` ㉖⑧。
 8. 安装包：`dist\MWCE-Setup-1.3.0.exe`（3.03 MB，2027-01-01 含上述修复重建；构建会打印 SHA256，具体值记在该次 git 提交说明里——因为文档本身进包，写进 README 会自指对不上）；已静默覆盖安装到本机，安装后文件与仓库哈希一致、`config.local.json` 保留（`vdesk_blank_password=true` 等），并用新装文件 `restart → status → stop` 冒烟通过（session 6 起来又注销、轮次 closed、current.txt 清除、无残留游戏进程）。
 
+## 2027-01-01 更新（㉗：1.4.0 — 测试模组 + 聊天联动契约 + `modgen chat` + UI 回调证实 + OCR 修复）
+
+1. **测试模组 `modgen\testmod.lua`**（组件名 `mwtest`）：注册 10 个游戏事件（`PlayerClickBlock` / `PlayerUseItem` / `BlockPlaceBy` / `UIButtonClick` / `UIBtnClick` / `UIButtonTouchBegin/End` / `UIButtonLongPress` / `UIGridClick` / `WeatherChanged`），把事件打印成 `[MWTEST] EV …`；同时提供聊天指令：`ping` / `echo` / `sky [size] [height]`（高空造平台并传送）/ `time <h>` / `weather <g> <id>` / `moblock on|off`（全 90 组刷怪权重清零/恢复）/ `tp` 等。部署：`modgen run --script <PKG>\modgen\testmod.lua --name mwtest --keep-playing --log-tag MWTEST`。
+2. **聊天联动契约 `tools\chat_contract.py`**：请求 `mw <seq> <cmd> [args...]`，seq 与数字参数用字母代数字（`0=a…9=j -=k .=l`，规避联机聊天数字拦截）；应答 `[MWTEST] RSP <seq> OK k=~v …` / `ERR <msg>`（`~` 前缀为数字）；`encode/decode/parse` 子命令 + `tests\test_chat_contract.py` 9 项单测。
+3. **`modgen chat <cmd> [args...] [--seq N] [--timeout 8.0] [--dry-run]`**：一条命令完成「编码 → 进聊天框发送（`mwctl send-chat`）→ 轮询日志等 `[MWTEST] RSP <seq>` → 解码」，返回 `ok/seq/chat/send/status/data/raw/error`；真机实测 `ping` / `echo hi` / `time 23` 往返通过。
+4. **`modgen run --log-tag TAG`（可多次）+ `pick_component_entries()`**：脚本 `print` 的日志在 `read_debug_log` 里被归到 `cmpid=system` 组，以前按组件 id 过滤抓不到 → 现在可按日志标签子串匹配；`tests\test_modgen_logfilter.py` 6 项单测。
+5. **1.4.0 八项候选真机验证**（详见 `references\NOTES.md` ㉗）：① UGC 全量扫描 21 命名空间、编辑器态/试玩态逐字节一致、试玩态 2.37 s；② 耗时打点：单条 lua/日志查询百毫秒级，慢在进试玩/切世界（秒~几十秒）；③ 编辑器态 `exec_lua(mode=ugc)` 可跑（`GetAimPos`=nil、`GetGameMode`=4）；④ 单机聊天 6 条（含 `abc123`/`12345`/`一二三`）全部原样抵达，**未复现数字拦截**（联机链路未测）；⑤ 测试模组部署 + 聊天往返通；⑥ 高空平台/视角/`PlayerClickBlock` 回执 ✅、`play_cursor` 态按 `mwctl key esc` 回准星；⑦ 契约种子（工具 + 单测 + 模组三处一致）；⑧ `SetHours` / `SetTimeVanishingSpeed(0)` 冻时间、`SetGroupWeather`（1..6 有效）、`SetWorldCreateMobRule` 权重清零锁刷怪并可恢复。
+6. **UI 回调（缺口2）证实**：官方 UI 编辑器「脚本」按钮自动创建的 ScriptDev（`scope=ui`，绑定 UI 工程）里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, fn)`，用 `fgui act op=click` 点按钮即可触发 → 日志 `[MWTEST] EV UIButtonClick … eventType=UI.Button.NewClick`；注意 MCP 直建 ScriptDev 不绑 UI 不会跑，VisualCode 窗开着会自动保存覆盖 MCP 写入（先关窗再 `ui-script save`）。
+7. **OCR 修复（`scripts\ocr.ps1` + `ocr_winrt.cs` + `mwctl.py`）**：本机 `powershell.exe` 被 IFEO 重定向到 PowerShell 7 时 WinRT 类型字面量报 `Unable to find type [Windows.Storage.StorageFile, …]` → `ocr.ps1` 自动回退：用 .NET Framework 4.x `csc.exe` 把同目录 `ocr_winrt.cs` 现场编译到 `%TEMP%\mwce_ocr\ocr_winrt_<hash>.exe` 再识别（输出格式不变，`-Boxes` 一致）；`mwctl.py` 改用 Windows PowerShell 绝对路径（避免 python subprocess 把 `powershell` 解析到 pwsh 7 报 rc=64）。已用主菜单底片验证 plain 13 行 / `-Boxes` 159 行。
+8. 单测合计 24 项：`tests\test_runlog.py`(9) + `tests\test_chat_contract.py`(9) + `tests\test_modgen_logfilter.py`(6)。版本：`installer\build.ps1` 默认 `-Version 1.4.0`、`installer\mwce.iss` `MyAppVersion "1.4.0"`。
+9. **收尾修复**：① 监视窗小尾巴：输入框/提示标签按窗口宽度重排，接管闲置退出阈值支持 `MWCE_TAKEOVER_IDLE_MIN`（默认 10 分钟，>0；测试可用 0.05 分钟快速验证）；② `mwctl state` 新增 `loading` 状态并标定加载画面（进度条/白屏/「检查配置中」「正在更新」），不再误判 `main_menu`；③ `modgen_test` 测试世界残留清空并保存重载持久化（`modgen state` count=0 / `modgen ui list` total=0）；④ 联机链路聊天数字拦截仍**未验证**（本机单账号无第二客户端/房间；单机含数字原样抵达已验）。
+10. 安装包：`dist\MWCE-Setup-1.4.0.exe`（3.06 MB，2027-01-01 构建；SHA256 记在该次 git 提交说明里——文档进包不能自指）；已静默覆盖安装并核对 10 个关键文件哈希与仓库一致、`config.local.json` 保留，新装文件 `vdesk.py restart → status → stop` 冒烟通过（session 10 起来又注销，之后手动结束仍驻留的监视窗进程）。
+
 ## 已知限制 / 注意
 
 - `modgen.py` 的默认世界 owid **不再写死**：读 `config.local.json` 的 `owid` 或环境变量 `MWCE_OWID`（见「配置」）→ 没配会报错给指引；单次可用 `--owid N` 覆盖
@@ -331,8 +350,8 @@ $mg = '<PKG>\modgen\modgen.py'
 
 ```powershell
 # 依赖 Inno Setup 6（一次）：winget install -e --id JRSoftware.InnoSetup
-powershell -ExecutionPolicy Bypass -File installer\build.ps1                 # → dist\MWCE-Setup-1.3.0.exe
-powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.3.0  # 改版本号
+powershell -ExecutionPolicy Bypass -File installer\build.ps1                 # → dist\MWCE-Setup-1.4.0.exe
+powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.4.0  # 改版本号
 ```
 
 - `installer\build.ps1` 会：把 `installer\*.ps1` 与 `mwce.iss` 统一转 **UTF-8 with BOM**（Windows PowerShell 5.1 读中文需要）→ 用 PS 5.1 语法解析器自检 3 个 ps1 → `robocopy` 把仓库 stage 到 `installer\build\stage`（排除 `.git / dist / installer / build / decrypted / venv / .venv / __pycache__ / logs / node_modules`、`config.local.json / *.pyc / *.log`）→ 安全检查（stage 里出现 `config.local.json` 或 `vdesk_password_dpapi` 密文直接拒绝打包）→ 调 `ISCC.exe` 编译 → 打印大小 + SHA256。
@@ -351,8 +370,8 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.3.0  # �
 MWCE 站在这些项目的肩膀上：
 
 - **mwrc**（https://github.com/ReYueY1ng/mwrc ，MIT，© ReYueY1ng）—— 注入服务端、游戏内客户端脚本 `MWRCClient.lua`（`inject/inject.lua` 即其生成的副本）与上游注入器源码（`lua_injector/`）；`InjectorAPC.exe / MwrcLoader_mm.dll` 是在其 loader 基础上适配腾讯 ACE 的手动映射 + QueueUserAPC 改版。
-- **miniworld-mcp**（同作者 mwrc 插件仓库 mwrc-plugins，MIT）—— 把迷你世界 UGC 3.0 编辑器包装成 41 个 MCP 工具（`exec_lua` / `read_debug_log` / `create_prefab` …），`contract/official_catalog.json` 为从游戏客户端导出的 API 目录；本仓库 `third_party/miniworld-mcp-main` 即其副本。
-- **minidive3.0mcp**（第三方，仓库链接待补）—— 世界存档读写 / 玩家坐标数据通道（`modgen world …` 使用）。
+- **miniworld-mcp**（https://github.com/ReYueY1ng/mwrc-plugins ，同作者 mwrc 插件仓库，MIT）—— 把迷你世界 UGC 3.0 编辑器包装成 41 个 MCP 工具（`exec_lua` / `read_debug_log` / `create_prefab` …），`contract/official_catalog.json` 为从游戏客户端导出的 API 目录；本仓库 `third_party/miniworld-mcp-main` 即其副本。
+- **minidive3.0mcp**（第三方本地发布包，`release-manifest.json` 标 `release_name=minidive3.0mcp / release_version=3.0.0`，无公开仓库链接）—— 世界存档读写 / 玩家坐标数据通道（`modgen world …` 使用）。
 
 其余（modgen / mwctl / vdesk / actlog / 安装器 / 相机准星等 UGC API 真机实测）为本项目自研。
 

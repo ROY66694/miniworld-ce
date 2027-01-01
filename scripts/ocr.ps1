@@ -5,12 +5,65 @@ param([Parameter(Mandatory=$true)][string]$Path, [switch]$Boxes)
 #   -Boxes：带坐标输出，单位=图片像素（左上原点）：
 #     LINE<TAB>x<TAB>y<TAB>w<TAB>h<TAB>行文字      （整行外接框）
 #     WORD<TAB>x<TAB>y<TAB>w<TAB>h<TAB>词文字      （行内每个词/字的外接框）
+#
+# 2027-01-01 修复：本机 powershell.exe 可能被 IFEO 重定向到 PowerShell 7（pwsh-redirect.exe），
+#   PS7 不支持 [类型, 命名空间, ContentType=WindowsRuntime] 这种 WinRT 类型字面量（报 Unable to find type），
+#   此时自动回退到同目录 ocr_winrt.cs：用 .NET Framework 4.x 的 csc.exe 现场编译到 %TEMP%\mwce_ocr\ 再执行（输出格式不变）。
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+
+function Invoke-OcrWinRtFallback {
+  $here = $PSScriptRoot
+  if (-not $here) { $here = Split-Path -Parent $MyInvocation.ScriptName }
+  $src = Join-Path $here "ocr_winrt.cs"
+  if (-not (Test-Path -LiteralPath $src)) {
+    throw "Windows OCR 不可用（当前 PowerShell 不支持 WinRT 类型字面量），且同目录缺少 ocr_winrt.cs"
+  }
+  $fw = Join-Path $env:SystemRoot "Microsoft.NET\Framework64\v4.0.30319"
+  $csc = Join-Path $fw "csc.exe"
+  if (-not (Test-Path -LiteralPath $csc)) {
+    $fw = Join-Path $env:SystemRoot "Microsoft.NET\Framework\v4.0.30319"
+    $csc = Join-Path $fw "csc.exe"
+  }
+  if (-not (Test-Path -LiteralPath $csc)) { throw "Windows OCR 回退失败：找不到 .NET Framework csc.exe" }
+  $wm = Join-Path $env:SystemRoot "System32\WinMetadata"
+  $cache = Join-Path $env:TEMP "mwce_ocr"
+  if (-not (Test-Path -LiteralPath $cache)) { $null = New-Item -ItemType Directory -Force -Path $cache }
+  $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.Substring(0, 12)
+  $exe = Join-Path $cache ("ocr_winrt_" + $hash + ".exe")
+  if (-not (Test-Path -LiteralPath $exe)) {
+    $tmp = $exe + "." + $PID + ".tmp.exe"
+    # 注意：PowerShell 里逗号优先级高于 +，每个 "a" + b 必须各自加括号，否则整组会被拼成一个参数
+    $refs = @(
+      ("/r:" + (Join-Path $fw "System.Runtime.dll")),
+      ("/r:" + (Join-Path $fw "System.Runtime.WindowsRuntime.dll")),
+      ("/r:" + (Join-Path $wm "Windows.Foundation.winmd")),
+      ("/r:" + (Join-Path $wm "Windows.Media.winmd")),
+      ("/r:" + (Join-Path $wm "Windows.Storage.winmd")),
+      ("/r:" + (Join-Path $wm "Windows.Graphics.winmd"))
+    )
+    $cscArgs = @("/nologo", "/utf8output", "/target:exe", ("/out:" + $tmp)) + $refs + @($src)
+    $co = & $csc @cscArgs 2>&1
+    if (-not (Test-Path -LiteralPath $tmp)) { throw ("Windows OCR 回退编译失败：" + ($co -join " / ")) }
+    Move-Item -Force -LiteralPath $tmp -Destination $exe
+  }
+  $exeArgs = @($Path)
+  if ($Boxes) { $exeArgs += "-Boxes" }
+  & $exe @exeArgs
+  exit $LASTEXITCODE
+}
+
+$winrtOk = $false
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
+  $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+  $winrtOk = $true
+} catch {
+  $winrtOk = $false
+}
+if (-not $winrtOk) { Invoke-OcrWinRtFallback }
 
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'

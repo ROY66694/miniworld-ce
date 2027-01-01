@@ -1,4 +1,4 @@
-﻿# vdesk_viewer.ps1 — MWCE 虚拟桌面监视窗（v1.3.0）
+﻿# vdesk_viewer.ps1 — MWCE 虚拟桌面监视窗（v1.4.0）
 #
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -STA -File tools\vdesk_viewer.ps1
 #       （vdesk.py start 成功会自动拉起；也可 vdesk.py viewer 手动开；单实例互斥）
@@ -11,6 +11,7 @@
 #       · 默认只读：不进接管，画面区域完全不发命令
 #       · AI 正在操作（live.json busy=1 或 last_op <1.5s）时接管输入会被拦截并提示
 #       · 窗口失焦 / 10 分钟无操作 / 按 Esc → 自动退出接管
+#         （无操作超时可用环境变量 MWCE_TAKEOVER_IDLE_MIN 改，单位分钟，默认 10；测试时可设 0.05）
 # 「已手动处理」：把文本框内容写 runlog user_hint（events src=user cat=hint + %TEMP%\mwce_vdesk\user_hint.txt）
 #       → AI 的 runlog status / 等待循环能读到
 # 每 5s 写一次 runlog heartbeat（只证明监视窗活着，不掩盖卡点判定）
@@ -28,6 +29,11 @@ $script:RunlogPy = Join-Path $script:Root 'tools\runlog.py'
 $script:RlRoot = if ($env:MWCE_RUNLOG_ROOT) { $env:MWCE_RUNLOG_ROOT } else { Join-Path $env:LOCALAPPDATA 'MWCE\logs\rounds' }
 $script:LiveOn = Join-Path $script:Base 'live.on'
 $script:HintFile = Join-Path $script:Base 'user_hint.txt'
+# 接管无操作自动退出阈值（分钟）：默认 10；测试可用 MWCE_TAKEOVER_IDLE_MIN=0.05 缩短验证
+$script:TakeoverIdleMin = 10.0
+if ($env:MWCE_TAKEOVER_IDLE_MIN) {
+    try { $v = [double]$env:MWCE_TAKEOVER_IDLE_MIN; if ($v -gt 0) { $script:TakeoverIdleMin = $v } } catch { }
+}
 
 # ---- 单实例互斥 ----
 $script:Mutex = New-Object System.Threading.Mutex($false, 'Local\MWCE_vdesk_viewer')
@@ -200,7 +206,7 @@ $script:FontSmall = New-Object Drawing.Font('Microsoft YaHei', 8.25)
 $script:FontMono = New-Object Drawing.Font('Consolas', 9)
 
 $form = New-Object Windows.Forms.Form
-$form.Text = 'MWCE 虚拟桌面监视窗 v1.3.0'
+$form.Text = 'MWCE 虚拟桌面监视窗 v1.4.0'
 $form.Size = New-Object Drawing.Size(1000, 830)
 $form.MinimumSize = New-Object Drawing.Size(780, 620)
 $form.StartPosition = 'CenterScreen'
@@ -273,6 +279,7 @@ $tbl.Controls.Add($script:Pic, 0, 2)
 
 # --- 行 3：按钮 + 手动提示 ---
 $pnlBottom = New-Object Windows.Forms.Panel
+$script:PnlBottom = $pnlBottom
 $pnlBottom.Dock = 'Fill'
 $pnlBottom.BackColor = $cPanel
 $pnlBottom.Margin = New-Object Windows.Forms.Padding(0)
@@ -303,8 +310,9 @@ $pnlBottom.Controls.Add($script:BtnReplay)
 
 $script:TxtHint = New-Object Windows.Forms.TextBox
 $script:TxtHint.Location = New-Object Drawing.Point(8, 46)
-$script:TxtHint.Size = New-Object Drawing.Size(960, 26)
-$script:TxtHint.Anchor = [Windows.Forms.AnchorStyles]::Top -bor [Windows.Forms.AnchorStyles]::Left -bor [Windows.Forms.AnchorStyles]::Right
+$script:TxtHint.Size = New-Object Drawing.Size(920, 26)
+# 注意：这里不用 Anchor Left|Right —— 初始布局时 Panel 宽度还没定，WinForms 会按错误基准反复拉宽（真机撑到 1744px）；
+# 改由 Panel.Resize 事件显式设置宽度（见下方 Set-HintLayout）
 $script:TxtHint.BackColor = [Drawing.Color]::FromArgb(18, 20, 24)
 $script:TxtHint.ForeColor = $cFg
 $script:TxtHint.BorderStyle = [Windows.Forms.BorderStyle]::FixedSingle
@@ -315,11 +323,21 @@ $pnlBottom.Controls.Add($script:TxtHint)
 $script:LblHintInfo = New-Lbl 'user_hint: （空）—— 在文本框写一句「你手动做了什么」，再点「已手动处理」，AI 的 status 能读到' $script:FontSmall $cDim
 $script:LblHintInfo.Dock = [Windows.Forms.DockStyle]::None
 $script:LblHintInfo.Location = New-Object Drawing.Point(8, 76)
-$script:LblHintInfo.Size = New-Object Drawing.Size(960, 20)
-$script:LblHintInfo.Anchor = [Windows.Forms.AnchorStyles]::Top -bor [Windows.Forms.AnchorStyles]::Left -bor [Windows.Forms.AnchorStyles]::Right
+$script:LblHintInfo.Size = New-Object Drawing.Size(920, 20)
 $script:LblHintInfo.Margin = New-Object Windows.Forms.Padding(0)
 $script:LblHintInfo.Padding = New-Object Windows.Forms.Padding(2, 0, 0, 0)
 $pnlBottom.Controls.Add($script:LblHintInfo)
+function Set-HintLayout {
+    try {
+        $w = $script:PnlBottom.ClientSize.Width
+        if ($w -lt 160) { $w = 160 }
+        $script:TxtHint.Location = New-Object Drawing.Point(8, 46)
+        $script:TxtHint.Size = New-Object Drawing.Size(($w - 16), 26)
+        $script:LblHintInfo.Location = New-Object Drawing.Point(8, 76)
+        $script:LblHintInfo.Size = New-Object Drawing.Size(($w - 16), 20)
+    } catch { }
+}
+$pnlBottom.Add_Resize({ Set-HintLayout })
 $tbl.Controls.Add($pnlBottom, 0, 3)
 
 # --- 行 4：最近事件 ---
@@ -786,6 +804,7 @@ $script:BtnReplay.Add_Click({ Do-Replay })
 
 $form.Add_Shown({
     Touch-LiveOn
+    Set-HintLayout
     Update-Frame
     Update-Status
     Update-HintLabel
@@ -809,8 +828,8 @@ $script:TmrStatus.Add_Tick({
     try { Update-Status } catch { }
     try { Touch-LiveOn } catch { }
     try {
-        if ($script:Takeover -and ([DateTime]::UtcNow - $script:LastInputUtc).TotalMinutes -ge 10.0) {
-            Exit-Takeover '10 分钟无操作'
+        if ($script:Takeover -and ([DateTime]::UtcNow - $script:LastInputUtc).TotalMinutes -ge $script:TakeoverIdleMin) {
+            Exit-Takeover ("{0:0.##} 分钟无操作" -f $script:TakeoverIdleMin)
         }
     } catch { }
     # 已手动处理按钮 2.5s 后复位

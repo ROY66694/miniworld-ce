@@ -91,6 +91,12 @@ GAME_TITLE = "迷你世界"
 GAME_CLASS = "WinPlayer"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OCR_PS1 = os.path.join(BASE_DIR, "ocr.ps1")   # Windows OCR 辅助脚本（与本文件同目录）
+# 不能直接写 "powershell"：本机 python subprocess 走 CreateProcess 搜索时可能解析到 pwsh 7（参数集不同，rc=64）。
+# 固定用 Windows PowerShell 的绝对路径；若被 IFEO 重定向到 PS7，ocr.ps1 内部会自动回退到 ocr_winrt.cs。
+_PS_EXE = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                       "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+if not os.path.isfile(_PS_EXE):
+    _PS_EXE = "powershell.exe"
 
 
 def _load_local_config():
@@ -461,6 +467,7 @@ STATE_DESC = {
     "confirm": "导入覆盖确认框（脚本编辑器）",
     "debug": "调试面板（试玩中）",
     "main_menu": "主菜单/大厅（未进世界）",
+    "loading": "加载画面（启动/更新/进世界加载中）",
     "pause": "暂停卡片（试玩中）",
     "menu": "开发者菜单（世界编辑视图·右侧面板）",
     "editor": "脚本编辑器",
@@ -474,6 +481,7 @@ STATE_ALIASES = {
     "confirm": {"confirm"}, "确认": {"confirm"}, "确认框": {"confirm"},
     "debug": {"debug"}, "调试": {"debug"}, "调试面板": {"debug"},
     "main_menu": {"main_menu"}, "主菜单": {"main_menu"}, "主界面": {"main_menu"}, "大厅": {"main_menu"},
+    "loading": {"loading"}, "加载": {"loading"}, "加载中": {"loading"}, "加载画面": {"loading"}, "载入": {"loading"},
     "pause": {"pause"}, "暂停": {"pause"}, "暂停卡片": {"pause"},
     "menu": {"menu"}, "菜单": {"menu"}, "开发者菜单": {"menu"},
     "editor": {"editor"}, "编辑器": {"editor"}, "脚本编辑器": {"editor"},
@@ -503,6 +511,40 @@ def _patch(img, g, x, y, anchor, r=1):
 def classify(img, captured, g=None):
     """看截图+captured 判断当前是什么界面（见 STATE_DESC）。"""
     g = g or geom()
+    # 0) 启动/切换白屏过渡（整窗接近纯白）：v1.4.0 实测重启加载时曾误判 pause（白色采到了右侧面板探针）
+    w0 = _patch(img, g, 600, 500, "cc")
+    w1 = _patch(img, g, 250, 350, "cc")
+    w2 = _patch(img, g, 950, 350, "cc")
+    w3 = _patch(img, g, 650, 150, "cc")
+    if all(p and min(p) >= 235 and (max(p) - min(p)) <= 12 for p in (w0, w1, w2, w3)):
+        return "loading"
+
+    def _warm_yellow_btn():
+        """主菜单「进入游戏」黄色按钮（650,545±50）三点都是暖黄；加载画面的亮水色/大厅青色按钮都不满足。"""
+        pts = [_patch(img, g, 600, 545, "lt"), _patch(img, g, 650, 545, "lt"), _patch(img, g, 700, 545, "lt")]
+        return all(p and p[0] >= 170 and p[1] >= 105 and p[2] <= 155
+                   and (p[0] - p[2]) >= 55 and (p[0] - p[1]) >= 8 for p in pts)
+
+    def _dark_sky(p):
+        return bool(p and p[0] <= 70 and p[1] <= 90 and p[2] <= 130 and (p[2] - p[0]) >= 30)
+
+    def _loading_art():
+        """启动/更新/进世界加载画面：主视觉插画（左上/右上深蓝夜空 + 中部亮蓝水面），且没有主菜单黄色按钮/大厅顶栏。
+        v1.4.0 实测：加载画面与主菜单共用同一张背景图，旧判据「主菜单亮横条」在加载画面也成立 → 曾误判 main_menu。"""
+        if _warm_yellow_btn():
+            return False
+        tl = _patch(img, g, 120, 70, "lt")
+        tr = _patch(img, g, 1100, 70, "rt")
+        if not (tl and tr and _dark_sky(tl) and _dark_sky(tr)):
+            return False
+        m = _patch(img, g, 600, 500, "cc")
+        if m and m[2] >= 220 and m[1] >= 130 and (m[2] - m[0]) >= 60:
+            return True
+        c0 = _patch(img, g, 300, 380, "lt")
+        code0 = _patch(img, g, 700, 300, "px")
+        return bool(c0 and c0[2] >= 120 and (c0[2] - c0[0]) >= 60
+                    and code0 and (sum(code0) / 3.0) >= 150)
+
     # 1) 确认框：居中浅薄荷色卡片 + 青色「确定」按钮
     card = _patch(img, g, 650, 380, "cc")
     okb = _patch(img, g, 481, 506, "cc")
@@ -512,15 +554,18 @@ def classify(img, captured, g=None):
     mid = _patch(img, g, 600, 500, "cc")
     if mid and (mid[2] - mid[0] >= 20) and 30 <= mid[0] <= 80 and mid[1] <= 95 and mid[2] <= 115:
         # P2-1（v1.3.0）：主界面/大厅也是深蓝底 → 以前误报 debug。先看大厅/主菜单的「明亮大按钮横条」特征：
-        #   主菜单「进入游戏」(650,545) / 大厅「开始游戏」(795,270) 都是横向亮块（中心±50 三点都亮）；
-        #   调试面板整屏深色，不会在这两处出现连续亮条。
-        #   ※ 启发式初版 —— 周末真机截图复核；若仍有误判，把截图存下来按像素重新标定。
+        #   v1.4.0 复核：加载画面与主菜单同一张夜空背景，行2 (795,270) 在两者都是亮色 → 不能再单靠行2。
+        #   「进入游戏」黄色按钮三点暖黄才最特异；大厅「开始游戏」亮块需同时右上角顶栏是亮的（加载画面右上角是深蓝夜空）。
         def _bright_row(x, y):
             a = _patch(img, g, x - 50, y, "lt")
             b = _patch(img, g, x, y, "lt")
             c = _patch(img, g, x + 50, y, "lt")
             return all(p and (sum(p) / 3.0) >= 150 for p in (a, b, c))
-        if (not captured) and (_bright_row(650, 545) or _bright_row(795, 270)):
+        if _loading_art():
+            return "loading"
+        tr0 = _patch(img, g, 1100, 70, "rt")
+        top_bright = bool(tr0 and (sum(tr0) / 3.0) >= 150)
+        if (not captured) and (_warm_yellow_btn() or (_bright_row(795, 270) and top_bright)):
             return "main_menu"
         return "debug"
     # 3) 暂停卡片 / 开发者菜单：右侧浅薄荷色面板。面板按 k 缩放、锚定「右上角」，
@@ -556,6 +601,8 @@ def classify(img, captured, g=None):
     b1 = _patch(img, g, 100, 48, "lt")
     if b1 and b1[0] >= 150 and b1[0] - b1[1] >= 60 and b1[0] - b1[2] >= 60:
         return "play" if captured else "play_cursor"
+    if _loading_art():
+        return "loading"
     if captured:
         return "world_captured"   # 没识别出别的但被捕获：最可能是世界编辑准星态
     return "unknown"
@@ -633,7 +680,7 @@ def _ocr_lines(img, scale=2):
     im, _k = _safe_resize(img, scale)
     im.convert("RGB").save(tmp)
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_PS1, tmp],
+        r = subprocess.run([_PS_EXE, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_PS1, tmp],
                            capture_output=True, timeout=60, creationflags=0x08000000)
     finally:
         try:
@@ -695,7 +742,7 @@ def _ocr_boxes(img, scale=2):
     im, used_scale = _safe_resize(img, scale)
     im.convert("RGB").save(tmp)
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_PS1, tmp, "-Boxes"],
+        r = subprocess.run([_PS_EXE, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_PS1, tmp, "-Boxes"],
                            capture_output=True, timeout=60, creationflags=0x08000000)
     finally:
         try:
@@ -2948,7 +2995,7 @@ def build_parser():
     s.add_argument("file")
     s.set_defaults(fn=cmd_batch)
 
-    sub.add_parser("state", help="识别当前界面状态（confirm/debug/pause/editor/world/world_captured/play/play_cursor/unknown）").set_defaults(fn=cmd_state)
+    sub.add_parser("state", help="识别当前界面状态（confirm/debug/loading/pause/editor/world/world_captured/play/play_cursor/main_menu/unknown）").set_defaults(fn=cmd_state)
 
     s = sub.add_parser("wait", help="轮询等待某状态出现：wait 试玩 40 / wait editor 10")
     s.add_argument("state"); s.add_argument("timeout", nargs="?", type=float, default=15.0)

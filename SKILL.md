@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.3 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.4 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.3.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.4.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -256,6 +256,7 @@ python <PKG>\scripts\mwctl.py logs [--grep S] [--component X] [--tail 50] [--lev
 python <PKG>\scripts\mwctl.py ocr-logs [--expect S] [--timeout 15] [--up 2]                          # v1.1：OCR 读屏上调试面板（旧 logs 的语义改名；--up 过大会自动夹倍率，不再 MemoryError）
 python <PKG>\scripts\mwctl.py ocr-roi X1 Y1 X2 Y2 [--expect 字幕 ...] [--grep S] [--timeout 8] [--poll 0.4] [--up 2] [--json] [--save F]   # v1.2.0：只对固定 ROI（设计坐标 1296x759）OCR + 关键词断言；--expect 可多次=AND，轮询到超时；退出码 0=ok/1=没等到；--json 给脚本解析
 python <PKG>\scripts\mwctl.py snap 标签 [--roi X1 Y1 X2 Y2] [--dir D] [--json]                       # v1.2.0：回归截图 → <PKG>\modgen\logs\snaps\<时间>_<标签>.png（只截固定 ROI 也行）
+python <PKG>\scripts\mwctl.py state                                                                     # v1.4.0：界面状态含 loading（启动/更新/进世界加载中/白屏过渡），不再误判 main_menu
 ```
 
 - 捕获态下直接 `click` 会被**拒绝**（退出码 2，stderr 教先 `cursor release`）——以前是静默把视角拖歪。
@@ -284,7 +285,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 
 **v1.3.0 新增（运行档案 / 监视窗 / 队列通道）**：
 - **运行档案 runlog**：`vdesk.py start` 成功即开一轮 `%LOCALAPPDATA%\MWCE\logs\rounds\<round_id>\`（`round.json` / `events.jsonl` / `run.log` / `timeline.html` / `shots\`）；`vdesk` / `mwctl` 每条命令 / `modgen` actlog / `mwrc\start.ps1` 自动埋点（`src` = vdesk/mwctl/ai/mwrc）。查看：`python <PKG>\tools\runlog.py status [--json] | tail [-n 20] | render`。**卡点判定：最后一条非心跳事件 >30s=warn、>60s=stuck**（心跳只证明监视窗/agent 活着）。日志长期保留不清理。`runlog.py hint "…"` 可写一条 user_hint。
-- **监视窗 `tools\vdesk_viewer.ps1`**：看 agent 每 ~0.8s 抓的子会话画面（`live.jpg`，`live.on` 开关）+ 状态条（轮次/阶段/会话/agent/bridge/心跳/最后事件/卡点）+ 最近事件。默认只读；用户点「进入接管模式」后画面变红，点击/拖动/滚轮/按键经 `req\<id>.txt → resp\<id>.txt` 队列发给子会话 agent（与 `vdesk.py send()` 同一条队列，先到先做）；失焦/Esc/10 分钟无操作自动退出。AI 正在操作（`live.json` `busy=1` 或 `last_op` <1.5s）时接管输入会被拦截。配置 `vdesk_viewer`（默认开），`MWCE_VDESK_VIEWER=0` 关。
+- **监视窗 `tools\vdesk_viewer.ps1`**：看 agent 每 ~0.8s 抓的子会话画面（`live.jpg`，`live.on` 开关）+ 状态条（轮次/阶段/会话/agent/bridge/心跳/最后事件/卡点）+ 最近事件。默认只读；用户点「进入接管模式」后画面变红，点击/拖动/滚轮/按键经 `req\<id>.txt → resp\<id>.txt` 队列发给子会话 agent（与 `vdesk.py send()` 同一条队列，先到先做）；失焦/Esc/10 分钟无操作自动退出（`MWCE_TAKEOVER_IDLE_MIN` 可调阈值，默认 10，>0；自测可设 0.05）。AI 正在操作（`live.json` `busy=1` 或 `last_op` <1.5s）时接管输入会被拦截。配置 `vdesk_viewer`（默认开），`MWCE_VDESK_VIEWER=0` 关。
 - **user_hint（用户手动处理）**：用户在监视窗写一句提示 → `events.jsonl`（`src=user cat=hint`）+ `%TEMP%\mwce_vdesk\user_hint.txt`。AI 在**等待/重试循环里先看 `runlog.py status`（或 `mwctl info` 的「用户手动提示」行）**——有 hint 说明用户手动动过，先重新 `mwctl info`/`snap` 确认现状再继续，别当没发生过。
 - **队列通道**：新 `vdesk_agent.cs` 写 `agent.json {proto:2}` + 处理 `req\`；`vdesk.py send()` 见 proto≥2 自动走队列（超时会撤回自己那条 req，不会延后误触发），老 agent 回退 `cmd.txt/res.txt`。别手工往 `req\` 里塞文件。
 - **vdesk P0 修复**：`send()` 前校验子会话是 Active（Disconnected 直接中文报错）；`start` 自动识别并清理 stale（host 已死/别人的 Disconnected/Idle 会话），失败给中文诊断+清理；`shot` 会检查图确实是本次新帧（旧帧→报错）；`status` 标 stale；`stop/kill-session` 等注销完成才返回。

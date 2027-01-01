@@ -1755,7 +1755,7 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - 清单 6 ✅：WM_SETTEXT 填「游戏窗口已手动切到前台，请重新点击方块」→ 点「已手动处理」→ 文本框清空、提示 `user_hint 已写入 (11:00:53)：…`、事件 `[user/hint]` 落盘（判定由 stuck 恢复 ok）、`user_hint.txt` 更新；`runlog.py status` 的 `user_hint:` 行、`mwctl info` 的「用户手动提示(user_hint):」行、`timeline.html` 里该事件三处都能看到。
 - 清单 7 ✅：`vdesk.py mwctl launch --timeout 170`（外层 `vdesk.py mwctl --timeout 200 launch …`，两层 `--timeout` 都得写在 `mwctl` 之后、`launch` 之前）：首跑 75s 超时（启动器还在解压）按 P1-1 给中文提示并清理残留 MicroMiniNew；二跑 72.1s 等到窗口「迷你世界 hwnd=458896」。进主菜单后 `mwctl info`：1296×759 k=1、会话 session=5 vdesk=True、界面状态 `main_menu`（不再误报 debug）、user_hint 行、运行档案行都在。像素复核见 ⑤ 与 `modgen\logs\snaps\20270101_111112_mainmenu_check.png`。
 - 安装包：2027-01-01 含 8 处修复重建 `dist\MWCE-Setup-1.3.0.exe`（3.03 MB，SHA256 见该次提交说明）并 `/VERYSILENT` 覆盖安装：`install_result.txt` 全部 [OK]（静默没勾 blankpwd 任务只给空密码 WARN，不动机器已有 Lsa 策略），装后 8 个改动/带修复文件与仓库哈希一致、`config.local.json` 保留（vdesk=true / vdesk_blank_password=true / owid / game_dir / minidive_root / show_actlog / vdesk_user）；用新装文件 `vdesk.py restart → status → stop` 冒烟过（session 6 host_pid=13836 agent_pid=1172 proto 2 → 注销、轮次 20270101-111640 closed/normal 含 timeline.html、current.txt 已删、游戏与监视窗进程无残留）。
-- 已知小尾巴（不影响验收）：① 空密码回环依赖 Lsa 下 `LimitBlankPasswordUse=0`（实验性），改回密码要 `vdesk.py set-password` 并建议把策略改回 1。② 监视窗的输入框 / user_hint 提示标签宽度撑到 1744px 超出窗体（Anchor 拉伸残留，纯外观）。③ 轮次 running 但空闲 >60s 无事件判定也会变红 stuck（设计如此，靠 `agent_dead` 区分「断了」还是「只是空了」）。④ 首次启动器更新/解压较久（~1–2 分钟），launch 超时别给太小。⑤ 游戏加载画面（进度条 8%…）当时被 `mwctl state` 也判成 `main_menu`（与主菜单区分度未单独标定）。
+- 已知小尾巴（不影响验收）：① 空密码回环依赖 Lsa 下 `LimitBlankPasswordUse=0`（实验性），改回密码要 `vdesk.py set-password` 并建议把策略改回 1。② 监视窗的输入框 / user_hint 提示标签宽度撑到 1744px 超出窗体（Anchor 拉伸残留，纯外观）。③ 轮次 running 但空闲 >60s 无事件判定也会变红 stuck（设计如此，靠 `agent_dead` 区分「断了」还是「只是空了」）。④ 首次启动器更新/解压较久（~1–2 分钟），launch 超时别给太小。⑤ （已修，见 ㉗ 收尾 #90）游戏加载画面（进度条 8%…）当时被 `mwctl state` 也判成 `main_menu`；1.4.0 已新增 `loading` 状态并标定。
 - **真机修复 8 处（均已并入本提交）**：① `tools/runlog.py` close_round Windows 句柄坑；② `tools/vdesk_viewer.ps1` 会话读 `state.json.session_id`（回退 `agent.json.session`）；③ `tools/vdesk/vdesk.py` `_send_queue` 读完删 resp；④ `tools/vdesk_viewer.ps1` `Send-AgentCmd` 读完删 resp；⑤ `tools/vdesk_viewer.ps1` `Test-AiBusy` 回声窗口 `OwnEchoUntil`（1.7s，`Invoke-AgentInput` 发送后打点）；⑥ `tools/vdesk_viewer.ps1` `Update-Status`：agent 不在 → 写 `agent_dead` + emit `[vdesk/agent][warn]` + 判定卡住；⑦ `tools/runlog.py` `status_info`：读 `agent_dead` 立刻判 stuck（带卡点最后事件；judge_text 不重复贴告警本身）；⑧ `tools/vdesk/vdesk.py` `cmd_viewer` 用 `CREATE_NO_WINDOW` + `-WindowStyle Hidden` 拉起，不再挂住父 shell。另 `tests/test_runlog.py` 新增 `test_agent_dead_marker_judges_stuck`（9 项）。
 
 ---
@@ -1899,4 +1899,64 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 **本机环境注意（2027-01-01）**：`mwctl ocr-roi` / `scripts\ocr.ps1` 在这台 Win11 上坏了（WinRT 类型加载失败：`Unable to find type [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]`，pwsh 7 与 Windows PowerShell 5.1 都一样）；Read 图片工具当时也间歇性失败 → 改用 `fgui find text=…` / `fgui snapshot` 读节点文字+rect、`fgui act op=click` 点按钮，不依赖截图。
 
 **残留**：`modgen_test` 世界里除旧残留外，新增 UI 工程 `mwtest_ui`（uiid `7725703915526413223-9307`，simple 模板 5 节点，openShowMouse=true）和两个 UI 脚本组件：`mwtest_ui_script` c77257040400804648079308（MCP 直建，**未绑定 UI、不运行**）、`界面组件2` c77257079871554098319315（UI 编辑器「脚本」按钮建，官方绑定，已验证；源码 = `%TEMP%\mwtest_ui_bound.lua` 内容）。（#84 结束时游戏停在试玩态、UI 开着；收尾会退出并停 vdesk。）
+
+---
+
+## ㉗ 收尾 · 2027-01-01 · 1.4.0 七项收尾（#86–#93）
+
+### #86 OCR 修复（WinRT 类型加载失败）✅
+
+- **根因**：本机 `powershell.exe` 被 IFEO（`C:\ProgramData\PowerShellRedirect\pwsh-redirect.exe`）重定向到 PowerShell 7.7.0；PS7 下 `[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]` 类型字面量报 `Unable to find type`，导致 `ocr.ps1` / `mwctl ocr-roi` 全挂。另外 python `subprocess` 直接写 `"powershell"` 可能解析到 pwsh 7（参数集不同 rc=64）。
+- **修复**：
+  - 新增 `scripts\ocr_winrt.cs`（.NET Framework 4.x 的 WinRT OCR 小助手）；`scripts\ocr.ps1` 检测到 PS7/WinRT 类型不可用时，用系统 `csc.exe` 现场编译到 `%TEMP%\mwce_ocr\ocr_winrt_<hash>.exe` 再识别（输出格式不变，`-Boxes` 一致）。顺手修了 csc 参数拼接的逗号优先级坑。
+  - `scripts\mwctl.py` 新增 `_PS_EXE`，固定走 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（不存在才回退 `powershell.exe`），`_ocr_lines` / `_ocr_boxes` 都用它。
+- **验证**：主菜单底片 plain 13 行、`-Boxes` 159 行；`mwctl ocr-roi` 真机可用；`ocr_winrt.cs` 同步安装目录（hash `F0C060569C9F`，与仓库一致）。
+
+### #87 README 补 1.4.0 + 致谢 ✅
+
+- `README.md` 升 v1.4.0：补测试模组/契约/`modgen chat`/`run --log-tag`/UI 回调/OCR/收尾修复/安装包条目；致谢补 `https://github.com/ReYueY1ng/mwrc-plugins`（miniworld-mcp 上游），minidive3.0mcp 为本地发布包、无公开链接，按事实注明。
+- `SKILL.md` 升 v1.4：安装包名 `MWCE-Setup-1.4.0.exe`；补 `mwctl state` 的 `loading` 与监视窗 `MWCE_TAKEOVER_IDLE_MIN` 说明。
+
+### #88 版本号 + 构建 + 覆盖安装 ✅
+
+- 版本号：`installer\build.ps1` 默认 `-Version 1.4.0`、`installer\mwce.iss` `#define MyAppVersion "1.4.0"`、`tools\runlog.py` `MWCE_VER="1.4.0"`、`SKILL.md` / `README.md` v1.4.0。
+- 构建：`powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -Version 1.4.0` → `dist\MWCE-Setup-1.4.0.exe`（3.06 MB；SHA256 记在对应 git 提交说明里，避免文档自指）。
+- 静默覆盖安装：`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=%TEMP%\install_140.log` → **exit 0 / Installation process succeeded**；装后核对 10 个关键文件（`scripts\mwctl.py`、`scripts\ocr.ps1`、`scripts\ocr_winrt.cs`、`tools\runlog.py`、`tools\vdesk_viewer.ps1`、`modgen\modgen.py`、`modgen\testmod.lua`、`tools\chat_contract.py`、`SKILL.md`、`README.md`）哈希与仓库**全部一致**；`config.local.json` 保留（`vdesk=true` / `show_actlog=true` / `vdesk_blank_password=true` / `vdesk_user` / `owid=83478407011239` 等键均在）。
+- 冒烟：新装文件 `vdesk.py restart` → session 10、host_pid 15828、agent_pid 17476；`status` 显示 `Active`、agent alive、轮次 `20270101-144338`；`vdesk.py stop` 注销 session 10 成功；stop 后自动拉起的监视窗进程仍驻留（pid 18092），已手动结束，无游戏/mwrc/host/监视窗残留。
+
+### #89 监视窗小尾巴（宽度 + 10 分钟退接管）✅
+
+- `tools\vdesk_viewer.ps1`：输入框与 `user_hint` 标签去掉会撑爆的 `Anchor Left|Right`，改为 `PnlBottom.Resize` 时 `Set-HintLayout` 显式算宽度（`w-16`）；真机 1000 宽窗体下宽度 968，不再撑到 1744px。
+- 接管无操作阈值改为 `$TakeoverIdleMin`：默认 10 分钟；环境变量 `MWCE_TAKEOVER_IDLE_MIN`（分钟，>0）可改，测试用 `0.05`；`TmrStatus` 到期自动 `Exit-Takeover` 并写明分钟数；标题升 v1.4.0。
+- 验证：带 `MWCE_TAKEOVER_IDLE_MIN=0.05` 实测约 3 秒自动退出接管；收尾重启的新监视窗不再带该环境变量。
+
+### #90 加载画面标定（`mwctl state` 不再误判 main_menu）✅
+
+- `scripts\mwctl.py`：`STATE_DESC` / `STATE_ALIASES` 新增 `loading`（加载/加载中/加载画面/载入）；`classify()` 新增：
+  - 白屏过渡：四点接近纯白 → `loading`；
+  - `_warm_yellow_btn()`：主菜单「进入游戏」黄色按钮三点暖黄，是主菜单特异性特征；
+  - `_loading_art()`：无黄色按钮 + 左上/右上深蓝夜空 + 中部亮蓝水面（或加载画面插画特征）→ `loading`；
+  - 深蓝底分支中主菜单条件收紧为「暖黄按钮」或「行2亮块且右上顶栏亮」，否则 `debug`；末尾兜底也先判 `_loading_art()`。
+- 离线回归：`cal_01` / `v14_start` / `v141_resume` 由旧误判变为 `loading`，`cal_02` 等仍为 `main_menu`，其余状态不受影响。
+- 真机：冷启动 14:35:08 `mwctl state` 返回 `loading`（截图 `snaps\20270101_143508_after_relaunch.png` 为「检查配置中」加载画面，1.62.12.0）；14:35:33 起轮询返回 `main_menu`；导航主菜单 → hub → 世界列表 → `modgen_test` 编辑模式正常。
+- 备注：`vdesk.py mwctl launch` 与外部并发 `mwctl state` 会撞 `%TEMP%\mwce_vdesk\mwctl_out.txt`（WinError 32），launch 完成后单线程轮询。
+
+### #91 测试世界 `modgen_test` 清理 + 持久化 ✅
+
+- 清理内容：5 个脚本/触发器组件、`mwtest_ui` UI 工程、10 个旧探针工程；其中 2 个幽灵 UI（`7723543443897310119-9360/9361`）MCP `delete_asset` 报 NOT_FOUND（meta/data 缺失被判定非 UI 工程），用 `tools\lua.py` global `exec_lua` 调 `UIEditorModelManager:delModOrMapModel(id)`、`:delTotalModel(id)`、`UIProjectLibMgr:DeleteProject(1,id)`、`UgcFileSystem:DeleteDir(...)` 清空记录桶，全部 pcall ok。
+- 复查：`modgen state` → `count=0, components=[]`；`modgen ui list` → `total=0, projects=[]`。
+- 持久化：用 global Lua `WorldManager:save()` / `:saveToFile()` / `:saveGlobal()` / `:saveGlobalAndPlayers()`（pcall 全 ok）保存后 `taskkill` 旧游戏并冷启动重进 `modgen_test`，再次复查 `count=0` / `total=0`，确认非仅内存态。
+- 残留说明：`%APPDATA%\miniworddata110\data\w83491291913127\ugc\scene\prefabs\ui\` 下仍有 `7723543443897310119-9359/9360/9361.uprefab` 与 `.uprefab_temp`（旧探针模板 prefab）；按红线未直接改盘，已不被 `ui list` 引用。
+- `%TEMP%` 本轮证据/临时脚本在 #93 收尾时清理（保留 `mwce_ocr`、`mwce_config.local.backup*.json`、运行目录白名单与 `%LOCALAPPDATA%\MWCE\logs\rounds` 长期日志）。
+
+### #92 联机链路聊天数字拦截 ⛔ 未验证（受阻）
+
+- 本机只有单账号 `1422646183`，没有第二账号/第二客户端/联机房，无法验证「另一客户端收到含数字聊天是否被云端过滤」。
+- 已知：单机聊天含数字 6 条（`abc123` / `12345` / `一二三` 等）全部原样到达；工具侧契约仍保留字母代数字编码（`0=a…9=j`），`modgen chat` 自动编解码，不依赖联机链路是否放行。
+
+### #93 收尾（文档 + 单测 + 提交推送 + 清理）✅
+
+- 单测：仓库根 `python -m unittest discover -s tests -v` → **Ran 24 tests in 1.109s OK**（`test_runlog.py` 9 + `test_chat_contract.py` 9 + `test_modgen_logfilter.py` 6）。
+- 文档：本节 + ㉖⑧ 已知小尾巴⑤修正；README/SKILL 同步；`git commit` + 推送 `origin main`（提交说明含 `MWCE-Setup-1.4.0.exe` 的 SHA256）。
+- 收尾状态：vdesk 已停（session 10 注销）、游戏/mwrc/监视窗无残留进程；`%TEMP%` 临时证据已清理。
 
