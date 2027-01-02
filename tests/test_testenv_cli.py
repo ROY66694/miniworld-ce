@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""测试环境 v0 离线 CLI 单测（modgen env validate/plan/preset/instance）。
+
+    python tests/test_testenv_cli.py -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+MODGEN_DIR = ROOT / "modgen"
+if str(MODGEN_DIR) not in sys.path:
+    sys.path.insert(0, str(MODGEN_DIR))
+
+from mwce_testenv.cli import cmd_env  # noqa: E402
+from mwce_testenv.store import EnvStore  # noqa: E402
+
+
+BASE_SPEC = {
+    "name": "roomA",
+    "inner": [3, 3, 3],
+    "materials": {"floor": "stone", "walls": "stone", "ceiling": "stone"},
+    "objects": [{"name": "special_menu", "parts": [
+        {"offset": [0, 0, 0], "block": "stone"},
+        {"offset": [0, 0, 1], "block": 104},
+    ], "click_target": 1}],
+    "action": {"type": "click", "target": "special_menu"},
+}
+
+
+def _ns(**kw):
+    base = {"cmd": "env", "out": None, "bedrock_id": None}
+    base.update(kw)
+    return types.SimpleNamespace(**base)
+
+
+class TestEnvCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = EnvStore(self.root / "store")
+        self.spec_path = self.root / "spec.json"
+        self.spec_path.write_text(json.dumps(BASE_SPEC, ensure_ascii=False), encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_validate_ok_and_errors(self):
+        out = cmd_env(_ns(env_cmd="validate", spec_file=str(self.spec_path)), store=self.store)
+        self.assertEqual(out["schema"], "mwce.result.v1")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["action"], "env.validate")
+        self.assertIsNone(out["error"])
+        self.assertTrue(out["data"]["valid"])
+        self.assertTrue(out["data"]["report"]["warnings"])
+        self.assertEqual(out["data"]["normalized"]["inner"], {"x": 3, "y": 3, "z": 3})
+        # 非法 JSON 文件
+        bad = self.root / "bad.json"
+        bad.write_text("{oops", encoding="utf-8")
+        out2 = cmd_env(_ns(env_cmd="validate", spec_file=str(bad)), store=self.store)
+        self.assertFalse(out2["ok"])
+        self.assertEqual(out2["error"]["kind"], "invalid_json")
+        # 文件不存在
+        out3 = cmd_env(_ns(env_cmd="validate", spec_file=str(self.root / "nope.json")), store=self.store)
+        self.assertEqual(out3["error"]["kind"], "file_not_found")
+        # 校验失败：click 目标不存在
+        badspec = self.root / "badspec.json"
+        badspec.write_text(json.dumps({"inner": [3, 3, 3], "action": {"type": "click", "target": "ghost"}}), encoding="utf-8")
+        out4 = cmd_env(_ns(env_cmd="validate", spec_file=str(badspec)), store=self.store)
+        self.assertFalse(out4["ok"])
+        self.assertEqual(out4["error"]["kind"], "validation_failed")
+        self.assertFalse(out4["error"]["detail"]["ok"])
+        # 基岩禁生物蛋
+        egg = self.root / "egg.json"
+        egg.write_text(json.dumps({"inner": [3, 3, 3], "materials": {"floor": "bedrock"}, "action": {"type": "spawn_egg"}}), encoding="utf-8")
+        out5 = cmd_env(_ns(env_cmd="validate", spec_file=str(egg)), store=self.store)
+        self.assertEqual(out5["error"]["kind"], "validation_failed")
+        out5b = cmd_env(_ns(env_cmd="validate", spec_file=str(egg), bedrock_id=9), store=self.store)
+        self.assertEqual(out5b["error"]["kind"], "validation_failed")
+
+    def test_plan_ok_and_no_ops(self):
+        out = cmd_env(_ns(env_cmd="plan", spec_file=str(self.spec_path), origin=[10, 150, 20], no_ops=False), store=self.store)
+        self.assertTrue(out["ok"])
+        plan = out["data"]["plan"]
+        self.assertEqual(plan["summary"]["build_ops"], 98 + 2)
+        self.assertEqual(plan["summary"]["clear_ops"], 125)
+        self.assertEqual(len(plan["build_ops"]), 100)
+        self.assertEqual(len(plan["clear_ops"]), 125)
+        self.assertEqual(plan["player"]["station_world"], [11, 151, 21])
+        self.assertEqual(plan["objects"][0]["click_world"], [10, 151, 21])
+        self.assertEqual(plan["state_plan"]["action"]["status"], "resolved")
+        out2 = cmd_env(_ns(env_cmd="plan", spec_file=str(self.spec_path), origin=[10, 150, 20], no_ops=True), store=self.store)
+        self.assertTrue(out2["ok"])
+        plan2 = out2["data"]["plan"]
+        self.assertEqual(plan2["summary"]["build_ops"], 100)
+        self.assertNotIn("build_ops", plan2)
+        self.assertNotIn("clear_ops", plan2)
+        # 未解析方块 / 站位非法都返回统一错误
+        bogus = self.root / "bogus.json"
+        bogus.write_text(json.dumps({"inner": [3, 3, 3], "materials": {"walls": "bedrock"}}), encoding="utf-8")
+        out3 = cmd_env(_ns(env_cmd="plan", spec_file=str(bogus), origin=[0, 0, 0], no_ops=False), store=self.store)
+        self.assertFalse(out3["ok"])
+        self.assertEqual(out3["error"]["kind"], "block_unresolved")
+        out4 = cmd_env(_ns(env_cmd="plan", spec_file=str(self.spec_path), origin=[10, 150, 20], no_ops=False), store=self.store)
+        self.assertTrue(out4["ok"])
+
+    def test_preset_flow(self):
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="save", name="click_base",
+                           spec_file=str(self.spec_path), include="inner,objects,action", exclude=None), store=self.store)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["data"]["preset"]["saved_fields"], ["inner", "objects", "action"])
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="list"), store=self.store)
+        self.assertEqual([p["name"] for p in out["data"]["presets"]], ["click_base"])
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="show", name="click_base"), store=self.store)
+        self.assertEqual(out["data"]["preset"]["spec"]["inner"], {"x": 3, "y": 3, "z": 3})
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="show", name="nope"), store=self.store)
+        self.assertEqual(out["error"]["kind"], "preset_not_found")
+        # instantiate 覆盖 + origin
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="instantiate", name="click_base",
+                          overrides=json.dumps({"inner": [4, 3, 4]}), origin=[0, 80, 0], bedrock_id=None), store=self.store)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["data"]["spec"]["inner"], {"x": 4, "y": 3, "z": 4})
+        self.assertEqual(out["data"]["plan"]["summary"]["build_ops"], 36 + 60 + 36 + 2)
+        # 覆盖参数非法 JSON
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="instantiate", name="click_base",
+                          overrides="{bad", origin=None, bedrock_id=None), store=self.store)
+        self.assertEqual(out["error"]["kind"], "invalid_json")
+        # exclude 冲突
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="save", name="x",
+                          spec_file=str(self.spec_path), include=["inner"], exclude=["action"]), store=self.store)
+        self.assertEqual(out["error"]["kind"], "conflict")
+        # delete 幂等
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="delete", name="click_base"), store=self.store)
+        self.assertTrue(out["data"]["deleted"])
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="delete", name="click_base"), store=self.store)
+        self.assertFalse(out["data"]["deleted"])
+
+    def test_instance_list_show(self):
+        rec = self.store.create_instance(BASE_SPEC, [10, 150, 20], world_id="w1")
+        rec2 = self.store.create_instance(BASE_SPEC, [30, 150, 20])
+        self.store.freeze_instance("roomA@v2")
+        out = cmd_env(_ns(env_cmd="instance", env_instance_cmd="list", state=None), store=self.store)
+        self.assertTrue(out["ok"])
+        ids = [r["id"] for r in out["data"]["instances"]]
+        self.assertEqual(ids, ["roomA@v1", "roomA@v2"])
+        self.assertEqual([r["state"] for r in out["data"]["instances"]], ["active", "kept"])
+        self.assertNotIn("blocks", out["data"]["instances"][0])
+        out = cmd_env(_ns(env_cmd="instance", env_instance_cmd="list", state="kept"), store=self.store)
+        self.assertEqual([r["id"] for r in out["data"]["instances"]], ["roomA@v2"])
+        out = cmd_env(_ns(env_cmd="instance", env_instance_cmd="show", ref="roomA@v1"), store=self.store)
+        self.assertEqual(out["data"]["instance"]["id"], rec["id"])
+        self.assertEqual(len(out["data"]["instance"]["blocks"]), 100)
+        out = cmd_env(_ns(env_cmd="instance", env_instance_cmd="show", ref="roomA"), store=self.store)
+        self.assertEqual(out["error"]["kind"], "ambiguous_instance")
+        self.assertEqual(out["error"]["detail"]["candidates"], ["roomA@v1", "roomA@v2"])
+        out = cmd_env(_ns(env_cmd="instance", env_instance_cmd="show", ref="missing"), store=self.store)
+        self.assertEqual(out["error"]["kind"], "not_found")
+
+    def test_unknown_commands_and_env_var_store(self):
+        out = cmd_env(_ns(env_cmd="nope"), store=self.store)
+        self.assertEqual(out["error"]["kind"], "unknown_command")
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="nope"), store=self.store)
+        self.assertEqual(out["error"]["kind"], "unknown_command")
+        out = cmd_env(_ns(env_cmd="instance", env_instance_cmd="nope"), store=self.store)
+        self.assertEqual(out["error"]["kind"], "unknown_command")
+
+
+class TestEnvParserWiring(unittest.TestCase):
+    def test_modgen_parser_and_main_early_branch(self):
+        """用 fake mcp 加载 modgen.py，确认 env 子命令解析与 main 早退分支可用。"""
+        mcp = types.ModuleType("mcp")
+        mcp.ClientSession = object
+        client = types.ModuleType("mcp.client")
+        sh = types.ModuleType("mcp.client.streamable_http")
+        sh.streamablehttp_client = object
+        saved = {k: sys.modules.get(k) for k in ("mcp", "mcp.client", "mcp.client.streamable_http")}
+        sys.modules["mcp"] = mcp
+        sys.modules["mcp.client"] = client
+        sys.modules["mcp.client.streamable_http"] = sh
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("modgen_under_test_envcli", MODGEN_DIR / "modgen.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            ap = mod.build_parser()
+            args = ap.parse_args(["env", "plan", "x.json", "--origin", "1", "2", "3", "--no-ops"])
+            self.assertEqual(args.cmd, "env")
+            self.assertEqual(args.env_cmd, "plan")
+            self.assertEqual(args.origin, [1, 2, 3])
+            self.assertTrue(args.no_ops)
+            args2 = ap.parse_args(["env", "preset", "save", "p", "s.json", "--include", "inner,objects"])
+            self.assertEqual(args2.env_preset_cmd, "save")
+            args3 = ap.parse_args(["env", "instance", "show", "roomA@v1"])
+            self.assertEqual(args3.env_instance_cmd, "show")
+            # main 早退分支：不依赖 session_info / owid / vdesk
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                spec_path = root / "spec.json"
+                spec_path.write_text(json.dumps({"inner": [3, 3, 3]}), encoding="utf-8")
+                out_path = root / "out.json"
+                old = os.environ.get("MWCE_TESTENV_DIR")
+                os.environ["MWCE_TESTENV_DIR"] = str(root / "store")
+                try:
+                    import asyncio
+                    rc = asyncio.run(mod.main(["env", "validate", str(spec_path), "--out", str(out_path)]))
+                    self.assertEqual(rc, 0)
+                    envd = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertTrue(envd["ok"])
+                    self.assertEqual(envd["action"], "env.validate")
+                    rc2 = asyncio.run(mod.main(["env", "validate", str(root / "missing.json")]))
+                    self.assertEqual(rc2, 1)
+                finally:
+                    if old is None:
+                        os.environ.pop("MWCE_TESTENV_DIR", None)
+                    else:
+                        os.environ["MWCE_TESTENV_DIR"] = old
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

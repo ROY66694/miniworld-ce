@@ -7044,6 +7044,107 @@ def build_parser():
     # 顶层别名：`modgen ui-script get/save ...`（= `modgen ui ui-script get/save ...`）
     _add_ui_script_parsers(sub.add_parser("ui-script", help="UI 界面脚本（ScriptDev 组件）读写：get / save（顶层别名，同 ui ui-script）"))
 
+    # ---- base：v0 底座（离线 manifest/selftest + 会话信息 + 内置动作执行）----
+    bap = sub.add_parser("base", help="底座 v0：能力清单 / 会话信息 / 离线自检 / 内置动作执行")
+    bsp = bap.add_subparsers(dest="base_cmd")
+    add_out(bsp.add_parser("manifest", help="导出底座能力清单（离线）"))
+    bss = bsp.add_parser("session", help="查看会话信息与通道来源；--observe 附带一次 mwctl state")
+    bss.add_argument("--observe", action="store_true", help="顺带跑一次 mwctl state 观测")
+    add_out(bss)
+    add_out(bsp.add_parser("selftest", help="离线自检底座契约/通道/动作/Testbed（不碰游戏）"))
+    bex = bsp.add_parser("exec", help="经 ActionExecutor 执行一个内置动作")
+    bex.add_argument("action_name", metavar="ACTION", help="动作名（见 base manifest 的 base_actions）")
+    bex.add_argument("--params", default=None, metavar="JSON", help="动作参数 JSON 对象，如 '{\"x\":1,\"y\":2}'")
+    bex.add_argument("--dry-run", action="store_true", help="只做前置检查/演练，不产生副作用（动作需声明支持）")
+    bex.add_argument("--idempotency-key", dest="idempotency_key", default=None, help="幂等键（仅幂等动作可复用）")
+    bex.add_argument("--label", default="", help="本次 Testbed run 标签")
+    add_out(bex)
+
+    # ---- env：积木式测试环境（离线核心 + 运行时 new/end/delete/use）----
+    eap = sub.add_parser("env", help="积木式测试环境：validate / plan / new / end / delete / use / preset / instance")
+    esp = eap.add_subparsers(dest="env_cmd")
+    evp = esp.add_parser("validate", help="解析并校验一份环境声明 JSON（不碰游戏）")
+    evp.add_argument("spec_file", help="环境声明 JSON 文件路径；- 表示从 stdin 读取")
+    evp.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None, help="基岩方块数值 id（可选，用于防护/生物蛋校验）")
+    add_out(evp)
+    epp = esp.add_parser("plan", help="离线生成建造/清场计划（不碰游戏）")
+    epp.add_argument("spec_file", help="环境声明 JSON 文件路径；- 表示从 stdin 读取")
+    epp.add_argument("--origin", nargs=3, type=int, required=True, metavar=("X", "Y", "Z"), help="外包盒最小角世界坐标（origin）")
+    epp.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None, help="基岩方块数值 id（可选）")
+    epp.add_argument("--no-ops", dest="no_ops", action="store_true", help="不输出 build_ops/clear_ops 明细，只看摘要/站位")
+    add_out(epp)
+    enp = esp.add_parser("new", help="建测试环境：建壳/落对象/传送玩家/应用状态，成功后保持 active")
+    enp.add_argument("spec_file", help="环境声明 JSON 文件路径；- 表示从 stdin 读取")
+    enp.add_argument("--origin", nargs=3, type=int, default=None, metavar=("X", "Y", "Z"), help="手工指定 origin；不填则自动分配不重叠空间")
+    enp.add_argument("--alt", type=int, default=150, help="自动分配时的高度 y（默认 150）")
+    enp.add_argument("--name", default=None, help="覆盖 spec.name 作为实例名")
+    enp.add_argument("--owid", type=int, default=None, help="当前世界 OWID（用于快照世界身份校验，可选）")
+    enp.add_argument("--world-id", dest="world_id", default=None, help="当前世界 ID（可选）")
+    enp.add_argument("--keep", action="store_true", help="把 cleanup 策略设为 keep（end 时默认保留快照）")
+    enp.add_argument("--dry-run", action="store_true", help="只做规划和空间分配，不碰游戏、不写存储")
+    enp.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None, help="基岩方块数值 id（可选）")
+    add_out(enp)
+    eed = esp.add_parser("end", help="结束测试：送回玩家/还原全局状态，按策略清场或 --keep 保留为不可变快照")
+    eed.add_argument("ref", nargs="?", default=None, help="环境名或 ID（省略=当前 active）")
+    eed.add_argument("--keep", action="store_true", help="本次保留环境并冻结为 kept 快照")
+    eed.add_argument("--owid", type=int, default=None)
+    eed.add_argument("--world-id", dest="world_id", default=None)
+    eed.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None)
+    add_out(eed)
+    edl = esp.add_parser("delete", help="强制删除 active 或 kept 环境并清空外包盒（删 kept 不动玩家/全局状态）")
+    edl.add_argument("ref", help="环境名或 ID（同名多版本必须写完整 id）")
+    edl.add_argument("--owid", type=int, default=None)
+    edl.add_argument("--world-id", dest="world_id", default=None)
+    edl.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None)
+    add_out(edl)
+    eus = esp.add_parser("use", help="切回 kept 快照：校验世界/修复缺失方块/传送到保存站位/重新应用声明状态")
+    eus.add_argument("ref", help="快照名或 ID")
+    eus.add_argument("--owid", type=int, default=None)
+    eus.add_argument("--world-id", dest="world_id", default=None)
+    eus.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None)
+    add_out(eus)
+    espv = esp.add_parser("save-preset", help="从已登记环境/快照的声明反存稀疏预设")
+    espv.add_argument("ref", help="环境名或 ID")
+    espv.add_argument("preset_name", metavar="preset", help="预设名")
+    espv.add_argument("--include", default=None, help="只保存这些顶层字段（逗号分隔）")
+    espv.add_argument("--exclude", default=None, help="排除这些顶层字段（逗号分隔）")
+    add_out(espv)
+    els = esp.add_parser("list", help="列出实例/快照（env list 别名）")
+    els.add_argument("--state", choices=["active", "kept"], default=None)
+    add_out(els)
+    esh = esp.add_parser("show", help="查看单条实例/快照（env show 别名）")
+    esh.add_argument("ref", help="完整 id（name@v1）或唯一简称（name）")
+    add_out(esh)
+    epr = esp.add_parser("preset", help="稀疏预设管理：list / save / show / delete / instantiate")
+    ep_rsp = epr.add_subparsers(dest="env_preset_cmd")
+    add_out(ep_rsp.add_parser("list", help="列出用户预设"))
+    ep_rs = ep_rsp.add_parser("save", help="从完整环境声明 JSON 保存预设（include/exclude 二选一）")
+    ep_rs.add_argument("name", help="预设名")
+    ep_rs.add_argument("spec_file", help="完整环境声明 JSON 文件路径；- 表示 stdin")
+    ep_rs.add_argument("--include", default=None, help="只保存这些顶层字段（逗号分隔），其余 unspecified")
+    ep_rs.add_argument("--exclude", default=None, help="排除这些顶层字段（逗号分隔），其余全部保存")
+    add_out(ep_rs)
+    ep_rg = ep_rsp.add_parser("show", help="查看预设内容与已保存字段")
+    ep_rg.add_argument("name")
+    add_out(ep_rg)
+    ep_rd = ep_rsp.add_parser("delete", help="删除用户预设")
+    ep_rd.add_argument("name")
+    add_out(ep_rd)
+    ep_ri = ep_rsp.add_parser("instantiate", help="按预设+覆盖参数实例化（覆盖>预设>默认）")
+    ep_ri.add_argument("name")
+    ep_ri.add_argument("--overrides", default=None, metavar="JSON", help="覆盖参数 JSON 对象，如 '{\"inner\":[3,3,3]}'")
+    ep_ri.add_argument("--origin", nargs=3, type=int, default=None, metavar=("X", "Y", "Z"), help="可选：同时输出该原点的计划摘要")
+    ep_ri.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None)
+    add_out(ep_ri)
+    epi = esp.add_parser("instance", help="查看已登记实例/快照：list / show（运行时 new/end/use 尚未接入）")
+    ep_isp = epi.add_subparsers(dest="env_instance_cmd")
+    ep_il = ep_isp.add_parser("list", help="列出实例/快照")
+    ep_il.add_argument("--state", choices=["active", "kept"], default=None)
+    add_out(ep_il)
+    ep_is = ep_isp.add_parser("show", help="查看单条实例/快照完整记录")
+    ep_is.add_argument("ref", help="完整 id（name@v1）或唯一简称（name）")
+    add_out(ep_is)
+
     return ap
 
 
@@ -7520,6 +7621,24 @@ async def main(argv):
     if not args.cmd:
         ap.print_help()
         return 0
+
+    # base 是底座入口：manifest/selftest 完全离线，session 只读会话信息；不要求 mwrc/owid/vdesk
+    if args.cmd == "base":
+        from mwce_base.cli import cmd_base
+        out = await cmd_base(args, session_info_fn=session_info)
+        if getattr(args, "out", None):
+            write_text(args.out, json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if isinstance(out, dict) and out.get("ok") else 1
+
+    # env 是测试环境入口：离线命令不碰游戏；运行时命令经 GameSession 通道执行
+    if args.cmd == "env":
+        from mwce_testenv.cli import cmd_env_async
+        out = await cmd_env_async(args)
+        if getattr(args, "out", None):
+            write_text(args.out, json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if isinstance(out, dict) and out.get("ok") else 1
 
     # owid 必填校验（这些子命令都要带 --owid；没配置就给出明确指引，别把 0 传给游戏）
     need_owid = (args.cmd in ("run", "closed-loop", "heal", "texture")

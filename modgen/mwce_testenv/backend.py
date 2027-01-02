@@ -1,0 +1,604 @@
+"""测试环境运行时后端：把玩家位置/全局状态/姿态操作落到 GameSession 的 Lua 与输入通道。
+
+v0 后端只承诺已经真机验证过的能力：
+- 方块读写走 base WorldChannel（LuaWorldChannel 的 setBlockAll + 回读）；
+- 玩家位置读取与传送走 UGC `Player:GetHostUin` / `Actor:GetPosition` / `Actor:SetPosition`；
+- 时间 `World:GetHours/SetHours`、天气 `GetBiomeGroup/GetGroupWeather/SetGroupWeather`、
+  刷怪锁 `GetWorldCreateMobRule/SetWorldCreateMobRule`（备份表暂存在同会话 Lua `_G`）。
+未验证或需鼠标闭环的项（房间光照、yaw/pitch/look_at）不会伪造成功，会在返回值里明确标
+`experimental_not_applied` / `pending_real_game` 并带 warning。
+"""
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+from mwce_base.channels import ChannelError
+
+from .errors import TestEnvError
+
+
+def extract_ugc_text(res: Any) -> str:
+    """从 mwrc exec_lua / bridge.ugc 的多种返回形态里取文本。"""
+    if res is None:
+        return ""
+    if isinstance(res, str):
+        return res
+    if isinstance(res, dict):
+        rv = res.get("returns")
+        if isinstance(rv, list):
+            return "\n".join("" if x is None else str(x) for x in rv)
+        if rv is not None:
+            return str(rv)
+        for k in ("result", "text", "output", "message"):
+            if k in res and res[k] is not None:
+                return extract_ugc_text(res[k])
+        return ""
+    if isinstance(res, (list, tuple)):
+        return "\n".join("" if x is None else str(x) for x in res)
+    return str(res)
+
+
+def _to_num(text: Any) -> float | int | None:
+    s = str(text or "").strip()
+    if not s or s.lower() in ("nil", "none", "false", "err"):
+        return None
+    try:
+        v = float(s)
+    except Exception:
+        return None
+    if not math.isfinite(v):
+        return None
+    return int(v) if v.is_integer() else v
+
+
+def _parse_kv(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in (text or "").split("|"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _lua_num(v: Any) -> str:
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            raise TestEnvError("invalid_param", f"非有限数字不能传给 Lua: {v!r}")
+        return repr(float(v))
+    raise TestEnvError("invalid_type", f"需要数字，收到 {v!r}")
+
+
+def _to_pos(vals: list[Any]) -> list[float | int] | None:
+    out: list[float | int] = []
+    for v in vals:
+        n = _to_num(v)
+        if n is None:
+            return None
+        out.append(n)
+    return out if len(out) >= 3 else None
+
+
+class GameSessionBackend:
+    """基于 GameSession 的真实后端。"""
+
+    def __init__(self, session: Any, *, name: str = "mwce_env") -> None:
+        self.session = session
+        self.name = name
+
+    async def _ugc(self, code: str, tag: str) -> str:
+        try:
+            res = await self.session.lua.ugc(code, name=f"{self.name}_{tag}")
+        except ChannelError as exc:
+            raise TestEnvError(
+                exc.kind or "lua_failed",
+                f"UGC Lua 调用失败: {exc.message or exc}",
+                hint=exc.hint or "确认游戏处于试玩态且 mwrc 已注入",
+                detail=dict(exc.detail),
+            ) from exc
+        except TestEnvError:
+            raise
+        except Exception as exc:
+            raise TestEnvError("lua_failed", f"UGC Lua 调用异常: {type(exc).__name__}: {str(exc)[:300]}") from exc
+        return extract_ugc_text(res).strip()
+
+    async def read_player_pos(self) -> list[float | int]:
+        code = (
+            "local okU, u = pcall(function() return Player:GetHostUin() end)\n"
+            "if not okU or u == nil then return 'ERR:no_uin' end\n"
+            "local okP, x, y, z = pcall(function() return Actor:GetPosition(u) end)\n"
+            "if not okP or x == nil or y == nil or z == nil then return 'ERR:no_pos:' .. tostring(x) end\n"
+            "return 'OK|' .. tostring(x) .. '|' .. tostring(y) .. '|' .. tostring(z)\n"
+        )
+        text = await self._ugc(code, "player_pos")
+        if not text.startswith("OK|"):
+            raise TestEnvError(
+                "player_pos_unavailable",
+                f"读取玩家坐标失败: {text[:240] or '空返回'}",
+                hint="确认已进入试玩态且 mwrc exec_lua(mode=ugc) 可用",
+            )
+        pos = _to_pos(text.split("|")[1:4])
+        if pos is None:
+            raise TestEnvError("player_pos_unavailable", f"玩家坐标响应无法解析: {text[:200]}")
+        return pos
+
+    async def world_identity(self) -> dict[str, Any]:
+        code = (
+            "local w = World\n"
+            "if not w then return 'ERR:no_world' end\n"
+            "local ok, id = pcall(function() return w:GetHostWorldId() end)\n"
+            "if not ok then return 'ERR:' .. tostring(id) end\n"
+            "if id == nil then return 'ERR:nil_id' end\n"
+            "return 'OK|' .. tostring(id)\n"
+        )
+        try:
+            text = await self._ugc(code, "world_id")
+        except TestEnvError as exc:
+            return {"ok": False, "world_id": None, "warnings": [exc.message]}
+        if not text.startswith("OK|"):
+            return {"ok": False, "world_id": None, "warnings": [f"world_identity: {text[:200]}"]}
+        return {"ok": True, "world_id": text.split("|", 1)[1].strip(), "warnings": []}
+
+    async def teleport_player(self, pos: Any) -> dict[str, Any]:
+        if not isinstance(pos, (list, tuple)) or len(pos) < 3:
+            raise TestEnvError("invalid_param", f"teleport 目标坐标非法: {pos!r}")
+        x, y, z = (_lua_num(v) for v in pos[:3])
+        code = (
+            "local okU, u = pcall(function() return Player:GetHostUin() end)\n"
+            "if not okU or u == nil then return 'ERR:no_uin' end\n"
+            f"local ok, r = Actor:SetPosition(u, {x}, {y}, {z})\n"
+            "if ok == false then return 'ERR:set_failed:' .. tostring(r) end\n"
+            "local okP, nx, ny, nz = pcall(function() return Actor:GetPosition(u) end)\n"
+            "if not okP or nx == nil then return 'OK|readback_failed' end\n"
+            "return 'OK|' .. tostring(nx) .. '|' .. tostring(ny) .. '|' .. tostring(nz)\n"
+        )
+        text = await self._ugc(code, "teleport")
+        out: dict[str, Any] = {"ok": text.startswith("OK|"), "requested": [float(v) if isinstance(v, float) else v for v in pos[:3]], "detail": text[:240]}
+        if text.startswith("OK|"):
+            parts = text.split("|")
+            actual = _to_pos(parts[1:4]) if len(parts) >= 4 else None
+            out["actual"] = actual
+            out["readback"] = actual is not None
+        return out
+
+    async def capture_baseline(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        warnings: list[str] = []
+        baseline: dict[str, Any] = {
+            "available": True,
+            "player_pos": None,
+            "world_id": None,
+            "time": None,
+            "weather": None,
+            "moblock": {"backed_up": False},
+            "time_speed": {"restore_to": 1, "captured": False},
+            "lighting": {"captured": False},
+            "ui": None,
+            "test_params": None,
+            "warnings": warnings,
+        }
+        ident = await self.world_identity()
+        if ident.get("ok"):
+            baseline["world_id"] = ident.get("world_id")
+        else:
+            warnings.extend(ident.get("warnings") or [])
+        try:
+            pos = await self.read_player_pos()
+            baseline["player_pos"] = pos
+        except TestEnvError as exc:
+            warnings.append(exc.message)
+            pos = None
+        gx = int(math.floor(float(pos[0]))) if pos else 0
+        gz = int(math.floor(float(pos[2]))) if pos else 0
+        code = (
+            "local w = World\n"
+            "if not w then return 'ERR:no_world' end\n"
+            "local function shallow_deepcopy(t)\n"
+            "  if type(t) ~= 'table' then return t end\n"
+            "  local r = {}\n"
+            "  for k, v in pairs(t) do r[k] = shallow_deepcopy(v) end\n"
+            "  return r\n"
+            "end\n"
+            "local out = {}\n"
+            "local okH, h = pcall(function() return w:GetHours() end)\n"
+            "out[#out+1] = 'hours=' .. (okH and tostring(h) or 'ERR')\n"
+            f"local okG, g = pcall(function() return w:GetBiomeGroup({gx},{gz}) end)\n"
+            "out[#out+1] = 'group=' .. (okG and tostring(g) or 'ERR')\n"
+            "if okG and g ~= nil then\n"
+            "  local okW, wid = pcall(function() return w:GetGroupWeather(g) end)\n"
+            "  out[#out+1] = 'weather=' .. (okW and tostring(wid) or 'ERR')\n"
+            "else\n"
+            "  out[#out+1] = 'weather=ERR'\n"
+            "end\n"
+            "local okR, rule = pcall(function() return w:GetWorldCreateMobRule() end)\n"
+            "local backed = false\n"
+            "if okR and type(rule) == 'table' then\n"
+            "  _G.__MWCE_ENV_MOB_BACKUP = shallow_deepcopy(rule)\n"
+            "  backed = (_G.__MWCE_ENV_MOB_BACKUP ~= nil)\n"
+            "end\n"
+            "out[#out+1] = 'mob=' .. tostring(backed)\n"
+            "return 'OK|' .. table.concat(out, '|')\n"
+        )
+        try:
+            text = await self._ugc(code, "baseline")
+        except TestEnvError as exc:
+            warnings.append(exc.message)
+            return baseline
+        if not text.startswith("OK|"):
+            warnings.append(f"捕获全局状态失败: {text[:200] or '空返回'}")
+            return baseline
+        kv = _parse_kv(text[3:])
+        h = _to_num(kv.get("hours"))
+        if h is not None:
+            baseline["time"] = {"hour": h}
+        else:
+            warnings.append("读取世界时间失败")
+        g = _to_num(kv.get("group"))
+        wid = _to_num(kv.get("weather"))
+        if g is not None and wid is not None:
+            baseline["weather"] = {"group": g, "id": wid}
+        else:
+            warnings.append("读取群组天气失败")
+        backed = str(kv.get("mob")).strip().lower() == "true"
+        baseline["moblock"] = {"backed_up": backed}
+        if not backed:
+            warnings.append("未能备份刷怪规则（GetWorldCreateMobRule 不可用），稍后不会主动锁刷怪")
+        return baseline
+
+    async def apply_state(self, state_plan: dict[str, Any], spec: Any) -> dict[str, Any]:
+        items: dict[str, Any] = {}
+        warnings: list[str] = []
+        applied_any = False
+        problem = False
+
+        # 时间
+        hour = getattr(getattr(spec, "time", None), "hour", None)
+        if hour is not None:
+            code = (
+                "local w = World\n"
+                "if not w then return 'ERR:no_world' end\n"
+                f"local ok, ret = pcall(function() return w:SetHours({_lua_num(int(hour))}) end)\n"
+                "if not ok or ret == false then return 'ERR:set_failed:' .. tostring(ret) end\n"
+                "local ok2, now = pcall(function() return w:GetHours() end)\n"
+                "return 'OK|now=' .. (ok2 and tostring(now) or 'ERR')\n"
+            )
+            try:
+                text = await self._ugc(code, "set_time")
+                if text.startswith("OK|"):
+                    now = _to_num(_parse_kv(text[3:]).get("now"))
+                    ok = now == hour or now is None
+                    items["time.hour"] = {"status": "applied" if ok else "failed", "requested": hour, "now": now}
+                    if ok:
+                        applied_any = True
+                    else:
+                        problem = True
+                        warnings.append(f"设置时间 {hour} 后回读为 {now}")
+                else:
+                    problem = True
+                    warnings.append(f"设置时间失败: {text[:160]}")
+                    items["time.hour"] = {"status": "failed", "requested": hour, "detail": text[:200]}
+            except TestEnvError as exc:
+                problem = True
+                warnings.append(exc.message)
+                items["time.hour"] = {"status": "failed", "requested": hour, "detail": exc.message}
+        else:
+            items["time.hour"] = {"status": "skipped", "requested": None}
+
+        # 时间冻结
+        freeze = getattr(getattr(spec, "time", None), "freeze", None)
+        if freeze is True:
+            code = (
+                "local w = World\n"
+                "if not w then return 'ERR:no_world' end\n"
+                "local ok, ret = pcall(function() return w:SetTimeVanishingSpeed(0) end)\n"
+                "if not ok or ret == false then return 'ERR:set_failed:' .. tostring(ret) end\n"
+                "return 'OK'\n"
+            )
+            try:
+                text = await self._ugc(code, "freeze_time")
+                if text.startswith("OK"):
+                    items["time.freeze"] = {"status": "applied_best_effort", "frozen": True}
+                    applied_any = True
+                    warnings.append("已调用 World:SetTimeVanishingSpeed(0) 冻结时间；无读取接口，还原时假设默认 1 并尝试设回")
+                else:
+                    problem = True
+                    warnings.append(f"冻结时间失败: {text[:160]}")
+                    items["time.freeze"] = {"status": "failed", "detail": text[:200]}
+            except TestEnvError as exc:
+                problem = True
+                warnings.append(exc.message)
+                items["time.freeze"] = {"status": "failed", "detail": exc.message}
+        elif freeze is False:
+            items["time.freeze"] = {"status": "skipped", "note": "time.freeze=false，不改时间流速"}
+        else:
+            items["time.freeze"] = {"status": "skipped", "requested": None}
+
+        # 天气
+        weather = getattr(spec, "weather", None)
+        if weather is not None:
+            code = (
+                "local w = World\n"
+                "if not w then return 'ERR:no_world' end\n"
+                "local okU, u = pcall(function() return Player:GetHostUin() end)\n"
+                "if not okU or u == nil then return 'ERR:no_uin' end\n"
+                "local okP, px, _, pz = pcall(function() return Actor:GetPosition(u) end)\n"
+                "if not okP or px == nil or pz == nil then return 'ERR:no_pos' end\n"
+                "local g = w:GetBiomeGroup(math.floor(px), math.floor(pz))\n"
+                "local okO, old = pcall(function() return w:GetGroupWeather(g) end)\n"
+                f"local ok, r = pcall(function() return w:SetGroupWeather(g, {_lua_num(int(weather))}) end)\n"
+                "local okN, now = pcall(function() return w:GetGroupWeather(g) end)\n"
+                "return 'OK|g=' .. tostring(g) .. '|old=' .. tostring(old) .. '|ok=' .. tostring(ok and r ~= false) .. '|now=' .. tostring(now)\n"
+            )
+            try:
+                text = await self._ugc(code, "set_weather")
+                if text.startswith("OK|"):
+                    kv = _parse_kv(text[3:])
+                    now = _to_num(kv.get("now"))
+                    ok = str(kv.get("ok")).lower() == "true" and (now == weather or now is None)
+                    items["weather"] = {"status": "applied" if ok else "failed", "requested": weather,
+                                        "group": _to_num(kv.get("g")), "old": _to_num(kv.get("old")), "now": now}
+                    if ok:
+                        applied_any = True
+                    else:
+                        problem = True
+                        warnings.append(f"设置天气 {weather} 失败或回读不一致: now={now}")
+                else:
+                    problem = True
+                    warnings.append(f"设置天气失败: {text[:160]}")
+                    items["weather"] = {"status": "failed", "requested": weather, "detail": text[:200]}
+            except TestEnvError as exc:
+                problem = True
+                warnings.append(exc.message)
+                items["weather"] = {"status": "failed", "requested": weather, "detail": exc.message}
+        else:
+            items["weather"] = {"status": "skipped", "requested": None}
+
+        # 刷怪锁
+        moblock = bool(getattr(spec, "moblock", True))
+        if moblock:
+            code = (
+                "local w = World\n"
+                "if not w then return 'ERR:no_world' end\n"
+                "local b = _G.__MWCE_ENV_MOB_BACKUP\n"
+                "if type(b) ~= 'table' then return 'ERR:no_backup' end\n"
+                "local function cp(t)\n"
+                "  if type(t) ~= 'table' then return t end\n"
+                "  local r = {}\n"
+                "  for k, v in pairs(t) do r[k] = cp(v) end\n"
+                "  return r\n"
+                "end\n"
+                "local cur = cp(b)\n"
+                "local groups, zeroed = 0, 0\n"
+                "for _, glist in pairs(cur) do\n"
+                "  groups = groups + 1\n"
+                "  if type(glist) == 'table' then\n"
+                "    for _, it in pairs(glist) do\n"
+                "      if type(it) == 'table' and it.weight ~= nil then it.weight = 0; zeroed = zeroed + 1 end\n"
+                "    end\n"
+                "  end\n"
+                "end\n"
+                "local ok, r = pcall(function() return w:SetWorldCreateMobRule(cur) end)\n"
+                "return 'OK|ok=' .. tostring(ok and r ~= false) .. '|groups=' .. tostring(groups) .. '|zeroed=' .. tostring(zeroed)\n"
+            )
+            try:
+                text = await self._ugc(code, "lock_mobs")
+                if text.startswith("OK|"):
+                    kv = _parse_kv(text[3:])
+                    ok = str(kv.get("ok")).lower() == "true"
+                    items["moblock"] = {"status": "applied" if ok else "failed", "enabled": True,
+                                        "groups": _to_num(kv.get("groups")), "zeroed": _to_num(kv.get("zeroed"))}
+                    if ok:
+                        applied_any = True
+                    else:
+                        problem = True
+                        warnings.append("SetWorldCreateMobRule 返回失败")
+                elif text.startswith("ERR:no_backup"):
+                    problem = True
+                    items["moblock"] = {"status": "not_applied", "enabled": True, "reason": "no_backup"}
+                    warnings.append("未能备份刷怪规则，未主动锁刷怪（不做无法还原的状态修改）")
+                else:
+                    problem = True
+                    items["moblock"] = {"status": "failed", "enabled": True, "detail": text[:200]}
+                    warnings.append(f"锁刷怪失败: {text[:160]}")
+            except TestEnvError as exc:
+                problem = True
+                items["moblock"] = {"status": "failed", "enabled": True, "detail": exc.message}
+                warnings.append(exc.message)
+        else:
+            items["moblock"] = {"status": "noop", "enabled": False, "note": "moblock=false 不主动锁刷怪"}
+
+        # 房间光照：真机未验证，不静默假装生效
+        lighting = getattr(spec, "lighting", None)
+        lmode = getattr(lighting, "mode", "auto") if lighting is not None else "auto"
+        llevel = getattr(lighting, "level", None) if lighting is not None else None
+        if lmode == "off":
+            items["lighting"] = {"status": "noop", "mode": "off", "note": "故意制造黑暗环境；不补光"}
+        else:
+            problem = True
+            items["lighting"] = {"status": "experimental_not_applied", "mode": lmode, "level": llevel,
+                                 "note": "World:SetLightByPos 数值范围/刷怪影响未真机验证，v0 未写入房间亮度"}
+            warnings.append(f"lighting.mode={lmode} 未应用：房间光照接口尚未真机验证；默认 moblock=true 仅先兜底锁刷怪")
+
+        if not items:
+            status = "noop"
+        elif any(x.get("status") in ("failed", "not_applied", "experimental_not_applied") for x in items.values()):
+            status = "partial" if applied_any else "not_applied"
+        elif applied_any:
+            status = "applied"
+        else:
+            status = "noop"
+        return {"status": status, "items": items, "warnings": warnings}
+
+    async def restore_baseline(self, baseline: dict[str, Any], context: dict[str, Any] | None = None) -> dict[str, Any]:
+        items: dict[str, Any] = {}
+        warnings: list[str] = []
+        applied_any = False
+        problem = False
+        baseline = baseline or {}
+
+        time_info = baseline.get("time") if isinstance(baseline.get("time"), dict) else None
+        if time_info and time_info.get("hour") is not None:
+            hour = int(time_info["hour"])
+            code = (
+                "local w = World\n"
+                "if not w then return 'ERR:no_world' end\n"
+                f"local ok, ret = pcall(function() return w:SetHours({_lua_num(hour)}) end)\n"
+                "if not ok or ret == false then return 'ERR:set_failed:' .. tostring(ret) end\n"
+                "return 'OK'\n"
+            )
+            try:
+                text = await self._ugc(code, "restore_time")
+                if text.startswith("OK"):
+                    items["time.hour"] = {"status": "applied", "restored": hour}
+                    applied_any = True
+                else:
+                    problem = True
+                    items["time.hour"] = {"status": "failed", "restored": hour, "detail": text[:200]}
+                    warnings.append(f"还原时间失败: {text[:160]}")
+            except TestEnvError as exc:
+                problem = True
+                items["time.hour"] = {"status": "failed", "detail": exc.message}
+                warnings.append(exc.message)
+        else:
+            items["time.hour"] = {"status": "skipped", "note": "基线无时间记录"}
+
+        weather_info = baseline.get("weather") if isinstance(baseline.get("weather"), dict) else None
+        if weather_info and weather_info.get("group") is not None and weather_info.get("id") is not None:
+            g, wid = int(weather_info["group"]), int(weather_info["id"])
+            code = (
+                "local w = World\n"
+                "if not w then return 'ERR:no_world' end\n"
+                f"local ok, ret = pcall(function() return w:SetGroupWeather({_lua_num(g)}, {_lua_num(wid)}) end)\n"
+                "if not ok or ret == false then return 'ERR:set_failed:' .. tostring(ret) end\n"
+                f"local okN, now = pcall(function() return w:GetGroupWeather({_lua_num(g)}) end)\n"
+                "return 'OK|now=' .. (okN and tostring(now) or 'ERR')\n"
+            )
+            try:
+                text = await self._ugc(code, "restore_weather")
+                if text.startswith("OK"):
+                    now = _to_num(_parse_kv(text[3:]).get("now"))
+                    ok = now == wid or now is None
+                    items["weather"] = {"status": "applied" if ok else "failed", "group": g, "restored": wid, "now": now}
+                    if ok:
+                        applied_any = True
+                    else:
+                        problem = True
+                        warnings.append(f"还原天气后回读不一致: 期望 {wid} 实际 {now}")
+                else:
+                    problem = True
+                    items["weather"] = {"status": "failed", "group": g, "restored": wid, "detail": text[:200]}
+                    warnings.append(f"还原天气失败: {text[:160]}")
+            except TestEnvError as exc:
+                problem = True
+                items["weather"] = {"status": "failed", "detail": exc.message}
+                warnings.append(exc.message)
+        else:
+            items["weather"] = {"status": "skipped", "note": "基线无天气记录"}
+
+        mob = baseline.get("moblock") if isinstance(baseline.get("moblock"), dict) else {}
+        if mob.get("backed_up"):
+            code = (
+                "local w = World\n"
+                "if not w then return 'ERR:no_world' end\n"
+                "local b = _G.__MWCE_ENV_MOB_BACKUP\n"
+                "if type(b) ~= 'table' then return 'ERR:no_backup' end\n"
+                "local ok, r = pcall(function() return w:SetWorldCreateMobRule(b) end)\n"
+                "if not ok or r == false then return 'ERR:set_failed:' .. tostring(r) end\n"
+                "return 'OK'\n"
+            )
+            try:
+                text = await self._ugc(code, "restore_mobs")
+                if text.startswith("OK"):
+                    items["moblock"] = {"status": "applied", "restored": True}
+                    applied_any = True
+                else:
+                    problem = True
+                    items["moblock"] = {"status": "failed", "detail": text[:200]}
+                    warnings.append(f"还原刷怪规则失败: {text[:160]}")
+            except TestEnvError as exc:
+                problem = True
+                items["moblock"] = {"status": "failed", "detail": exc.message}
+                warnings.append(exc.message)
+        else:
+            items["moblock"] = {"status": "skipped", "note": "基线无刷怪规则备份"}
+
+        # 只有本次实际冻结过时间才尝试恢复默认流速（无 getter，恢复值为假设）
+        state_ctx = (context or {}).get("state") if isinstance(context, dict) else None
+        freeze_item = None
+        if isinstance(state_ctx, dict):
+            its = state_ctx.get("items") if isinstance(state_ctx.get("items"), dict) else state_ctx
+            if isinstance(its, dict):
+                freeze_item = its.get("time.freeze")
+        if isinstance(freeze_item, dict) and str(freeze_item.get("status", "")).startswith("applied"):
+            code = (
+                "local w = World\n"
+                "if not w then return 'ERR:no_world' end\n"
+                "local ok, ret = pcall(function() return w:SetTimeVanishingSpeed(1) end)\n"
+                "if not ok or ret == false then return 'ERR:set_failed:' .. tostring(ret) end\n"
+                "return 'OK'\n"
+            )
+            try:
+                text = await self._ugc(code, "restore_time_speed")
+                if text.startswith("OK"):
+                    items["time.freeze"] = {"status": "applied_best_effort", "restored_speed": 1}
+                    applied_any = True
+                    warnings.append("时间流速已尝试设回 1（无读取接口，默认值未验证）")
+                else:
+                    problem = True
+                    items["time.freeze"] = {"status": "failed", "detail": text[:200]}
+                    warnings.append(f"恢复时间流速失败: {text[:160]}")
+            except TestEnvError as exc:
+                problem = True
+                items["time.freeze"] = {"status": "failed", "detail": exc.message}
+                warnings.append(exc.message)
+        else:
+            items["time.freeze"] = {"status": "skipped", "note": "本次未冻结时间"}
+
+        status = "applied" if applied_any and not problem else ("partial" if applied_any else "noop")
+        if problem and not applied_any:
+            status = "failed"
+        return {"status": status, "items": items, "warnings": warnings}
+
+    async def apply_player_pose(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        context = context or {}
+        player = context.get("player") if isinstance(context.get("player"), dict) else {}
+        items: dict[str, Any] = {}
+        warnings: list[str] = []
+        mode = player.get("input_mode") or "crosshair"
+        if mode == "cursor":
+            inp = getattr(self.session, "input", None)
+            if inp is not None and hasattr(inp, "cursor_release"):
+                try:
+                    await inp.cursor_release()
+                    items["input_mode"] = {"status": "applied", "mode": "cursor"}
+                except Exception as exc:
+                    items["input_mode"] = {"status": "failed", "mode": "cursor", "detail": str(exc)[:200]}
+                    warnings.append(f"切换光标态失败: {str(exc)[:160]}")
+            else:
+                items["input_mode"] = {"status": "not_applied", "mode": "cursor", "reason": "no_cursor_release"}
+                warnings.append("输入通道不支持 cursor_release，光标态未应用")
+        else:
+            items["input_mode"] = {"status": "assumed", "mode": "crosshair", "note": "保持当前准星态；v0 不做自动捕获"}
+
+        pose_pending = []
+        if player.get("yaw") is not None:
+            pose_pending.append("yaw")
+            items["yaw"] = {"status": "pending_real_game", "value": player.get("yaw")}
+        if player.get("pitch") is not None:
+            pose_pending.append("pitch")
+            items["pitch"] = {"status": "pending_real_game", "value": player.get("pitch")}
+        if player.get("look_at_world") is not None:
+            pose_pending.append("look_at")
+            items["look_at"] = {"status": "pending_real_game", "target_world": player.get("look_at_world")}
+        if pose_pending:
+            warnings.append(
+                "玩家朝向(" + ",".join(pose_pending) + ")需真机鼠标闭环；v0 仅记录声明，未自动对准"
+            )
+        status = "applied" if items.get("input_mode", {}).get("status") == "applied" and not pose_pending else "partial"
+        if not items:
+            status = "noop"
+        return {"status": status, "items": items, "warnings": warnings}

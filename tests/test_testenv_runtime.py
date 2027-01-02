@@ -1,0 +1,566 @@
+# -*- coding: utf-8 -*-
+"""测试环境运行时离线单测：EnvRuntime new/end/delete/use + CLI 接入（假 World/Backend）。
+
+    python tests/test_testenv_runtime.py -v
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+MODGEN_DIR = ROOT / "modgen"
+if str(MODGEN_DIR) not in sys.path:
+    sys.path.insert(0, str(MODGEN_DIR))
+
+from mwce_base import Coordinate  # noqa: E402
+from mwce_testenv import EnvRuntime, EnvSpec, EnvStore, TestEnvError, allocate_origin  # noqa: E402
+from mwce_testenv.cli import cmd_env  # noqa: E402
+
+
+BASE_SPEC = {
+    "name": "roomA",
+    "inner": [3, 3, 3],
+    "materials": {"floor": "stone", "walls": "stone", "ceiling": "stone"},
+    "player": {"pos": "center"},
+}
+
+
+def _key(coord) -> tuple[int, int, int]:
+    if isinstance(coord, Coordinate):
+        return coord.int_tuple()
+    if isinstance(coord, (list, tuple)):
+        return (int(coord[0]), int(coord[1]), int(coord[2]))
+    return (int(coord.x), int(coord.y), int(coord.z))
+
+
+class FakeWorld:
+    def __init__(self, *, fail_on_write_n=None, fail_positions=None):
+        self.blocks: dict[tuple[int, int, int], dict] = {}
+        self.writes: list[tuple[tuple[int, int, int], int]] = []
+        self.reads = 0
+        self.write_count = 0
+        self.fail_on_write_n = fail_on_write_n
+        self.fail_positions = set(tuple(p) for p in (fail_positions or []))
+
+    async def read_block(self, coord):
+        self.reads += 1
+        pos = _key(coord)
+        cur = self.blocks.get(pos)
+        return dict(cur) if cur is not None else {"id": 0, "data": 0}
+
+    async def write_block(self, coord, block_id, data=0, verify=True):
+        pos = _key(coord)
+        self.write_count += 1
+        if self.fail_on_write_n is not None and self.write_count == self.fail_on_write_n:
+            raise RuntimeError("fake write failure at n")
+        if pos in self.fail_positions:
+            raise RuntimeError(f"fake write failure at {pos}")
+        before = self.blocks.get(pos, {"id": 0, "data": 0})
+        after = {"id": int(block_id), "data": int(data)}
+        self.blocks[pos] = after
+        self.writes.append((pos, int(block_id)))
+        return {"pos": list(pos), "written": True, "before": dict(before), "after": dict(after), "verified": True}
+
+
+class FakeBackend:
+    def __init__(self, *, player_pos=(100, 70, 200), fail_teleport=False, fail_state=False, world_id="w1"):
+        self.player_pos = list(player_pos)
+        self.world_id = world_id
+        self.fail_teleport = fail_teleport
+        self.fail_state = fail_state
+        self.calls: list[tuple] = []
+        self.state_applied: list[dict] = []
+        self.restored: list[tuple] = []
+        self.poses: list[dict] = []
+
+    async def read_player_pos(self):
+        return list(self.player_pos)
+
+    async def world_identity(self):
+        return {"ok": True, "world_id": self.world_id, "warnings": []}
+
+    async def teleport_player(self, pos):
+        self.calls.append(("teleport", list(pos)))
+        if self.fail_teleport:
+            return {"ok": False, "detail": "fake teleport blocked", "requested": list(pos)}
+        self.player_pos = list(pos)
+        return {"ok": True, "requested": list(pos), "actual": list(pos), "readback": True}
+
+    async def capture_baseline(self, context):
+        self.calls.append(("capture_baseline", context))
+        return {
+            "available": True,
+            "player_pos": list(self.player_pos),
+            "world_id": self.world_id,
+            "time": {"hour": 8},
+            "weather": {"group": 1, "id": 2},
+            "moblock": {"backed_up": True},
+            "time_speed": {"restore_to": 1, "captured": False},
+            "lighting": {"captured": False},
+            "ui": {},
+            "test_params": {},
+            "warnings": [],
+        }
+
+    async def apply_state(self, state_plan, spec):
+        self.calls.append(("apply_state", state_plan))
+        if self.fail_state:
+            raise TestEnvError("state_apply_failed", "fake state fail")
+        self.state_applied.append(state_plan)
+        return {"status": "applied", "items": {"time.hour": {"status": "applied"}}, "warnings": []}
+
+    async def restore_baseline(self, baseline, context=None):
+        self.calls.append(("restore_baseline", baseline, context))
+        self.restored.append((baseline, context))
+        return {"status": "applied", "items": {}, "warnings": []}
+
+    async def apply_player_pose(self, pose_context):
+        self.calls.append(("apply_player_pose", pose_context))
+        self.poses.append(pose_context)
+        return {"status": "applied", "items": {}, "warnings": []}
+
+
+class RuntimeTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = EnvStore(self.tmp.name)
+        self.world = FakeWorld()
+        self.backend = FakeBackend()
+        self.runtime = EnvRuntime(world=self.world, backend=self.backend, store=self.store, world_id="w1")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _new(self, spec=None, origin=None, **kw):
+        return asyncio.run(self.runtime.new(spec or BASE_SPEC, origin or [10, 150, 20], **kw))
+
+
+class NewTests(RuntimeTestBase):
+    def test_new_builds_places_player_and_persists(self):
+        res = self._new()
+        rec = res["instance"]
+        self.assertEqual(rec["id"], "roomA@v1")
+        self.assertEqual(rec["state"], "active")
+        self.assertEqual(rec["runtime"]["phase"], "active")
+        self.assertEqual(rec["runtime"]["build"]["written"], rec["summary"]["build_ops"])
+        # 地板/封边/封顶真的写入假世界，平台中心是岩石 104
+        self.assertEqual(self.world.blocks[(11, 150, 21)], {"id": 104, "data": 0})
+        self.assertEqual(self.world.blocks[(10, 150, 20)], {"id": 104, "data": 0})
+        # 外包盒外保持空气；外包盒角上已写入封边方块
+        self.assertEqual(self.world.blocks.get((8, 150, 18), {"id": 0})["id"], 0)
+        self.assertEqual(self.world.blocks[(9, 150, 19)]["id"], 104)
+        # 玩家被传送到计划站位，原位置记在 baseline
+        self.assertEqual(self.backend.player_pos, [11, 151, 21])
+        self.assertEqual(self.backend.poses[-1]["player"]["station_world"], [11, 151, 21])
+        self.assertEqual(rec["baseline"]["player_pos"], [100, 70, 200])
+        self.assertIn("moblock", self.backend.state_applied[0])
+        # 备份玩家原位置发生在写入方块/传送之前
+        call_names = [c[0] for c in self.backend.calls]
+        self.assertEqual(call_names[0], "capture_baseline")
+        self.assertIn("apply_state", call_names)
+        self.assertIn("teleport", call_names)
+        # 重启存储仍存在
+        self.assertEqual(EnvStore(self.tmp.name).get_instance("roomA@v1")["state"], "active")
+
+    def test_new_auto_allocates_non_overlapping(self):
+        r1 = asyncio.run(self.runtime.new({"name": "roomA", "inner": [3, 3, 3]}, origin=None))
+        o1 = r1["origin"]
+        # 默认 origin 跟着玩家走，而不是绝对原点 (0, alt, 0)
+        self.assertEqual(o1, [124, 150, 200])
+        asyncio.run(self.runtime.end("roomA@v1", keep=True))
+        r2 = asyncio.run(self.runtime.new({"name": "roomB", "inner": [3, 3, 3]}, origin=None))
+        o2 = r2["origin"]
+        self.assertNotEqual(o1[:1] + o1[2:], o2[:1] + o2[2:])
+        rec1 = self.store.get_instance("roomA@v1")
+        rec2 = self.store.get_instance("roomB@v1")
+        b1min, b1max = rec1["outer_world"]["min"], rec1["outer_world"]["max"]
+        b2min, b2max = rec2["outer_world"]["min"], rec2["outer_world"]["max"]
+        overlap = not (
+            b1max[0] < b2min[0] or b2max[0] < b1min[0]
+            or b1max[2] < b2min[2] or b2max[2] < b1min[2]
+        )
+        self.assertFalse(overlap)
+        # allocate_origin 同样避开已有记录
+        o3 = allocate_origin(self.store, [3, 3, 3], world_id="w1")
+        self.assertNotIn(o3, [tuple(o1), tuple(o2)])
+        # 不同自己 world_id 的记录不参与避让（可回到同一起点）
+        o_other = allocate_origin(self.store, [3, 3, 3], world_id="w-other")
+        self.assertEqual(o_other, (0, 150, 0))
+
+    def test_new_rejects_non_empty_area_before_writing(self):
+        # origin=[10,150,20] 的外包盒最小角是 (9,150,19)；预检第一格就撞到已有方块
+        self.world.blocks[(9, 150, 19)] = {"id": 104, "data": 0}
+        with self.assertRaises(TestEnvError) as cm:
+            self._new()
+        self.assertEqual(cm.exception.kind, "area_not_empty")
+        self.assertEqual(self.world.writes, [])
+        self.assertEqual(self.store.list_instances(), [])
+
+    def test_new_dry_run_does_not_touch_world_or_store(self):
+        rt = EnvRuntime(world=None, backend=None, store=self.store)
+        res = asyncio.run(rt.new(BASE_SPEC, origin=[10, 150, 20], dry_run=True))
+        self.assertTrue(res["dry_run"])
+        self.assertIsNone(res["instance"])
+        self.assertEqual(res["plan"]["player"]["station_world"], [11, 151, 21])
+        self.assertEqual(self.store.list_instances(), [])
+        self.assertEqual(asyncio.run(rt.new(BASE_SPEC, dry_run=True))["origin"], [0, 150, 0])
+
+    def test_new_rejects_when_active_exists(self):
+        self._new()
+        writes_before = len(self.world.writes)
+        with self.assertRaises(TestEnvError) as cm:
+            self._new({"name": "roomB", "inner": [3, 3, 3]}, origin=[30, 150, 20])
+        self.assertEqual(cm.exception.kind, "active_env_exists")
+        self.assertEqual(len(self.store.list_instances()), 1)
+        self.assertEqual(len(self.world.writes), writes_before)
+
+    def test_new_requires_player_pos_baseline(self):
+        async def no_pos(ctx):
+            return {"available": False, "player_pos": None, "warnings": ["ugc unavailable"]}
+        self.backend.capture_baseline = no_pos
+        with self.assertRaises(TestEnvError) as cm:
+            self._new()
+        self.assertEqual(cm.exception.kind, "player_pos_unavailable")
+        self.assertEqual(self.world.writes, [])
+        self.assertEqual(self.store.list_instances(), [])
+
+    def test_new_named_targets_objects(self):
+        spec = {
+            "name": "multi",
+            "inner": [4, 4, 4],
+            "materials": {"floor": "stone", "walls": "stone", "ceiling": "stone"},
+            "objects": [{"name": "special_menu", "parts": [
+                {"offset": [0, 1, 0], "block": "stone"},
+                {"offset": [0, 1, 1], "block": 104},
+            ], "click_target": 1}],
+            "action": {"type": "click", "target": "special_menu"},
+        }
+        res = self._new(spec, origin=[10, 150, 20])
+        plan = res["plan"]
+        self.assertEqual(plan["objects"][0]["name"], "special_menu")
+        self.assertEqual(plan["objects"][0]["status"], "placed_auto")
+        # 对象方块的 click_world 已写入假世界
+        click_world = plan["objects"][0]["click_world"]
+        self.assertEqual(self.world.blocks[tuple(click_world)]["id"], 104)
+        # 对象两格都已写入（offset y=1 落在内部空气第 2 层）
+        for part in plan["objects"][0]["parts"]:
+            self.assertEqual(self.world.blocks[tuple(part["world"])]["id"], 104)
+
+    def test_build_failure_rolls_back_and_removes_record(self):
+        world = FakeWorld(fail_on_write_n=5)
+        rt = EnvRuntime(world=world, backend=self.backend, store=self.store)
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(rt.new(BASE_SPEC, origin=[10, 150, 20]))
+        self.assertEqual(cm.exception.kind, "build_failed")
+        rb = cm.exception.detail["rollback"]
+        self.assertTrue(rb["ok"])
+        self.assertEqual(rb["restored"], 4)
+        self.assertEqual(self.store.list_instances(), [])
+        self.assertEqual(len(world.writes), 8)  # 4 次建 + 4 次回滚；第 5 次写抛错未产生写入记录
+        # 外包盒内全部回到空气
+        for y in range(150, 155):
+            for z in range(19, 24):
+                for x in range(9, 14):
+                    self.assertEqual(world.blocks.get((x, y, z), {"id": 0})["id"], 0)
+        logs = self.store.list_cleanup()
+        self.assertEqual(logs[-1]["mode"], "new_build_failed")
+        self.assertTrue(logs[-1]["cleared"])
+        self.assertEqual(logs[-1]["instance"], "roomA@v1")
+
+    def test_teleport_failure_aborts_cleans_and_removes_record(self):
+        self.backend.fail_teleport = True
+        with self.assertRaises(TestEnvError) as cm:
+            self._new()
+        self.assertEqual(cm.exception.kind, "teleport_failed")
+        abort = cm.exception.detail["abort"]
+        self.assertTrue(abort["cleaned"])
+        self.assertTrue(abort["record_deleted"])
+        self.assertEqual(self.store.list_instances(), [])
+        self.assertEqual(len(self.backend.restored), 1)
+        for y in range(150, 155):
+            for z in range(19, 24):
+                for x in range(9, 14):
+                    self.assertEqual(self.world.blocks.get((x, y, z), {"id": 0})["id"], 0)
+        self.assertEqual(self.store.list_cleanup()[-1]["mode"], "new_rollback")
+
+    def test_state_failure_aborts_cleans_and_removes_record(self):
+        self.backend.fail_state = True
+        with self.assertRaises(TestEnvError) as cm:
+            self._new()
+        self.assertEqual(cm.exception.kind, "state_apply_failed")
+        self.assertTrue(cm.exception.detail["abort"]["cleaned"])
+        self.assertEqual(self.store.list_instances(), [])
+        self.assertEqual(self.store.list_cleanup()[-1]["cleared"], True)
+
+
+class EndDeleteTests(RuntimeTestBase):
+    def test_end_clears_and_returns_player(self):
+        self._new()
+        res = asyncio.run(self.runtime.end("roomA@v1"))
+        self.assertEqual(res["status"], "ended")
+        self.assertTrue(res["cleared"])
+        self.assertEqual(self.backend.player_pos, [100, 70, 200])
+        self.assertEqual(len(self.backend.restored), 1)
+        self.assertEqual(self.store.list_instances(), [])
+        for y in range(150, 155):
+            for z in range(19, 24):
+                for x in range(9, 14):
+                    self.assertEqual(self.world.blocks.get((x, y, z), {"id": 0})["id"], 0)
+        self.assertEqual(self.store.list_cleanup()[-1]["cleared"], True)
+        # 重复 end 幂等：按 id 查清理日志
+        again = asyncio.run(self.runtime.end("roomA@v1"))
+        self.assertEqual(again["status"], "already_ended")
+        self.assertTrue(again["already_ended"])
+        # 无 active 时省略 ref 也返回 already_ended
+        none_res = asyncio.run(self.runtime.end())
+        self.assertEqual(none_res["status"], "already_ended")
+        # 未知引用报 not_found
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(self.runtime.end("ghost"))
+        self.assertEqual(cm.exception.kind, "not_found")
+
+    def test_end_keep_freezes_and_use_reactivates_repairs(self):
+        self._new()
+        floor_pos = (11, 150, 21)
+        self.assertEqual(self.world.blocks[floor_pos]["id"], 104)
+        res = asyncio.run(self.runtime.end("roomA@v1", keep=True))
+        self.assertEqual(res["status"], "kept")
+        self.assertTrue(res["kept"])
+        self.assertFalse(res["cleared"])
+        rec = self.store.get_instance("roomA@v1")
+        self.assertEqual(rec["state"], "kept")
+        self.assertTrue(rec["immutable"])
+        self.assertEqual(self.backend.player_pos, [100, 70, 200])
+        self.assertEqual(self.world.blocks[floor_pos]["id"], 104)
+        self.assertEqual(self.store.list_cleanup()[-1]["kept"], True)
+        # 再次 keep end 对 kept 是幂等 already_ended
+        again = asyncio.run(self.runtime.end("roomA@v1"))
+        self.assertEqual(again["status"], "already_ended")
+        self.assertTrue(again["already_ended"])
+        # 破坏地板后 use：原地补修方块、传送回保存站位、重放状态
+        self.world.blocks[floor_pos] = {"id": 0, "data": 0}
+        tele_before = len([c for c in self.backend.calls if c[0] == "teleport"])
+        use_res = asyncio.run(self.runtime.use("roomA"))
+        self.assertEqual(use_res["status"], "activated")
+        self.assertFalse(use_res["already_active"])
+        self.assertEqual(self.world.blocks[floor_pos]["id"], 104)
+        self.assertGreaterEqual(use_res["repair"]["repaired_count"], 1)
+        self.assertEqual(self.backend.player_pos, [11, 151, 21])
+        self.assertEqual(len([c for c in self.backend.calls if c[0] == "teleport"]), tele_before + 1)
+        self.assertEqual(len(self.backend.state_applied), 2)
+        rec2 = self.store.get_instance("roomA@v1")
+        self.assertEqual(rec2["state"], "active")
+        self.assertFalse(rec2["immutable"])
+        self.assertEqual(rec2["runtime"]["last_use"]["from_state"], "kept")
+        self.assertEqual(use_res["named_targets"], {})
+        self.assertEqual(use_res["stations_world"]["center"], [11, 151, 21])
+        # 已经 active 再次 use：幂等
+        again2 = asyncio.run(self.runtime.use("roomA@v1"))
+        self.assertEqual(again2["status"], "already_active")
+        self.assertTrue(again2["already_active"])
+
+    def test_spec_cleanup_keep_survives_end_without_keep_flag(self):
+        self._new({"name": "roomKeep", "inner": [3, 3, 3], "cleanup": "keep"})
+        res = asyncio.run(self.runtime.end("roomKeep@v1"))
+        self.assertEqual(res["status"], "kept")
+        self.assertEqual(self.store.get_instance("roomKeep@v1")["state"], "kept")
+        self.assertEqual(self.store.get_instance("roomKeep@v1")["cleanup_policy"], "keep")
+
+    def test_delete_active_and_kept(self):
+        self._new({"name": "activeOne", "inner": [3, 3, 3]}, origin=[10, 150, 20])
+        # 建 A 后保留，再建 B active；删除 B（active）
+        asyncio.run(self.runtime.end("activeOne@v1", keep=True))
+        self._new({"name": "activeTwo", "inner": [3, 3, 3]}, origin=[30, 150, 20])
+        self.assertEqual(self.backend.player_pos, [31, 151, 21])
+        res_b = asyncio.run(self.runtime.delete("activeTwo@v1"))
+        self.assertTrue(res_b["deleted"])
+        self.assertTrue(res_b["cleared"])
+        self.assertEqual(self.backend.player_pos, [100, 70, 200])
+        self.assertEqual(self.store.get_instance("activeTwo@v1"), None)
+        # 删 kept A：不动玩家位置、不改全局状态
+        tele_count = len([c for c in self.backend.calls if c[0] == "teleport"])
+        restore_count = len(self.backend.restored)
+        self.backend.player_pos = [77, 88, 99]
+        res_a = asyncio.run(self.runtime.delete("activeOne@v1"))
+        self.assertTrue(res_a["deleted"])
+        self.assertTrue(res_a["cleared"])
+        self.assertEqual(self.backend.player_pos, [77, 88, 99])
+        self.assertEqual(len([c for c in self.backend.calls if c[0] == "teleport"]), tele_count)
+        self.assertEqual(len(self.backend.restored), restore_count)
+        self.assertEqual(self.store.list_instances(), [])
+        # 再删一次返回 already_deleted
+        again = asyncio.run(self.runtime.delete("activeOne@v1"))
+        self.assertEqual(again["status"], "already_deleted")
+        self.assertTrue(again["already_deleted"])
+        self.assertFalse(again["deleted"])
+
+    def test_cleanup_incomplete_keeps_record_and_retry_works(self):
+        self._new()
+        floor_pos = (11, 150, 21)
+        self.world.fail_positions.add(floor_pos)
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(self.runtime.end("roomA@v1"))
+        self.assertEqual(cm.exception.kind, "cleanup_incomplete")
+        self.assertEqual(cm.exception.detail["residual_count"], 1)
+        self.assertEqual(cm.exception.detail["residual"][0]["pos"], list(floor_pos))
+        rec = self.store.get_instance("roomA@v1")
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["state"], "active")
+        self.assertEqual(self.backend.player_pos, [100, 70, 200])
+        self.assertEqual(self.store.list_cleanup()[-1]["cleared"], False)
+        # 解除故障后重试 end 成功
+        self.world.fail_positions.discard(floor_pos)
+        res = asyncio.run(self.runtime.end("roomA@v1"))
+        self.assertEqual(res["status"], "ended")
+        self.assertTrue(res["cleared"])
+        self.assertEqual(self.store.get_instance("roomA@v1"), None)
+        self.assertEqual(self.world.blocks[floor_pos]["id"], 0)
+
+    def test_restore_player_failure_keeps_active_uncleared(self):
+        self._new()
+        self.backend.fail_teleport = True
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(self.runtime.end("roomA@v1"))
+        self.assertEqual(cm.exception.kind, "restore_player_failed")
+        rec = self.store.get_instance("roomA@v1")
+        self.assertEqual(rec["state"], "active")
+        self.assertEqual(len(self.backend.restored), 0)
+        self.assertEqual(self.world.blocks[(11, 150, 21)]["id"], 104)
+        # 恢复后重试 end 成功
+        self.backend.fail_teleport = False
+        res = asyncio.run(self.runtime.end("roomA@v1"))
+        self.assertEqual(res["status"], "ended")
+
+
+class UseTests(RuntimeTestBase):
+    def test_world_mismatch_blocks_use_and_keeps_snapshot(self):
+        self._new()
+        asyncio.run(self.runtime.end("roomA@v1", keep=True))
+        self.backend.world_id = "w2"
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(self.runtime.use("roomA@v1"))
+        self.assertEqual(cm.exception.kind, "world_mismatch")
+        rec = self.store.get_instance("roomA@v1")
+        self.assertEqual(rec["state"], "kept")
+        self.assertTrue(rec["immutable"])
+        self.assertEqual(self.store.active_instances(), [])
+
+    def test_use_blocked_when_other_active(self):
+        self._new({"name": "roomA", "inner": [3, 3, 3]}, origin=[10, 150, 20])
+        asyncio.run(self.runtime.end("roomA@v1", keep=True))
+        self._new({"name": "roomB", "inner": [3, 3, 3]}, origin=[30, 150, 20])
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(self.runtime.use("roomA@v1"))
+        self.assertEqual(cm.exception.kind, "active_env_exists")
+        self.assertEqual(self.store.get_instance("roomA@v1")["state"], "kept")
+        self.assertEqual(self.store.get_instance("roomB@v1")["state"], "active")
+
+    def test_repair_failure_rolls_back_kept_state(self):
+        self._new()
+        asyncio.run(self.runtime.end("roomA@v1", keep=True))
+        floor_pos = (11, 150, 21)
+        self.world.blocks[floor_pos] = {"id": 0, "data": 0}
+        self.world.fail_positions.add(floor_pos)
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(self.runtime.use("roomA@v1"))
+        self.assertEqual(cm.exception.kind, "repair_failed")
+        rec = self.store.get_instance("roomA@v1")
+        self.assertEqual(rec["state"], "kept")
+        self.assertTrue(rec["immutable"])
+        self.assertEqual(self.store.active_instances(), [])
+
+    def test_manual_object_pending_warning(self):
+        spec = {
+            "name": "manualObj",
+            "inner": [4, 4, 4],
+            "objects": [{"name": "pair", "placement": "manual", "parts": [
+                {"offset": [0, 1, 0], "block": "stone"},
+                {"offset": [0, 1, 1], "block": 104},
+            ]}],
+        }
+        self._new(spec)
+        rec = self.store.get_instance("manualObj@v1")
+        self.assertEqual(rec["objects"][0]["status"], "pending_manual")
+        use_res = asyncio.run(self.runtime.use("manualObj@v1"))
+        self.assertEqual(use_res["status"], "already_active")
+        self.assertTrue(any("pending_manual" in w for w in use_res["warnings"]))
+        self.assertEqual(use_res["named_targets"]["pair"]["status"], "pending_manual")
+
+
+class CliRuntimeTests(RuntimeTestBase):
+    def setUp(self):
+        super().setUp()
+        self.spec_path = Path(self.tmp.name) / "spec.json"
+        self.spec_path.write_text(json.dumps(BASE_SPEC, ensure_ascii=False), encoding="utf-8")
+
+    def _ns(self, **kw):
+        base = {
+            "cmd": "env", "out": None, "bedrock_id": None, "env_cmd": None,
+            "spec_file": str(self.spec_path), "origin": None, "alt": 150,
+            "name": None, "owid": None, "world_id": "w1", "keep": False,
+            "dry_run": False, "ref": None,
+        }
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    def test_cli_new_end_list_show_use_save_preset(self):
+        out = cmd_env(self._ns(env_cmd="new", origin=[10, 150, 20]), store=self.store, runtime=self.runtime)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["action"], "env.new")
+        self.assertEqual(out["data"]["instance"]["id"], "roomA@v1")
+        # list / show 别名
+        out_l = cmd_env(self._ns(env_cmd="list"), store=self.store, runtime=self.runtime)
+        self.assertTrue(out_l["ok"])
+        self.assertEqual(out_l["action"], "env.list")
+        self.assertEqual([i["id"] for i in out_l["data"]["instances"]], ["roomA@v1"])
+        out_s = cmd_env(self._ns(env_cmd="show", ref="roomA@v1"), store=self.store, runtime=self.runtime)
+        self.assertTrue(out_s["ok"])
+        self.assertEqual(out_s["data"]["instance"]["id"], "roomA@v1")
+        # save-preset 从实例反存稀疏预设
+        out_sp = cmd_env(
+            self._ns(env_cmd="save-preset", ref="roomA@v1", preset_name="roomPreset", include="inner,materials,player"),
+            store=self.store, runtime=self.runtime,
+        )
+        self.assertTrue(out_sp["ok"], out_sp)
+        self.assertEqual(out_sp["action"], "env.save-preset")
+        self.assertEqual(out_sp["data"]["preset"]["name"], "roomPreset")
+        self.assertEqual(set(out_sp["data"]["preset"]["saved_fields"]), {"inner", "materials", "player"})
+        self.assertEqual(set(out_sp["data"]["preset"]["spec"].keys()), {"inner", "materials", "player"})
+        # end --keep 再 use
+        out_end = cmd_env(self._ns(env_cmd="end", ref="roomA@v1", keep=True), store=self.store, runtime=self.runtime)
+        self.assertTrue(out_end["ok"], out_end)
+        self.assertEqual(out_end["action"], "env.end")
+        self.assertEqual(out_end["data"]["status"], "kept")
+        out_use = cmd_env(self._ns(env_cmd="use", ref="roomA@v1"), store=self.store, runtime=self.runtime)
+        self.assertTrue(out_use["ok"], out_use)
+        self.assertEqual(out_use["action"], "env.use")
+        self.assertEqual(out_use["data"]["status"], "activated")
+        out_del = cmd_env(self._ns(env_cmd="delete", ref="roomA@v1"), store=self.store, runtime=self.runtime)
+        self.assertTrue(out_del["ok"], out_del)
+        self.assertEqual(out_del["action"], "env.delete")
+        self.assertTrue(out_del["data"]["deleted"])
+
+    def test_cli_new_dry_run_needs_no_game(self):
+        out = cmd_env(self._ns(env_cmd="new", dry_run=True, origin=[10, 150, 20]), store=self.store)
+        self.assertTrue(out["ok"], out)
+        self.assertTrue(out["data"]["dry_run"])
+        self.assertEqual(self.store.list_instances(), [])
+
+    def test_cli_runtime_error_envelope(self):
+        out = cmd_env(self._ns(env_cmd="delete", ref="ghost"), store=self.store, runtime=self.runtime)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["data"]["status"], "already_deleted")
+        out2 = cmd_env(self._ns(env_cmd="use", ref="ghost"), store=self.store, runtime=self.runtime)
+        self.assertFalse(out2["ok"])
+        self.assertEqual(out2["error"]["kind"], "not_found")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
