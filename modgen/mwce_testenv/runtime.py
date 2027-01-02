@@ -163,6 +163,63 @@ class EnvRuntime:
     def _coord(pos: Any) -> Coordinate:
         return Coordinate(int(pos[0]), int(pos[1]), int(pos[2]), space="world")
 
+    async def _read_blocks(self, world: Any, positions: list[Any]) -> list[dict[str, Any]]:
+        """优先用 World 通道的批量读（单次 Lua）；没有批量接口则逐格回退。"""
+        coords = [self._coord(p) for p in positions]
+        batch_fn = getattr(world, "read_blocks", None)
+        if callable(batch_fn):
+            return await batch_fn(coords)
+        out: list[dict[str, Any]] = []
+        for coord in coords:
+            try:
+                blk = await world.read_block(coord)
+                if isinstance(blk, dict):
+                    out.append({"ok": True, "id": blk.get("id"), "data": blk.get("data", 0)})
+                elif blk is None:
+                    out.append({"ok": True, "id": None, "data": None})
+                else:
+                    out.append({"ok": True, "id": blk, "data": 0})
+            except Exception as exc:
+                out.append({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
+        return out
+
+    async def _write_blocks(
+        self, world: Any, items: list[tuple[Any, int, int]], *, verify: bool = True, stop_on_error: bool = True
+    ) -> list[dict[str, Any]]:
+        """优先用 World 通道的批量写（单次 Lua）；没有批量接口则逐格回退。"""
+        batch_fn = getattr(world, "write_blocks", None)
+        if callable(batch_fn):
+            return await batch_fn(
+                [(self._coord(p), int(bid), int(data)) for p, bid, data in items],
+                verify=verify, stop_on_error=stop_on_error,
+            )
+        out: list[dict[str, Any]] = []
+        for pos, bid, data in items:
+            coord = self._coord(pos)
+            entry: dict[str, Any] = {
+                "ok": False, "pos": [int(pos[0]), int(pos[1]), int(pos[2])],
+                "before": None, "after": None, "verified": None, "stage": "",
+            }
+            try:
+                before = await world.read_block(coord)
+                if isinstance(before, dict):
+                    entry["before"] = {"id": int(before.get("id", 0)), "data": int(before.get("data", 0) or 0)}
+                res = await world.write_block(coord, int(bid), data=int(data), verify=verify)
+                after = res.get("after") if isinstance(res, dict) else None
+                if isinstance(after, dict):
+                    entry["after"] = {"id": int(after.get("id", 0)), "data": int(after.get("data", 0) or 0)}
+                entry["verified"] = bool(res.get("verified")) if isinstance(res, dict) else bool(verify)
+                entry["ok"] = True
+            except Exception as exc:
+                entry["error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
+                entry["stage"] = "write"
+                out.append(entry)
+                if stop_on_error:
+                    break
+                continue
+            out.append(entry)
+        return out
+
     async def _check_area_empty(self, plan: EnvPlan) -> None:
         """建环境前确认外包盒全是空气，避免覆盖/清场时破坏世界原有方块。"""
         world = self._require_world()
@@ -171,86 +228,154 @@ class EnvRuntime:
         ox, oy, oz = int(origin.x), int(origin.y), int(origin.z)
         wmin = (ox - 1, oy, oz - 1)
         wmax = (ox + inner.x, oy + inner.y + 1, oz + inner.z)
+        positions = [
+            (x, y, z)
+            for y in range(wmin[1], wmax[1] + 1)
+            for z in range(wmin[2], wmax[2] + 1)
+            for x in range(wmin[0], wmax[0] + 1)
+        ]
+        try:
+            results = await self._read_blocks(world, positions)
+        except Exception as exc:
+            raise TestEnvError(
+                "area_check_failed",
+                f"检查测试环境目标区域失败: {exc}",
+                hint="确认游戏处于已加载的试玩态且 World 通道可用；未写入任何方块",
+                detail={"outer_world": {"min": list(wmin), "max": list(wmax)}, "error": str(exc)[:200]},
+            ) from exc
+        if len(results) != len(positions):
+            raise TestEnvError(
+                "area_check_failed",
+                f"检查测试环境目标区域返回数量异常：期望 {len(positions)} 实际 {len(results)}",
+                hint="确认 World 通道批量读取结果完整；未写入任何方块",
+                detail={"outer_world": {"min": list(wmin), "max": list(wmax)}},
+            )
         checked = 0
-        for y in range(wmin[1], wmax[1] + 1):
-            for z in range(wmin[2], wmax[2] + 1):
-                for x in range(wmin[0], wmax[0] + 1):
-                    checked += 1
-                    try:
-                        block = await world.read_block(self._coord((x, y, z)))
-                    except Exception as exc:
-                        raise TestEnvError(
-                            "area_check_failed",
-                            f"检查测试环境目标区域失败（world={[x, y, z]}）: {exc}",
-                            hint="确认游戏处于已加载的试玩态且 World 通道可用；未写入任何方块",
-                            detail={"world": [x, y, z], "checked": checked, "error": str(exc)[:200]},
-                        ) from exc
-                    bid = block.get("id", 0) if isinstance(block, dict) else block
-                    try:
-                        bid_int = int(bid or 0)
-                    except Exception:
-                        bid_int = -1
-                    if bid_int != 0:
-                        raise TestEnvError(
-                            "area_not_empty",
-                            f"测试环境目标区域已有方块（world={[x, y, z]}，block_id={bid_int}），拒绝覆盖",
-                            hint="换一个 origin，或先清理该区域后重试；未写入任何方块",
-                            detail={
-                                "world": [x, y, z],
-                                "block_id": bid_int,
-                                "checked": checked,
-                                "outer_world": {"min": list(wmin), "max": list(wmax)},
-                            },
-                        )
+        for (x, y, z), res in zip(positions, results):
+            checked += 1
+            if not isinstance(res, dict) or not res.get("ok") or res.get("id") is None:
+                err = res.get("error") if isinstance(res, dict) else f"bad result: {res!r}"
+                raise TestEnvError(
+                    "area_check_failed",
+                    f"检查测试环境目标区域失败（world={[x, y, z]}）: {err}",
+                    hint="确认游戏处于已加载的试玩态且 World 通道可用；未写入任何方块",
+                    detail={"world": [x, y, z], "checked": checked, "error": str(err)[:200]},
+                )
+            try:
+                bid_int = int(res.get("id") or 0)
+            except Exception:
+                bid_int = -1
+            if bid_int != 0:
+                raise TestEnvError(
+                    "area_not_empty",
+                    f"测试环境目标区域已有方块（world={[x, y, z]}，block_id={bid_int}），拒绝覆盖",
+                    hint="换一个 origin，或先清理该区域后重试；未写入任何方块",
+                    detail={
+                        "world": [x, y, z],
+                        "block_id": bid_int,
+                        "checked": checked,
+                        "outer_world": {"min": list(wmin), "max": list(wmax)},
+                    },
+                )
         return None
 
     async def _apply_build_ops(self, plan: EnvPlan) -> dict[str, Any]:
         world = self._require_world()
+        items = [(tuple(int(v) for v in op.world), int(op.block.id), 0) for op in plan.build_ops]
+        total = len(items)
+        if total == 0:
+            return {"written": 0, "total": 0}
+        try:
+            results = await self._write_blocks(world, items, verify=True, stop_on_error=True)
+        except Exception as exc:
+            # 批量调用整体异常（如超时）：外包盒已预检为空，按全部规划位置写空气兜底回滚
+            rollback = await self._rollback_writes([(pos, {"id": 0, "data": 0}) for pos, _, _ in items])
+            raise TestEnvError(
+                "build_failed",
+                f"建环境批量写入方块失败: {exc}",
+                hint="已尝试把规划位置回滚为空；若回滚不完整，保留的实例记录会给出残留位置",
+                detail={
+                    "op_index": 0, "role": None, "world": list(items[0][0]), "block_id": items[0][1],
+                    "total_ops": total, "written_before_failure": 0, "rollback": rollback,
+                    "error": {"type": type(exc).__name__, "message": str(exc)[:300]},
+                },
+            ) from exc
+        ok_count = 0
+        failed_entry: dict[str, Any] | None = None
+        failed_index = -1
         written: list[tuple[tuple[int, int, int], dict[str, Any] | None]] = []
-        total = len(plan.build_ops)
-        for i, op in enumerate(plan.build_ops):
-            pos = tuple(int(v) for v in op.world)
-            try:
-                res = await world.write_block(self._coord(pos), int(op.block.id), data=0, verify=True)
-            except Exception as exc:
-                rollback = await self._rollback_writes(written)
-                raise TestEnvError(
-                    "build_failed",
-                    f"建环境写入方块失败（第 {i + 1}/{total} 个，role={op.role}，world={list(pos)}）: {exc}",
-                    hint="已尝试回滚本次写入；若回滚不完整，保留的实例记录会给出残留位置",
-                    detail={
-                        "op_index": i,
-                        "role": op.role,
-                        "world": list(pos),
-                        "block_id": int(op.block.id),
-                        "total_ops": total,
-                        "written_before_failure": len(written),
-                        "rollback": rollback,
-                        "error": {"type": type(exc).__name__, "message": str(exc)[:300]},
-                    },
-                ) from exc
-            before = res.get("before") if isinstance(res, dict) else None
-            if not isinstance(before, dict) or before.get("id") is None:
-                before = None
-            written.append((pos, before))
-        return {"written": len(written), "total": total}
+        for i, res in enumerate(results):
+            if not isinstance(res, dict):
+                failed_entry = {"ok": False, "error": f"bad write result: {res!r}", "stage": "write"}
+                failed_index = i
+                break
+            if res.get("ok"):
+                ok_count += 1
+                before = res.get("before") if isinstance(res.get("before"), dict) else None
+                if before is not None:
+                    before = {"id": int(before.get("id", 0)), "data": int(before.get("data", 0) or 0)}
+                written.append((items[i][0], before))
+            else:
+                failed_entry = res
+                failed_index = i
+                break
+        if failed_entry is not None or len(results) < total and failed_index < 0:
+            if failed_index < 0:
+                failed_index = len(results)
+                failed_entry = {"ok": False, "error": "批量写入提前结束但没有失败返回", "stage": "write"}
+            rollback = await self._rollback_writes(written)
+            pos = items[failed_index][0]
+            role = plan.build_ops[failed_index].role if failed_index < len(plan.build_ops) else None
+            bid = items[failed_index][1]
+            err_msg = str(failed_entry.get("error") or "unknown batch write failure")
+            err_stage = failed_entry.get("stage") or "write"
+            raise TestEnvError(
+                "build_failed",
+                f"建环境写入方块失败（第 {failed_index + 1}/{total} 个，role={role}，world={list(pos)}）: {err_msg}",
+                hint="已尝试回滚本次写入；若回滚不完整，保留的实例记录会给出残留位置",
+                detail={
+                    "op_index": failed_index,
+                    "role": role,
+                    "world": list(pos),
+                    "block_id": bid,
+                    "total_ops": total,
+                    "written_before_failure": len(written),
+                    "failure_stage": err_stage,
+                    "rollback": rollback,
+                    "error": {"type": "batch_write_failed", "message": err_msg[:300]},
+                },
+            )
+        return {"written": ok_count, "total": total}
 
     async def _rollback_writes(self, written: list[tuple[tuple[int, int, int], dict[str, Any] | None]]) -> dict[str, Any]:
         world = self._require_world()
         restored = 0
         skipped_unknown_before = 0
         failed: list[dict[str, Any]] = []
+        targets: list[tuple[tuple[int, int, int], int, int]] = []
         for pos, before in reversed(written):
             if before is None:
                 skipped_unknown_before += 1
                 continue
-            try:
-                bid = int(before.get("id", 0))
-                bdata = int(before.get("data", 0) or 0)
-                await world.write_block(self._coord(pos), bid, data=bdata, verify=True)
+            targets.append((tuple(pos), int(before.get("id", 0)), int(before.get("data", 0) or 0)))
+        if not targets:
+            return {"ok": skipped_unknown_before == 0, "restored": 0, "skipped_unknown_before": skipped_unknown_before,
+                    "failed": [], "failed_count": 0}
+        try:
+            results = await self._write_blocks(world, targets, verify=True, stop_on_error=False)
+        except Exception as exc:
+            return {
+                "ok": False, "restored": 0, "skipped_unknown_before": skipped_unknown_before,
+                "failed": [{"pos": list(p), "error": str(exc)[:200]} for p, _, _ in targets],
+                "failed_count": len(targets),
+            }
+        for idx, (pos, _bid, _data) in enumerate(targets):
+            res = results[idx] if idx < len(results) else {"ok": False, "error": "missing rollback result"}
+            if isinstance(res, dict) and res.get("ok"):
                 restored += 1
-            except Exception as exc:
-                failed.append({"pos": list(pos), "error": str(exc)[:200]})
+            else:
+                err = res.get("error") if isinstance(res, dict) else str(res)
+                failed.append({"pos": list(pos), "error": str(err)[:200]})
         return {
             "ok": not failed and skipped_unknown_before == 0,
             "restored": restored,
@@ -265,33 +390,61 @@ class EnvRuntime:
         if box is None:
             raise TestEnvError("invalid_record", f"实例 {record.get('id')} 缺少 outer_world 清场范围")
         (x0, y0, z0), (x1, y1, z1) = box
+        positions = [
+            (x, y, z)
+            for y in range(y0, y1 + 1)
+            for z in range(z0, z1 + 1)
+            for x in range(x0, x1 + 1)
+        ]
+        total = len(positions)
         cleared = 0
         already_air = 0
-        total = 0
         residual: list[dict[str, Any]] = []
-        for y in range(y0, y1 + 1):
-            for z in range(z0, z1 + 1):
-                for x in range(x0, x1 + 1):
-                    total += 1
-                    pos = (x, y, z)
-                    cur = None
-                    try:
-                        cur = await world.read_block(self._coord(pos))
-                    except Exception as exc:
-                        residual.append({"pos": list(pos), "error": f"read_failed: {str(exc)[:180]}"})
-                        continue
-                    if isinstance(cur, dict) and cur.get("id") is not None:
-                        try:
-                            if int(cur.get("id")) == 0 and int(cur.get("data", 0) or 0) == 0:
-                                already_air += 1
-                                continue
-                        except Exception:
-                            pass
-                    try:
-                        await world.write_block(self._coord(pos), 0, data=0, verify=True)
+        try:
+            read_results = await self._read_blocks(world, positions)
+        except Exception as exc:
+            raise TestEnvError(
+                "cleanup_incomplete",
+                f"清场读取方块失败: {exc}",
+                hint="检查 World 通道后重试 env end / env delete",
+                detail={"range": {"min": [x0, y0, z0], "max": [x1, y1, z1]}, "error": str(exc)[:200]},
+            ) from exc
+        to_clear: list[tuple[tuple[int, int, int], dict[str, Any] | None]] = []
+        for pos, rr in zip(positions, read_results):
+            if not isinstance(rr, dict) or not rr.get("ok") or rr.get("id") is None:
+                err = rr.get("error") if isinstance(rr, dict) else f"bad read result: {rr!r}"
+                residual.append({"pos": list(pos), "error": f"read_failed: {str(err)[:180]}"})
+                continue
+            try:
+                bid = int(rr.get("id") or 0)
+                bdata = int(rr.get("data", 0) or 0)
+            except Exception:
+                bid, bdata = -1, -1
+            if bid == 0 and bdata == 0:
+                already_air += 1
+                continue
+            to_clear.append((pos, {"id": bid, "data": bdata}))
+        if to_clear:
+            try:
+                write_results = await self._write_blocks(
+                    world, [(pos, 0, 0) for pos, _cur in to_clear], verify=True, stop_on_error=False
+                )
+            except Exception as exc:
+                for pos, cur in to_clear:
+                    residual.append({"pos": list(pos), "error": f"write_failed: {str(exc)[:200]}", "current": cur})
+            else:
+                for idx, (pos, cur) in enumerate(to_clear):
+                    wr = write_results[idx] if idx < len(write_results) else {"ok": False, "error": "missing clear result"}
+                    if isinstance(wr, dict) and wr.get("ok"):
                         cleared += 1
-                    except Exception as exc:
-                        residual.append({"pos": list(pos), "error": str(exc)[:200], "current": cur if isinstance(cur, dict) else None})
+                    else:
+                        err = wr.get("error") if isinstance(wr, dict) else str(wr)
+                        after = wr.get("after") if isinstance(wr, dict) else None
+                        residual.append({
+                            "pos": list(pos),
+                            "error": str(err or "clear write failed")[:200],
+                            "current": after if isinstance(after, dict) else cur,
+                        })
         if residual:
             raise TestEnvError(
                 "cleanup_incomplete",
@@ -334,29 +487,54 @@ class EnvRuntime:
                         continue
             elif o.get("status") == "pending_manual":
                 warnings.append(f"对象 {o.get('name')} 是 pending_manual，没有方块清单，无法校验/重建")
-        checked = 0
+        positions = list(expected.keys())
+        checked = len(positions)
         ok = 0
         repaired: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
-        for pos, bid in expected.items():
-            checked += 1
-            cur = None
-            try:
-                cur = await world.read_block(self._coord(pos))
-            except Exception as exc:
-                warnings.append(f"读取方块失败 world={list(pos)}: {str(exc)[:120]}")
-            try:
-                cur_id = int(cur.get("id")) if isinstance(cur, dict) and cur.get("id") is not None else None
-            except Exception:
-                cur_id = None
+        if not positions:
+            return {"checked": 0, "ok": 0, "repaired_count": 0, "repaired": [], "warnings": warnings}
+        try:
+            read_results = await self._read_blocks(world, positions)
+        except Exception as exc:
+            raise TestEnvError(
+                "repair_failed",
+                f"按快照读取方块失败: {exc}",
+                hint="检查世界方块读取通道后重试 env use",
+                detail={"checked": checked, "error": str(exc)[:200]},
+            ) from exc
+        pending: list[tuple[tuple[int, int, int], int, int | None]] = []
+        for pos, rr in zip(positions, read_results):
+            bid = expected[pos]
+            cur_id: int | None = None
+            if not isinstance(rr, dict) or not rr.get("ok") or rr.get("id") is None:
+                err = rr.get("error") if isinstance(rr, dict) else f"bad read result: {rr!r}"
+                warnings.append(f"读取方块失败 world={list(pos)}: {str(err)[:120]}")
+            else:
+                try:
+                    cur_id = int(rr.get("id"))
+                except Exception:
+                    cur_id = None
             if cur_id == bid:
                 ok += 1
                 continue
+            pending.append((pos, bid, cur_id))
+        if pending:
             try:
-                await world.write_block(self._coord(pos), int(bid), data=0, verify=True)
-                repaired.append({"world": list(pos), "from": cur_id, "to": int(bid)})
+                write_results = await self._write_blocks(
+                    world, [(pos, bid, 0) for pos, bid, _cur in pending], verify=True, stop_on_error=False
+                )
             except Exception as exc:
-                failed.append({"world": list(pos), "to": int(bid), "error": str(exc)[:200]})
+                for pos, bid, _cur in pending:
+                    failed.append({"world": list(pos), "to": int(bid), "error": str(exc)[:200]})
+            else:
+                for idx, (pos, bid, cur_id) in enumerate(pending):
+                    wr = write_results[idx] if idx < len(write_results) else {"ok": False, "error": "missing repair result"}
+                    if isinstance(wr, dict) and wr.get("ok"):
+                        repaired.append({"world": list(pos), "from": cur_id, "to": int(bid)})
+                    else:
+                        err = wr.get("error") if isinstance(wr, dict) else str(wr)
+                        failed.append({"world": list(pos), "to": int(bid), "error": str(err or "repair write failed")[:200]})
         if failed:
             raise TestEnvError(
                 "repair_failed",

@@ -69,6 +69,51 @@ class FakeWorld:
         return {"pos": list(pos), "written": True, "before": dict(before), "after": dict(after), "verified": True}
 
 
+class BatchFakeWorld(FakeWorld):
+    """带批量 read_blocks/write_blocks 的假世界，用于覆盖批量路径。"""
+
+    def __init__(self, *, fail_on_write_n=None, fail_positions=None):
+        super().__init__(fail_on_write_n=fail_on_write_n, fail_positions=fail_positions)
+        self.batch_read_calls = 0
+        self.batch_write_calls = 0
+
+    async def read_blocks(self, coords):
+        self.batch_read_calls += 1
+        out = []
+        for coord in coords:
+            pos = _key(coord)
+            cur = self.blocks.get(pos, {"id": 0, "data": 0})
+            out.append({"ok": True, "id": int(cur.get("id", 0)), "data": int(cur.get("data", 0) or 0)})
+        return out
+
+    async def write_blocks(self, items, *, verify=True, stop_on_error=True):
+        self.batch_write_calls += 1
+        out = []
+        for coord, block_id, data in items:
+            pos = _key(coord)
+            before = self.blocks.get(pos, {"id": 0, "data": 0})
+            self.write_count += 1
+            if (
+                (self.fail_on_write_n is not None and self.write_count == self.fail_on_write_n)
+                or pos in self.fail_positions
+            ):
+                out.append({
+                    "ok": False, "pos": list(pos), "before": dict(before), "after": None,
+                    "verified": None, "stage": "write", "error": "fake batch write failure",
+                })
+                if stop_on_error:
+                    break
+                continue
+            after = {"id": int(block_id), "data": int(data)}
+            self.blocks[pos] = after
+            self.writes.append((pos, int(block_id)))
+            out.append({
+                "ok": True, "pos": list(pos), "before": dict(before), "after": dict(after),
+                "verified": True, "stage": "",
+            })
+        return out
+
+
 class FakeBackend:
     def __init__(self, *, player_pos=(100, 70, 200), fail_teleport=False, fail_state=False, world_id="w1"):
         self.player_pos = list(player_pos)
@@ -298,6 +343,61 @@ class NewTests(RuntimeTestBase):
         self.assertTrue(cm.exception.detail["abort"]["cleaned"])
         self.assertEqual(self.store.list_instances(), [])
         self.assertEqual(self.store.list_cleanup()[-1]["cleared"], True)
+
+
+class BatchWorldTests(RuntimeTestBase):
+    def setUp(self):
+        super().setUp()
+        self.world = BatchFakeWorld()
+        self.runtime = EnvRuntime(world=self.world, backend=self.backend, store=self.store, world_id="w1")
+
+    def test_batch_world_new_use_end_uses_single_lua_style_calls(self):
+        res = self._new()
+        self.assertEqual(res["instance"]["runtime"]["build"]["written"], res["instance"]["summary"]["build_ops"])
+        self.assertEqual(self.world.batch_read_calls, 1)  # 空区预检一次批量读
+        self.assertEqual(self.world.batch_write_calls, 1)  # 建环境一次批量写
+        asyncio.run(self.runtime.end("roomA@v1", keep=True))
+        floor = (11, 150, 21)
+        self.world.blocks[floor] = {"id": 0, "data": 0}
+        before_batch_reads = self.world.batch_read_calls
+        use_res = asyncio.run(self.runtime.use("roomA@v1"))
+        self.assertEqual(use_res["repair"]["repaired_count"], 1)
+        self.assertEqual(self.world.blocks[floor], {"id": 104, "data": 0})
+        self.assertEqual(self.world.batch_read_calls, before_batch_reads + 1)
+        # 默认 end 清场：批量读 + 批量写，外包盒全部回空气
+        end_res = asyncio.run(self.runtime.end("roomA@v1"))
+        self.assertEqual(end_res["status"], "ended")
+        self.assertTrue(end_res["cleanup"]["verified"])
+        non_air = [p for p, b in self.world.blocks.items() if int(b.get("id", 0) or 0) != 0]
+        self.assertEqual(non_air, [])
+
+    def test_batch_world_build_failure_rolls_back_with_batch(self):
+        world = BatchFakeWorld(fail_on_write_n=5)
+        store = EnvStore(tempfile.mkdtemp(dir=self.tmp.name))
+        rt = EnvRuntime(world=world, backend=self.backend, store=store, world_id="w1")
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(rt.new(BASE_SPEC, origin=[10, 150, 20]))
+        self.assertEqual(cm.exception.kind, "build_failed")
+        rb = cm.exception.detail["rollback"]
+        self.assertTrue(rb["ok"])
+        self.assertEqual(rb["restored"], 4)
+        self.assertEqual(store.list_instances(), [])
+        self.assertEqual(len(world.writes), 8)  # 4 次建 + 4 次回滚
+        non_air = [p for p, b in world.blocks.items() if int(b.get("id", 0) or 0) != 0]
+        self.assertEqual(non_air, [])
+
+    def test_batch_world_cleanup_incomplete_reports_and_continues(self):
+        self._new()
+        floor = (11, 150, 21)
+        self.world.fail_positions.add(floor)
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(self.runtime.end("roomA@v1"))
+        self.assertEqual(cm.exception.kind, "cleanup_incomplete")
+        self.assertEqual(cm.exception.detail["residual_count"], 1)
+        self.assertEqual(cm.exception.detail["residual"][0]["pos"], list(floor))
+        # 其余方块已被批量清掉，只剩失败格保留
+        non_air = [p for p, b in self.world.blocks.items() if int(b.get("id", 0) or 0) != 0]
+        self.assertEqual(non_air, [floor])
 
 
 class EndDeleteTests(RuntimeTestBase):

@@ -324,6 +324,110 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
             await world.write_block(Coordinate(1, 2, 3), 100)
         self.assertEqual(cm.exception.kind, "write_mismatch")
 
+    async def test_world_channel_batch_read_and_write(self):
+        class BatchFakeLua(LuaChannel):
+            def __init__(self):
+                self.blocks = {}
+                self.calls = []
+                self.fail_positions = set()
+                self.corrupt_positions = set()
+
+            async def lua(self, code):
+                self.calls.append(code)
+                if "local ops = {" in code:
+                    m = re.search(r"local ops = \{(.*)\}\nlocal wantVerify", code)
+                    ops = [tuple(map(int, x)) for x in re.findall(r"\{(-?\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+)\}", m.group(1) if m else code)]
+                    stop = "local stopOnError = true" in code
+                    out = []
+                    for (x, y, z, bid, dt) in ops:
+                        key = (x, y, z)
+                        id0, d0 = self.blocks.get(key, (0, 0))
+                        if key in self.fail_positions:
+                            out.append(f"WRITEERR|{id0}|{d0}|fake")
+                            if stop:
+                                break
+                            continue
+                        if key in self.corrupt_positions:
+                            self.blocks[key] = (bid, dt)
+                            out.append(f"MISMATCH|{id0}|{d0}|{bid + 1}|{dt}")
+                            if stop:
+                                break
+                            continue
+                        self.blocks[key] = (bid, dt)
+                        out.append(f"OK|{id0}|{d0}|{bid}|{dt}")
+                    return "OK|" + ";".join(out)
+                m = re.search(r"local pts = \{(.*)\}\nlocal out", code)
+                if m:
+                    pts = [tuple(map(int, x)) for x in re.findall(r"\{(-?\d+),(-?\d+),(-?\d+)\}", m.group(1))]
+                    out = []
+                    for key in pts:
+                        if key in self.fail_positions:
+                            out.append("READERR|fake")
+                        else:
+                            bid, dt = self.blocks.get(key, (0, 0))
+                            out.append(f"{bid}|{dt}")
+                    return "OK|" + ";".join(out)
+                raise AssertionError("unexpected lua code: " + code[:120])
+
+            async def ugc(self, code, name="modgen"):
+                return {"returns": []}
+
+            async def call(self, tool, args, timeout=180.0):
+                return {}
+
+            async def raw_call(self, tool, args, timeout=180.0):
+                return False, "", None
+
+        fake = BatchFakeLua()
+        world = LuaWorldChannel(fake)
+        p1 = Coordinate(1, 2, 3)
+        p2 = Coordinate(2, 2, 3)
+        fake.blocks[(1, 2, 3)] = (100, 0)
+        r = await world.read_blocks([p1, p2])
+        self.assertEqual(r, [
+            {"ok": True, "id": 100, "data": 0},
+            {"ok": True, "id": 0, "data": 0},
+        ])
+        self.assertEqual(len(fake.calls), 1)
+        # 批量写入 3 格：单次 Lua 调用完成前值读取 + 写入 + 同调用回读
+        w = await world.write_blocks([(p1, 104, 0), (p2, 104, 0), (Coordinate(3, 2, 3), 104, 0)], verify=True)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual([x["ok"] for x in w], [True, True, True])
+        self.assertEqual(w[0]["before"], {"id": 100, "data": 0})
+        self.assertEqual(w[0]["after"], {"id": 104, "data": 0})
+        self.assertTrue(w[0]["verified"])
+        self.assertEqual(fake.blocks[(3, 2, 3)], (104, 0))
+        # 遇错即停：第 2 项失败后不再写第 3 项
+        fake.fail_positions = {(2, 2, 3)}
+        w2 = await world.write_blocks(
+            [(Coordinate(4, 2, 3), 104, 0), (Coordinate(5, 2, 3), 104, 0), (Coordinate(6, 2, 3), 104, 0)],
+            stop_on_error=False,
+        )
+        fake.fail_positions = {(5, 2, 3)}
+        w3 = await world.write_blocks(
+            [(Coordinate(4, 2, 3), 0, 0), (Coordinate(5, 2, 3), 0, 0), (Coordinate(6, 2, 3), 0, 0)],
+            stop_on_error=True,
+        )
+        self.assertEqual([x["ok"] for x in w2], [True, True, True])
+        self.assertEqual(len(w3), 2)  # 第 2 项失败即停，第 3 项不返回
+        self.assertFalse(w3[1]["ok"])
+        self.assertEqual(w3[1]["stage"], "write")
+        self.assertEqual(fake.blocks[(4, 2, 3)], (0, 0))
+        self.assertEqual(fake.blocks[(5, 2, 3)], (104, 0))  # 失败项未改动前值
+        self.assertEqual(fake.blocks[(6, 2, 3)], (104, 0))  # 第 3 项未执行
+        # 回读失败与回读不一致
+        fake.fail_positions = set()
+        fake.corrupt_positions = {(1, 2, 3)}
+        w4 = await world.write_blocks([(p1, 104, 0)], verify=True)
+        self.assertFalse(w4[0]["ok"])
+        self.assertEqual(w4[0]["stage"], "verify")
+        self.assertFalse(w4[0]["verified"])
+        fake.fail_positions = {(2, 2, 3)}
+        r2 = await world.read_blocks([p1, p2])
+        self.assertTrue(r2[0]["ok"])
+        self.assertFalse(r2[1]["ok"])
+        self.assertIn("read_failed", r2[1]["error"])
+
     async def test_bridge_lua_channel(self):
         class B:
             async def lua(self, code):

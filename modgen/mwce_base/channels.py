@@ -228,13 +228,66 @@ class WorldChannel:
     ) -> dict[str, Any]:  # pragma: no cover
         raise NotImplementedError
 
+    async def read_blocks(self, positions: list[Coordinate]) -> list[dict[str, Any]]:
+        """批量读兜底：逐个 read_block；每项 {"ok", "id", "data"?, "error"?}。"""
+        out: list[dict[str, Any]] = []
+        for pos in positions:
+            try:
+                blk = await self.read_block(pos)
+                if isinstance(blk, dict):
+                    out.append({"ok": True, "id": blk.get("id"), "data": blk.get("data", 0)})
+                elif blk is None:
+                    out.append({"ok": True, "id": None, "data": None})
+                else:
+                    out.append({"ok": True, "id": blk, "data": 0})
+            except Exception as exc:
+                out.append({"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
+        return out
+
+    async def write_blocks(
+        self,
+        items: list[tuple[Coordinate, int, int]],
+        *,
+        verify: bool = True,
+        stop_on_error: bool = True,
+    ) -> list[dict[str, Any]]:
+        """批量写兜底：逐个 read_block + write_block；每项带 before/after/verified/ok。"""
+        out: list[dict[str, Any]] = []
+        for coord, block_id, data in items:
+            entry: dict[str, Any] = {
+                "ok": False, "pos": list(coord.int_tuple()) if isinstance(coord, Coordinate) else list(coord),
+                "before": None, "after": None, "verified": None, "stage": "",
+            }
+            try:
+                before = await self.read_block(coord)
+                if isinstance(before, dict):
+                    entry["before"] = {"id": int(before.get("id", 0)), "data": int(before.get("data", 0) or 0)}
+                res = await self.write_block(coord, block_id, data=data, verify=verify)
+                after = res.get("after") if isinstance(res, dict) else None
+                if isinstance(after, dict):
+                    entry["after"] = {"id": int(after.get("id", 0)), "data": int(after.get("data", 0) or 0)}
+                entry["verified"] = bool(res.get("verified")) if isinstance(res, dict) else bool(verify)
+                entry["ok"] = True
+            except Exception as exc:
+                entry["error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
+                entry["stage"] = "write"
+                out.append(entry)
+                if stop_on_error:
+                    break
+                continue
+            out.append(entry)
+        return out
+
 
 class LuaWorldChannel(WorldChannel):
     """用 global CurWorld:getBlockID/getBlockData/setBlockAll 读写方块。
 
     只支持数字方块 id；自定义字符串 prefab 的解析留给 legacy world 解析层。
     写入前先读当前值并作为前置守卫传给 Lua；写入后默认逐格回读。
+    批量接口把整批操作塞进单次 global Lua 调用，显著降低逐格 MCP 往返开销。
     """
+
+    BATCH_SIZE = 512
 
     def __init__(self, lua: LuaChannel) -> None:
         self.lua = lua
@@ -321,6 +374,228 @@ class LuaWorldChannel(WorldChannel):
                     retryable=True,
                     detail=out,
                 )
+        return out
+
+    @staticmethod
+    def _batch_int(text: Any) -> int | None:
+        s = str(text or "").strip()
+        if s in ("", "nil", "None", "false"):
+            return None
+        try:
+            return int(float(s))
+        except Exception:
+            return None
+
+    async def read_blocks(self, positions: list[Coordinate]) -> list[dict[str, Any]]:
+        """单次 global Lua 批量读方块（超过 BATCH_SIZE 自动分块）。
+
+        返回与 positions 等长的列表：{"ok": True, "id": int|None, "data": int|None}
+        或 {"ok": False, "error": str}；global 世界不可用才抛 ChannelError。
+        """
+        coords = [self._check_world_coord(p) for p in positions]
+        if not coords:
+            return []
+        out: list[dict[str, Any]] = []
+        for start in range(0, len(coords), self.BATCH_SIZE):
+            chunk = coords[start:start + self.BATCH_SIZE]
+            pts = ",".join(f"{{{x},{y},{z}}}" for x, y, z in chunk)
+            code = (
+                "local w = _G.CurWorld\n"
+                "if not w then return 'ERR:no_world' end\n"
+                f"local pts = {{{pts}}}\n"
+                "local out = {}\n"
+                "for i, p in ipairs(pts) do\n"
+                "  local ok1, id = pcall(function() return w:getBlockID(p[1],p[2],p[3]) end)\n"
+                "  local ok2, dt = pcall(function() return w:getBlockData(p[1],p[2],p[3]) end)\n"
+                "  if not ok1 or not ok2 then out[i] = 'READERR|'..tostring(id)..'|'..tostring(dt)\n"
+                "  elseif id == nil then out[i] = 'NIL'\n"
+                "  else out[i] = tostring(id)..'|'..tostring(dt) end\n"
+                "end\n"
+                "return 'OK|' .. table.concat(out, ';')\n"
+            )
+            txt = str(await self.lua.lua(code) or "").strip()
+            if txt.startswith("ERR:"):
+                raise ChannelError("world_unavailable", f"批量读取方块失败: {txt[:200]}", hint="确认已进入世界且 mwrc 在线")
+            if not txt.startswith("OK|"):
+                raise ChannelError("invalid_response", f"批量读取方块返回格式异常: {txt[:200]}")
+            body = txt[3:]
+            parts = body.split(";") if body else []
+            if len(parts) != len(chunk):
+                raise ChannelError(
+                    "invalid_response",
+                    f"批量读取返回数量不匹配: 期望 {len(chunk)} 实际 {len(parts)}",
+                    detail={"requested": len(chunk), "received": len(parts), "head": txt[:200]},
+                )
+            for part in parts:
+                token = part.strip()
+                if token == "NIL":
+                    out.append({"ok": True, "id": None, "data": None})
+                elif token.startswith("READERR|"):
+                    fields = token.split("|", 2)
+                    msg = "|".join(fields[1:]) if len(fields) > 1 else "read failed"
+                    out.append({"ok": False, "error": f"read_failed: {msg[:180]}"})
+                elif "|" in token:
+                    sid, sdt = token.split("|", 1)
+                    bid = self._batch_int(sid)
+                    bdt = self._batch_int(sdt)
+                    if bid is None:
+                        out.append({"ok": False, "error": f"invalid_block_id: {token[:120]}"})
+                    else:
+                        out.append({"ok": True, "id": bid, "data": int(bdt or 0)})
+                else:
+                    out.append({"ok": False, "error": f"invalid_token: {token[:120]}"})
+        return out
+
+    async def write_blocks(
+        self,
+        items: list[tuple[Coordinate, int, int]],
+        *,
+        verify: bool = True,
+        stop_on_error: bool = True,
+    ) -> list[dict[str, Any]]:
+        """单次 global Lua 批量写方块（读前值 → setBlockAll → 同调用内回读校验）。
+
+        items: [(Coordinate(world), block_id:int, data:int), ...]；
+        返回逐项结果 {"ok", "pos", "before", "after", "verified", "stage"?, "error"?}。
+        stop_on_error=True 时遇到首个失败即停，后续项不写入也不返回；
+        stop_on_error=False 时继续处理剩余项，用于清场尽量多清。
+        """
+        parsed: list[tuple[tuple[int, int, int], int, int]] = []
+        for item in items:
+            if not isinstance(item, (tuple, list)) or len(item) < 3:
+                raise ChannelError("invalid_param", f"批量写入项格式非法: {item!r}")
+            coord, block_id, data = item[0], item[1], item[2]
+            x, y, z = self._check_world_coord(coord)
+            if isinstance(block_id, bool) or not isinstance(block_id, int):
+                raise ChannelError(
+                    "unsupported",
+                    f"LuaWorldChannel 只支持数字方块 id，收到 {block_id!r}",
+                    hint="先用 world id-map / world set 解析 UUID/名称",
+                )
+            parsed.append(((x, y, z), int(block_id), int(data or 0)))
+        if not parsed:
+            return []
+        out: list[dict[str, Any]] = []
+        for start in range(0, len(parsed), self.BATCH_SIZE):
+            if start > 0 and stop_on_error and (not out or not out[-1].get("ok")):
+                break
+            chunk = parsed[start:start + self.BATCH_SIZE]
+            ops = ",".join(f"{{{x},{y},{z},{bid},{dt}}}" for (x, y, z), bid, dt in chunk)
+            verify_lua = "true" if verify else "false"
+            stop_lua = "true" if stop_on_error else "false"
+            code = (
+                "local w = _G.CurWorld\n"
+                "if not w then return 'ERR:no_world' end\n"
+                f"local ops = {{{ops}}}\n"
+                f"local wantVerify = {verify_lua}\n"
+                f"local stopOnError = {stop_lua}\n"
+                "local function one(o)\n"
+                "  local x,y,z,bid,dt = o[1],o[2],o[3],o[4],o[5]\n"
+                "  local ok1, id0 = pcall(function() return w:getBlockID(x,y,z) end)\n"
+                "  local ok2, d0 = pcall(function() return w:getBlockData(x,y,z) end)\n"
+                "  if not ok1 or not ok2 or id0 == nil then return 'READERR|'..tostring(id0)..'|'..tostring(d0) end\n"
+                "  local okw, ew = pcall(function() w:setBlockAll(x,y,z,bid,dt) end)\n"
+                "  if not okw then return 'WRITEERR|'..tostring(id0)..'|'..tostring(d0)..'|'..tostring(ew) end\n"
+                "  if wantVerify then\n"
+                "    local ok3, id1 = pcall(function() return w:getBlockID(x,y,z) end)\n"
+                "    local ok4, d1 = pcall(function() return w:getBlockData(x,y,z) end)\n"
+                "    if not ok3 or not ok4 or id1 == nil then return 'VREADERR|'..tostring(id0)..'|'..tostring(d0)..'|'..tostring(id1)..'|'..tostring(d1) end\n"
+                "    if tonumber(id1) ~= bid or tonumber(d1) ~= dt then\n"
+                "      return 'MISMATCH|'..tostring(id0)..'|'..tostring(d0)..'|'..tostring(id1)..'|'..tostring(d1)\n"
+                "    end\n"
+                "    return 'OK|'..tostring(id0)..'|'..tostring(d0)..'|'..tostring(id1)..'|'..tostring(d1)\n"
+                "  end\n"
+                "  return 'OK|'..tostring(id0)..'|'..tostring(d0)..'|nil|nil'\n"
+                "end\n"
+                "local out = {}\n"
+                "for i, o in ipairs(ops) do\n"
+                "  local r = one(o)\n"
+                "  out[i] = r\n"
+                "  if stopOnError and string.sub(r, 1, 3) ~= 'OK|' then break end\n"
+                "end\n"
+                "return 'OK|' .. table.concat(out, ';')\n"
+            )
+            txt = str(await self.lua.lua(code) or "").strip()
+            if txt.startswith("ERR:"):
+                raise ChannelError("world_unavailable", f"批量写入方块失败: {txt[:200]}", hint="确认已进入世界且 mwrc 在线")
+            if not txt.startswith("OK|"):
+                raise ChannelError("invalid_response", f"批量写入方块返回格式异常: {txt[:200]}")
+            body = txt[3:]
+            parts = body.split(";") if body else []
+            if not parts:
+                raise ChannelError("invalid_response", f"批量写入无逐项结果: {txt[:200]}")
+            for idx, part in enumerate(parts):
+                if idx >= len(chunk):
+                    break  # 理论上不会发生；忽略多余 token
+                pos_tuple, bid, dt = chunk[idx]
+                token = part.strip()
+                entry: dict[str, Any] = {
+                    "ok": False, "pos": list(pos_tuple), "before": None, "after": None,
+                    "verified": None, "stage": "",
+                }
+                def _pair(a: str, b: str) -> dict[str, int] | None:
+                    ia, ib = self._batch_int(a), self._batch_int(b)
+                    if ia is None:
+                        return None
+                    return {"id": ia, "data": int(ib or 0)}
+                if token.startswith("OK|"):
+                    fields = token.split("|")
+                    before = _pair(fields[1], fields[2]) if len(fields) >= 3 else None
+                    entry["before"] = before
+                    if verify:
+                        after = _pair(fields[3], fields[4]) if len(fields) >= 5 else None
+                        entry["after"] = after
+                        okv = after is not None and after.get("id") == bid and after.get("data") == dt
+                        entry["verified"] = okv
+                        entry["ok"] = okv
+                        if not okv:
+                            entry["stage"] = "verify"
+                            entry["error"] = f"写入后回读不一致: 期望 id={bid},data={dt} 实际 {after}"
+                    else:
+                        entry["verified"] = None
+                        entry["ok"] = True
+                    if not entry["ok"]:
+                        out.append(entry)
+                        if stop_on_error:
+                            break
+                        continue
+                    out.append(entry)
+                elif token.startswith("MISMATCH|"):
+                    fields = token.split("|")
+                    entry["stage"] = "verify"
+                    entry["before"] = _pair(fields[1], fields[2]) if len(fields) >= 3 else None
+                    entry["after"] = _pair(fields[3], fields[4]) if len(fields) >= 5 else None
+                    entry["verified"] = False
+                    entry["error"] = f"写入({pos_tuple})后回读不一致: 期望 id={bid},data={dt} 实际 {entry['after']}"
+                    out.append(entry)
+                    if stop_on_error:
+                        break
+                elif token.startswith("WRITEERR|"):
+                    fields = token.split("|")
+                    entry["stage"] = "write"
+                    entry["before"] = _pair(fields[1], fields[2]) if len(fields) >= 3 else None
+                    entry["error"] = f"写入({pos_tuple})失败: {fields[3] if len(fields) > 3 else token[:160]}"
+                    out.append(entry)
+                    if stop_on_error:
+                        break
+                elif token.startswith("VREADERR|"):
+                    fields = token.split("|")
+                    entry["stage"] = "verify"
+                    entry["before"] = _pair(fields[1], fields[2]) if len(fields) >= 3 else None
+                    entry["error"] = f"写入({pos_tuple})后回读失败: {token[:160]}"
+                    out.append(entry)
+                    if stop_on_error:
+                        break
+                else:
+                    entry["stage"] = "read"
+                    if token.startswith("READERR|"):
+                        fields = token.split("|")
+                        entry["error"] = f"读取({pos_tuple})失败: {'|'.join(fields[1:])[:160]}"
+                    else:
+                        entry["error"] = f"批量写入异常返回: {token[:160]}"
+                    out.append(entry)
+                    if stop_on_error:
+                        break
         return out
 
 
