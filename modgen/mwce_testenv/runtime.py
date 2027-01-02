@@ -572,6 +572,143 @@ class EnvRuntime:
             )
         return res
 
+    async def _spawn_entities(self, record: dict[str, Any], plan: EnvPlan) -> tuple[dict[str, Any], dict[str, Any]]:
+        """按计划生成生物；即使部分失败也会把已生成的 objid 写回 runtime 供回滚清理。"""
+        ents = list(getattr(plan, "entities", []) or [])
+        runtime = dict(record.get("runtime") or {})
+        doc: dict[str, Any] = {
+            "status": "noop", "items": [], "spawned_objids": [], "warnings": [],
+        }
+        if not ents:
+            runtime["entities"] = doc
+            record["runtime"] = runtime
+            return record, doc
+        be = self._require_backend()
+        if not hasattr(be, "spawn_creature"):
+            raise TestEnvError(
+                "backend_unsupported",
+                "当前后端不支持 spawn_creature，无法生成生物",
+                hint="更新运行时后端后重试",
+            )
+        items: list[dict[str, Any]] = []
+        spawned_objids: list[int] = []
+        warnings: list[str] = []
+        failed_at = ""
+        for ent in ents:
+            item: dict[str, Any] = {
+                "name": ent.name,
+                "mob": ent.mob_ref,
+                "mob_id": int(ent.mob_id),
+                "count": int(ent.count),
+                "requested_world": list(ent.world),
+                "status": "pending",
+                "objids": [],
+                "positions": [],
+                "alive": [],
+            }
+            try:
+                res = await be.spawn_creature(list(ent.world), int(ent.mob_id), int(ent.count))
+            except Exception as exc:
+                detail = exc.detail if isinstance(exc, TestEnvError) else {"error": str(exc)[:240]}
+                item["status"] = "failed"
+                item["error"] = exc.message if isinstance(exc, TestEnvError) else f"{type(exc).__name__}: {str(exc)[:240]}"
+                item["detail"] = detail
+                items.append(item)
+                failed_at = ent.name
+                break
+            objids = [int(x) for x in (res or {}).get("objids") or []]
+            if isinstance(res, dict) and res.get("ok") and objids:
+                item.update({
+                    "status": "spawned",
+                    "objids": objids,
+                    "positions": res.get("positions") or [],
+                    "alive": res.get("alive") or [],
+                })
+                items.append(item)
+                for oid in objids:
+                    if oid not in spawned_objids:
+                        spawned_objids.append(oid)
+                if len(objids) < int(ent.count):
+                    warnings.append(f"生物 {ent.name} 请求 {ent.count} 只，实际返回 {len(objids)} 个 objid")
+            else:
+                item["status"] = "failed"
+                item["error"] = (res or {}).get("raw") or "SpawnCreature 未返回 objid"
+                items.append(item)
+                failed_at = ent.name
+                break
+        spawned_any = bool(spawned_objids)
+        all_ok = len(items) == len(ents) and all(i.get("status") == "spawned" for i in items)
+        doc.update({
+            "status": "applied" if all_ok else ("partial" if spawned_any else "failed"),
+            "items": items,
+            "spawned_objids": spawned_objids,
+            "warnings": warnings,
+        })
+        runtime["entities"] = doc
+        record["runtime"] = runtime
+        try:
+            record = self.store.update_instance(record)
+        except Exception as exc:
+            warnings.append(f"更新生物生成记录异常: {str(exc)[:160]}")
+        if not all_ok:
+            bad = next((i for i in items if i.get("status") != "spawned"), {})
+            raise TestEnvError(
+                "entity_spawn_failed",
+                f"生物 {bad.get('name') or failed_at or '?'} 生成失败: {bad.get('error') or 'SpawnCreature 未返回 objid'}",
+                hint="确认游戏处于试玩态、生物 id 与坐标合法；已生成的生物会随回滚一起移除",
+                detail={"entity": bad.get("name"), "mob_id": bad.get("mob_id"), "world": bad.get("requested_world"), "entities": doc},
+            )
+        return record, doc
+
+    async def _despawn_record_entities(self, record: dict[str, Any], *, raise_on_fail: bool = True) -> dict[str, Any]:
+        """移除本环境记录里生成的生物；没有生成记录时直接 noop。"""
+        runtime = dict(record.get("runtime") or {})
+        edoc = runtime.get("entities") if isinstance(runtime.get("entities"), dict) else {}
+        objids: list[int] = []
+        for x in edoc.get("spawned_objids") or []:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in objids:
+                objids.append(n)
+        if not objids:
+            return {"status": "noop", "requested": 0, "items": [], "warnings": []}
+        be = self._require_backend()
+        if not hasattr(be, "despawn_creatures"):
+            res = {"ok": False, "items": [], "warnings": ["当前后端不支持 despawn_creatures"]}
+        else:
+            try:
+                res = await be.despawn_creatures(objids)
+            except TestEnvError as exc:
+                res = {"ok": False, "items": [], "warnings": [exc.message], "detail": exc.detail}
+            except Exception as exc:
+                res = {"ok": False, "items": [], "warnings": [f"移除生物异常: {type(exc).__name__}: {str(exc)[:200]}"]}
+        ok = bool((res or {}).get("ok"))
+        out = {
+            "status": "applied" if ok else "failed",
+            "requested": len(objids),
+            "items": list((res or {}).get("items") or []),
+            "warnings": list((res or {}).get("warnings") or []),
+        }
+        edoc = dict(edoc or {})
+        edoc["cleanup"] = out
+        runtime["entities"] = edoc
+        record["runtime"] = runtime
+        if record.get("state") != "kept" and not record.get("immutable"):
+            try:
+                self.store.update_instance(record)
+            except Exception:
+                pass
+        if not ok and raise_on_fail:
+            raise TestEnvError(
+                "entity_cleanup_failed",
+                f"移除测试环境生成的生物失败（{out['requested']} 个中未全部确认移除）",
+                hint="确认游戏在线并重试 env end / env delete；失败时环境保持 active 以便重试",
+                detail={"entity_cleanup": out, "instance": record.get("id")},
+            )
+        return out
+
     async def _apply_state(self, state_plan: dict[str, Any], spec: EnvSpec) -> dict[str, Any]:
         be = self._require_backend()
         if not hasattr(be, "apply_state"):
@@ -664,6 +801,8 @@ class EnvRuntime:
         warnings: list[str] = []
         restore_res = await self._restore_baseline(baseline, state_res)
         warnings.extend(restore_res.get("warnings") or [])
+        entity_cleanup = await self._despawn_record_entities(record, raise_on_fail=False)
+        warnings.extend(entity_cleanup.get("warnings") or [])
         try:
             clear_res = await self._apply_clear_ops(record)
         except TestEnvError as exc:
@@ -689,6 +828,7 @@ class EnvRuntime:
             "mode": "new_rollback",
             "cleared": True,
             "cleanup": clear_res,
+            "entity_cleanup": entity_cleanup,
             "restore": restore_res,
             "warnings": warnings,
         })
@@ -698,7 +838,9 @@ class EnvRuntime:
         except Exception as exc:
             deleted = False
             warnings.append(f"删除回滚记录失败: {str(exc)[:160]}")
-        return {"cleaned": True, "record_deleted": deleted, "cleanup": clear_res, "restore": restore_res, "cleanup_log": log, "warnings": warnings}
+        return {"cleaned": True, "record_deleted": deleted, "cleanup": clear_res,
+                "entity_cleanup": entity_cleanup, "restore": restore_res,
+                "cleanup_log": log, "warnings": warnings}
 
     # ------------------------------------------------------------------ #
     # env new
@@ -819,6 +961,15 @@ class EnvRuntime:
             err.detail.update({"instance": rec["id"], "abort": abort})
             raise err from exc
 
+        # 2.5) 生成生物（限制笼方块已在 build_ops 里写好）
+        try:
+            rec, spawn_res = await self._spawn_entities(rec, plan)
+        except TestEnvError as exc:
+            abort = await self._abort_after_build(rec, baseline, state_res=state_res)
+            exc.detail = dict(exc.detail or {})
+            exc.detail.update({"instance": rec["id"], "abort": abort})
+            raise
+
         # 3) 传送玩家
         try:
             tele_res = await self._teleport(plan.player_station_world)
@@ -836,11 +987,13 @@ class EnvRuntime:
         pose_res = await self._apply_pose(pose_ctx)
         warnings = list(plan.warnings) + list(baseline.get("warnings") or [])
         warnings += list(state_res.get("warnings") or [])
+        warnings += list(spawn_res.get("warnings") or [])
         warnings += list(pose_res.get("warnings") or [])
         runtime = {
             "phase": "active",
             "build": build_res,
             "state": state_res,
+            "entities": spawn_res,
             "teleport": tele_res,
             "pose": pose_res,
             "warnings": warnings,
@@ -936,10 +1089,31 @@ class EnvRuntime:
                 "cleanup_log": log, "warnings": warnings,
             }
 
-        # 3) 清场
+        # 3) 清场：先移除生成的生物，再清方块
+        try:
+            entity_cleanup = await self._despawn_record_entities(rec)
+        except TestEnvError as exc:
+            runtime = dict(rec.get("runtime") or runtime)
+            runtime["end_failed"] = {
+                "at": time.time(), "kind": exc.kind, "error": exc.to_dict(),
+                "teleport": tele_res, "state_restore": restore_res, "warnings": warnings,
+            }
+            rec["runtime"] = runtime
+            try:
+                rec = self.store.update_instance(rec)
+            except Exception as e2:
+                warnings.append(f"更新失败记录异常: {str(e2)[:160]}")
+            log = self.store.append_cleanup({
+                "instance": rec.get("id"), "mode": "end", "kept": False, "cleared": False,
+                "entity_error": exc.to_dict(), "warnings": warnings,
+            })
+            exc.detail = dict(exc.detail or {})
+            exc.detail.update({"instance": rec.get("id"), "cleanup_log": log})
+            raise
         try:
             clear_res = await self._apply_clear_ops(rec)
         except TestEnvError as exc:
+            runtime = dict(rec.get("runtime") or runtime)
             runtime["end_failed"] = {
                 "at": time.time(), "kind": exc.kind, "error": exc.to_dict(),
                 "teleport": tele_res, "state_restore": restore_res, "warnings": warnings,
@@ -961,14 +1135,16 @@ class EnvRuntime:
 
         log = self.store.append_cleanup({
             "instance": rec["id"], "mode": "end", "kept": False, "cleared": True,
-            "cleanup": clear_res, "player_returned": tele_res is not None, "warnings": warnings,
+            "cleanup": clear_res, "entity_cleanup": entity_cleanup,
+            "player_returned": tele_res is not None, "warnings": warnings,
         })
         ended_id = rec["id"]
         self.store.delete_instance(ended_id)
         return {
             "status": "ended", "already_ended": False, "kept": False, "cleared": True,
             "instance": None, "ended_instance": ended_id, "teleport": tele_res,
-            "state_restore": restore_res, "cleanup": clear_res, "cleanup_log": log, "warnings": warnings,
+            "state_restore": restore_res, "entity_cleanup": entity_cleanup,
+            "cleanup": clear_res, "cleanup_log": log, "warnings": warnings,
         }
 
     # ------------------------------------------------------------------ #
@@ -1004,6 +1180,16 @@ class EnvRuntime:
             restore_res = await self._restore_baseline(baseline, (rec.get("runtime") or {}).get("state"))
             warnings.extend(restore_res.get("warnings") or [])
         try:
+            entity_cleanup = await self._despawn_record_entities(rec)
+        except TestEnvError as exc:
+            log = self.store.append_cleanup({
+                "instance": rec.get("id"), "mode": "delete", "state": rec.get("state"), "cleared": False,
+                "entity_error": exc.to_dict(), "warnings": warnings,
+            })
+            exc.detail = dict(exc.detail or {})
+            exc.detail.update({"instance": rec.get("id"), "cleanup_log": log})
+            raise
+        try:
             clear_res = await self._apply_clear_ops(rec)
         except TestEnvError as exc:
             if is_active:
@@ -1025,13 +1211,15 @@ class EnvRuntime:
             raise
         log = self.store.append_cleanup({
             "instance": rec["id"], "mode": "delete", "state": rec.get("state"), "cleared": True,
-            "cleanup": clear_res, "player_returned": tele_res is not None, "warnings": warnings,
+            "cleanup": clear_res, "entity_cleanup": entity_cleanup,
+            "player_returned": tele_res is not None, "warnings": warnings,
         })
         self.store.delete_instance(rec["id"])
         return {
             "status": "deleted", "deleted": True, "already_deleted": False,
             "instance": rec, "cleared": True, "teleport": tele_res,
-            "state_restore": restore_res, "cleanup": clear_res, "cleanup_log": log, "warnings": warnings,
+            "state_restore": restore_res, "entity_cleanup": entity_cleanup,
+            "cleanup": clear_res, "cleanup_log": log, "warnings": warnings,
         }
 
     # ------------------------------------------------------------------ #

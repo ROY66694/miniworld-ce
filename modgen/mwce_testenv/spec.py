@@ -14,14 +14,15 @@ from typing import Any
 from .blocks import BlockResolver, normalize_block_ref
 from .errors import TestEnvError
 from .frame import InnerSize
+from .mobs import normalize_mob_ref, resolve_mob
 
 
 TOP_LEVEL_KEYS = {
     "name", "inner", "enclosure", "walls", "ceiling", "materials", "protection",
-    "lighting", "moblock", "time", "weather", "player", "objects", "action", "cleanup", "experimental",
+    "lighting", "moblock", "time", "weather", "player", "objects", "entities", "action", "cleanup", "experimental",
 }
 EXPERIMENTAL_TOP_KEYS = {
-    "gravity", "time_freeze", "openings", "entity", "entities", "npc", "npcs",
+    "gravity", "time_freeze", "openings", "entity", "npc", "npcs",
     "gamerules", "daylight_cycle", "weather_freeze",
 }
 OBJECT_KEYS = {"name", "kind", "placement", "parts", "block", "anchor", "at", "click_target"}
@@ -37,6 +38,8 @@ ENCLOSURE_KEYS = {"walls", "ceiling"}
 MATERIAL_KEYS = {"floor", "walls", "ceiling"}
 ACTION_KEYS = {"type", "target", "button", "wait", "timeout", "expect_log", "shot", "spawn_egg_pad"}
 SPAWN_EGG_PAD_KEYS = {"block", "at"}
+ENTITY_KEYS = {"name", "mob", "id", "mob_id", "count", "at", "anchor", "confine"}
+CONFINE_KEYS = {"block", "top"}
 
 
 def _is_int(v: Any) -> bool:
@@ -532,6 +535,104 @@ class EnvActionSpec:
 
 
 @dataclass
+class EntityConfineSpec:
+    """生物限制笼声明：默认玻璃，四周 4 格 + 头顶 1 格。"""
+
+    enabled: bool = False
+    block: Any = "glass"
+    top: bool = True
+
+    @classmethod
+    def from_any(cls, value: Any) -> "EntityConfineSpec":
+        if value is None or value is False:
+            return cls(enabled=False)
+        if value is True:
+            return cls(enabled=True, block="glass", top=True)
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            ref = normalize_block_ref(value)
+            if ref in ("air", 0):
+                raise TestEnvError("invalid_param", "confine 方块不能是空气", hint="默认用 glass（透明玻璃块），或其它实心方块引用")
+            return cls(enabled=True, block=ref, top=True)
+        if not isinstance(value, dict):
+            raise TestEnvError(
+                "invalid_type",
+                "entity.confine 必须是布尔值、方块引用或 {block,top}",
+                hint='例如 true（glass）、"glass"、104 或 {"block":"glass","top":true}',
+            )
+        _check_keys(value, CONFINE_KEYS, "entity.confine")
+        block = normalize_block_ref(value.get("block", "glass"))
+        if block in ("air", 0):
+            raise TestEnvError("invalid_param", "confine.block 不能是空气", hint="默认用 glass（透明玻璃块）")
+        top = value.get("top", True)
+        if not isinstance(top, bool):
+            raise TestEnvError("invalid_type", "entity.confine.top 必须是布尔值")
+        return cls(enabled=True, block=block, top=top)
+
+    def to_dict(self) -> dict[str, Any]:
+        if not self.enabled:
+            return {"enabled": False}
+        return {"block": self.block, "top": bool(self.top)}
+
+
+@dataclass
+class EntitySpec:
+    """指定生成的生物声明：mob 必填，at 省略时用预设点/自动候选，confine 可选玻璃笼。"""
+
+    name: str
+    mob: Any
+    count: int = 1
+    at: Any = None
+    confine: EntityConfineSpec = field(default_factory=EntityConfineSpec)
+
+    @classmethod
+    def from_dict(cls, value: Any, *, index: int) -> "EntitySpec":
+        where = f"entities[{index}]"
+        if not isinstance(value, dict):
+            raise TestEnvError("invalid_type", f"{where} 必须是对象")
+        _check_keys(value, ENTITY_KEYS, where)
+        raw_names = [value[k] for k in ("mob", "id", "mob_id") if k in value]
+        if not raw_names:
+            raise TestEnvError("missing_field", f"{where}.mob 必填", hint="用数字生物 id（如 3400）或生物名（如 chicken/鸡/野人）")
+        if len(raw_names) > 1 and any(x != raw_names[0] for x in raw_names[1:]):
+            raise TestEnvError("conflict", f"{where} 不能同时给多个 mob/id/mob_id 且值不一致", hint="只保留 mob 一处")
+        mob = normalize_mob_ref(raw_names[0])
+        resolve_mob(mob)  # 提前校验别名可解析，未知名字不猜 id
+        name = value.get("name")
+        if name is None:
+            name = f"entity{index}"
+        if not isinstance(name, str) or not name.strip():
+            raise TestEnvError("invalid_param", f"{where}.name 必须是非空字符串")
+        name = name.strip()
+        if not re.fullmatch(r"[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\-\u4e00-\u9fff]*", name):
+            raise TestEnvError("invalid_param", f"{where}.name 含非法字符: {name!r}")
+        count = value.get("count", 1)
+        if not _is_int(count) or not (1 <= count <= 20):
+            raise TestEnvError("invalid_param", f"{where}.count 必须是 1..20 整数，收到 {count!r}")
+        if "at" in value and "anchor" in value and value["at"] != value["anchor"]:
+            raise TestEnvError("conflict", f"{where}.at 与 {where}.anchor 冲突", hint="只保留一处")
+        raw_at = value.get("at", value.get("anchor"))
+        at: Any = None
+        if raw_at is not None:
+            if isinstance(raw_at, str):
+                s = raw_at.strip()
+                if not s:
+                    raise TestEnvError("invalid_param", f"{where}.at 不能为空字符串")
+                at = s
+            else:
+                at = _as_local_tuple(raw_at, where=f"{where}.at")
+        confine = EntityConfineSpec.from_any(value.get("confine"))
+        return cls(name=name, mob=mob, count=int(count), at=at, confine=confine)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"name": self.name, "mob": self.mob, "count": int(self.count)}
+        if self.at is not None:
+            out["at"] = list(self.at) if isinstance(self.at, tuple) else self.at
+        if self.confine.enabled:
+            out["confine"] = self.confine.to_dict()
+        return out
+
+
+@dataclass
 class ValidationReport:
     ok: bool = True
     errors: list[dict[str, Any]] = field(default_factory=list)
@@ -560,6 +661,7 @@ class EnvSpec:
     weather: int | None = None
     player: PlayerSpec = field(default_factory=PlayerSpec)
     objects: list[ObjectSpec] = field(default_factory=list)
+    entities: list[EntitySpec] = field(default_factory=list)
     action: EnvActionSpec | None = None
     cleanup: str = "all"  # all | keep
     experimental: dict[str, Any] = field(default_factory=dict)
@@ -603,6 +705,24 @@ class EnvSpec:
         if len(set(names)) != len(names):
             dup = sorted({n for n in names if names.count(n) > 1})
             raise TestEnvError("duplicate_name", f"objects 名字重复: {dup}", detail={"names": dup})
+        raw_entities = data.get("entities", [])
+        if raw_entities is None:
+            raw_entities = []
+        if not isinstance(raw_entities, list):
+            raise TestEnvError("invalid_type", "entities 必须是数组")
+        entities = [EntitySpec.from_dict(e, index=i) for i, e in enumerate(raw_entities)]
+        enames = [e.name for e in entities]
+        if len(set(enames)) != len(enames):
+            dup = sorted({n for n in enames if enames.count(n) > 1})
+            raise TestEnvError("duplicate_name", f"entities 名字重复: {dup}", detail={"names": dup})
+        overlap_names = sorted(set(names) & set(enames))
+        if overlap_names:
+            raise TestEnvError(
+                "duplicate_name",
+                f"entities 与 objects 名字重复: {overlap_names}",
+                hint="生物名与对象名不要重名，避免引用歧义",
+                detail={"names": overlap_names},
+            )
         action = EnvActionSpec.from_any(data.get("action"))
         cleanup = data.get("cleanup", "all")
         if cleanup not in ("all", "keep"):
@@ -628,6 +748,7 @@ class EnvSpec:
             weather=weather,
             player=player,
             objects=objects,
+            entities=entities,
             action=action,
             cleanup=cleanup,
             experimental=exp,
@@ -646,6 +767,7 @@ class EnvSpec:
             "weather": self.weather,
             "player": self.player.to_dict(),
             "objects": [o.to_dict() for o in self.objects],
+            "entities": [e.to_dict() for e in self.entities],
             "action": self.action.to_dict() if self.action else None,
             "cleanup": self.cleanup,
         }
@@ -690,6 +812,40 @@ class EnvSpec:
                     "message": f"自定义站位点名与内置锚点重名: {pn}",
                     "hint": "换一个名字；内置锚点 center/corner:* 不可覆盖",
                 })
+        # 生物声明：mob 已提前解析；at 点名必须存在（内置锚点或 player.points）
+        valid_at_names = builtin | set(self.player.points)
+        for i, ent in enumerate(self.entities):
+            if isinstance(ent.at, str) and ent.at not in valid_at_names:
+                rep.errors.append({
+                    "kind": "unknown_entity_at",
+                    "field": f"entities[{i}].at",
+                    "message": f"生物 {ent.name} 的 at 指向未知锚点/点名: {ent.at!r}",
+                    "hint": f"可用内置锚点: {', '.join(sorted(builtin))}；或先在 player.points 定义点名，或直接给局部坐标 [x,y,z]",
+                })
+            if ent.confine.enabled and resolver is not None:
+                try:
+                    cdef = resolver.resolve(ent.confine.block)
+                except TestEnvError as exc:
+                    rep.errors.append({
+                        "kind": exc.kind,
+                        "field": f"entities[{i}].confine.block",
+                        "message": exc.message,
+                        "hint": exc.hint,
+                    })
+                else:
+                    if cdef.id == 0:
+                        rep.errors.append({
+                            "kind": "invalid_param",
+                            "field": f"entities[{i}].confine.block",
+                            "message": "confine.block 不能解析为空气",
+                            "hint": "默认用 glass（透明玻璃块，id=632）",
+                        })
+            if ent.confine.enabled and ent.count > 1:
+                rep.warnings.append(f"生物 {ent.name} count={ent.count} 且启用限制笼：多个生物会生成在同一格笼内，拥挤时可能挤动")
+            if ent.at is None:
+                rep.warnings.append(
+                    f"生物 {ent.name} 未声明 at：默认优先用预设点 center；若被玩家/对象占用会自动选最近可用格并记录 at_source"
+                )
         # 基岩不能放生物蛋；可用 action.spawn_egg_pad 只替换地板其中一格
         floor_ref = self.materials.floor
         if self.action and self.action.type == "spawn_egg":

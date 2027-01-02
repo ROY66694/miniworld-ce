@@ -54,7 +54,46 @@ def _read_spec_file(path: str) -> dict[str, Any]:
         raise TestEnvError("invalid_json", f"环境声明不是合法 JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise TestEnvError("invalid_type", "环境声明顶层必须是 JSON 对象")
+    # 兼容直接喂入 CLI 信封（如 `env preset instantiate` 的输出：{ok,data:{spec:{...}}}）
+    inner = data.get("data")
+    if isinstance(inner, dict) and isinstance(inner.get("spec"), dict) and isinstance(data.get("ok"), bool):
+        data = inner["spec"]
     return data
+
+
+def _parse_overrides(raw: Any, field: str = "--overrides") -> dict[str, Any] | None:
+    if raw in (None, ""):
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        val = json.loads(str(raw))
+    except Exception as exc:
+        raise TestEnvError("invalid_json", f"{field} 不是合法 JSON: {exc}") from exc
+    if not isinstance(val, dict):
+        raise TestEnvError("invalid_type", f"{field} 必须是 JSON 对象")
+    return val
+
+
+def _spec_from_args(args: Any, st: EnvStore, resolver: DefaultBlockResolver) -> EnvSpec:
+    """从 spec_file / --preset 二选一加载环境声明；--preset 可配 --overrides 覆盖字段。"""
+    spec_file = getattr(args, "spec_file", None)
+    preset = getattr(args, "preset", None)
+    raw_ov = getattr(args, "overrides", None)
+    if spec_file and preset:
+        raise TestEnvError("invalid_args", "spec_file 与 --preset 只能二选一", hint="直接用 modgen env new --preset <预设名> 即可")
+    if preset:
+        overrides = _parse_overrides(raw_ov)
+        return st.instantiate_preset(preset, overrides, resolver=resolver)
+    if raw_ov not in (None, ""):
+        raise TestEnvError("invalid_args", "--overrides 只能与 --preset 一起使用")
+    if not spec_file:
+        raise TestEnvError(
+            "missing_spec",
+            "缺少环境声明：请传 spec_file（- 表示 stdin）或 --preset <预设名>",
+            hint="示例: modgen env new --preset basic_room；或 modgen env new spec.json",
+        )
+    return EnvSpec.from_dict(_read_spec_file(spec_file))
 
 
 def _resolver(bedrock_id: int | None) -> DefaultBlockResolver:
@@ -98,8 +137,8 @@ async def cmd_env_async(args: Any, *, store: EnvStore | None = None, runtime: En
     try:
         if sub == "validate":
             action = "env.validate"
-            spec = EnvSpec.from_dict(_read_spec_file(args.spec_file))
             resolver = _resolver(getattr(args, "bedrock_id", None))
+            spec = _spec_from_args(args, st, resolver)
             rep = spec.validate(resolver)
             if not rep.ok:
                 return fail_result(
@@ -115,17 +154,18 @@ async def cmd_env_async(args: Any, *, store: EnvStore | None = None, runtime: En
 
         if sub == "plan":
             action = "env.plan"
-            spec = EnvSpec.from_dict(_read_spec_file(args.spec_file))
+            resolver = _resolver(getattr(args, "bedrock_id", None))
+            spec = _spec_from_args(args, st, resolver)
             origin = list(getattr(args, "origin"))
-            plan = plan_env(spec, origin, resolver=_resolver(getattr(args, "bedrock_id", None)))
+            plan = plan_env(spec, origin, resolver=resolver)
             include_ops = not bool(getattr(args, "no_ops", False))
             data = {"spec": spec.to_dict(), "plan": plan.to_dict(include_ops=include_ops)}
             return _ok(action, data, t0)
 
         if sub == "new":
             action = "env.new"
-            spec = EnvSpec.from_dict(_read_spec_file(args.spec_file))
             resolver = _resolver(getattr(args, "bedrock_id", None))
+            spec = _spec_from_args(args, st, resolver)
             dry_run = bool(getattr(args, "dry_run", False))
             if dry_run:
                 rt = runtime or EnvRuntime(
@@ -202,15 +242,7 @@ async def cmd_env_async(args: Any, *, store: EnvStore | None = None, runtime: En
                 deleted = st.delete_preset(args.name)
                 data = {"name": args.name, "deleted": deleted}
             elif psub == "instantiate":
-                raw = getattr(args, "overrides", None)
-                overrides = None
-                if raw:
-                    try:
-                        overrides = json.loads(raw)
-                    except Exception as exc:
-                        raise TestEnvError("invalid_json", f"--overrides 不是合法 JSON: {exc}") from exc
-                    if not isinstance(overrides, dict):
-                        raise TestEnvError("invalid_type", "--overrides 必须是 JSON 对象")
+                overrides = _parse_overrides(getattr(args, "overrides", None))
                 resolver = _resolver(getattr(args, "bedrock_id", None))
                 spec = st.instantiate_preset(args.name, overrides, resolver=resolver)
                 data = {"spec": spec.to_dict()}

@@ -13,6 +13,7 @@ from mwce_base import Coordinate
 from .blocks import BlockDef, BlockResolver, DefaultBlockResolver, air_def
 from .errors import TestEnvError
 from .frame import LocalFrame
+from .mobs import resolve_mob
 from .spec import EnvSpec, ObjectSpec, PartSpec
 
 
@@ -93,6 +94,51 @@ class PlacedObject:
 
 
 @dataclass
+class PlacedEntity:
+    name: str
+    mob_ref: Any
+    mob_id: int
+    mob_name: str
+    count: int
+    local: tuple[int, int, int]
+    world: tuple[int, int, int]
+    at_source: str  # declared | default_anchor | auto_fallback
+    requested_at: Any = None
+    confine_enabled: bool = False
+    confine_block_ref: Any = None
+    confine_block: BlockDef | None = None
+    confine_top: bool = True
+    cage_cells: list[dict[str, Any]] = field(default_factory=list)
+    sealed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": self.name,
+            "mob": self.mob_ref,
+            "mob_id": int(self.mob_id),
+            "mob_name": self.mob_name,
+            "count": int(self.count),
+            "at_source": self.at_source,
+            "requested_at": list(self.requested_at) if isinstance(self.requested_at, tuple) else self.requested_at,
+            "local": list(self.local),
+            "world": list(self.world),
+            "confine": {
+                "enabled": bool(self.confine_enabled),
+                "block": (
+                    {"ref": self.confine_block_ref, "resolved": self.confine_block.to_dict()}
+                    if self.confine_block is not None else None
+                ),
+                "top": bool(self.confine_top),
+                "sealed": bool(self.sealed),
+                "cells": list(self.cage_cells),
+                "placed_count": sum(1 for c in self.cage_cells if c.get("action") == "placed"),
+                "reused_count": sum(1 for c in self.cage_cells if c.get("action") != "placed"),
+            },
+        }
+        return out
+
+
+@dataclass
 class EnvPlan:
     spec: EnvSpec
     frame: LocalFrame
@@ -100,6 +146,7 @@ class EnvPlan:
     walls_block: BlockDef | None
     ceiling_block: BlockDef | None
     objects: list[PlacedObject]
+    entities: list[PlacedEntity]
     player_station: tuple[int, int, int]
     player_station_world: tuple[int, int, int]
     player_station_source: str
@@ -132,6 +179,13 @@ class EnvPlan:
                  "click_local": list(o.click_local) if o.click_local is not None else None}
                 for o in self.objects
             ],
+            "entities": [
+                {"name": e.name, "mob_id": int(e.mob_id), "count": int(e.count),
+                 "local": list(e.local), "world": list(e.world), "at_source": e.at_source,
+                 "confine": bool(e.confine_enabled), "sealed": bool(e.sealed),
+                 "cage_cells": len(e.cage_cells)}
+                for e in self.entities
+            ],
             "player_station": list(self.player_station),
             "player_station_world": list(self.player_station_world),
             "player_station_source": self.player_station_source,
@@ -150,6 +204,7 @@ class EnvPlan:
                 "ceiling": {"ref": self.spec.materials.ceiling, "resolved": self.ceiling_block.to_dict() if self.ceiling_block else None},
             },
             "objects": [o.to_dict() for o in self.objects],
+            "entities": [e.to_dict() for e in self.entities],
             "player": {
                 "station_local": list(self.player_station),
                 "station_world": list(self.player_station_world),
@@ -622,6 +677,241 @@ def plan_env(
         ))
         player_station = candidates[0]
     assert player_station is not None
+    px, py, pz = player_station
+    reserved_body |= {(px, py, pz), (px, py + 1, pz)}
+
+    # 7.5) 生物生成与可选限制笼（在对象/玩家站位之后，避免抢格）
+    base_solid: set[tuple[int, int, int]] = set()
+    for z in range(-1, frame.inner.z + 1):
+        for x in range(-1, frame.inner.x + 1):
+            base_solid.add((x, 0, z))  # 地板总是实心
+    if spec.enclosure.walls and walls_def is not None:
+        for y in range(1, frame.inner.y + 1):
+            for z in range(-1, frame.inner.z + 1):
+                for x in range(-1, frame.inner.x + 1):
+                    if x in (-1, frame.inner.x) or z in (-1, frame.inner.z):
+                        base_solid.add((x, y, z))
+    if spec.enclosure.ceiling and ceiling_def is not None:
+        ytop = frame.inner.y + 1
+        for z in range(-1, frame.inner.z + 1):
+            for x in range(-1, frame.inner.x + 1):
+                base_solid.add((x, ytop, z))
+    auto_object_cells = {
+        p.local for o in placed_objects if o.placement == "auto" for p in o.parts
+    }
+    manual_object_cells = {
+        p.local for o in placed_objects if o.placement != "auto" for p in o.parts
+    }
+    base_solid |= auto_object_cells
+
+    def _solid_reason(loc: tuple[int, int, int]) -> str:
+        if loc[1] == 0:
+            return "floor"
+        if loc in auto_object_cells:
+            return "object"
+        if spec.enclosure.ceiling and ceiling_def is not None and loc[1] == frame.inner.y + 1:
+            return "ceiling"
+        if spec.enclosure.walls and walls_def is not None and frame.is_perimeter(loc):
+            return "wall"
+        return "existing"
+
+    placed_entities: list[PlacedEntity] = []
+    entity_cells: set[tuple[int, int, int]] = set()
+    placement_warnings: list[str] = []
+
+    def _plan_entity_at(ent_spec: Any, cell: tuple[int, int, int]) -> tuple[dict[str, Any] | None, str]:
+        x, y, z = cell
+        if not frame.in_interior_air(cell):
+            return None, f"生成格不在内部空气区: local={list(cell)}（内部空气区 x∈[0,{frame.inner.x - 1}], y∈[1,{frame.inner.y}], z∈[0,{frame.inner.z - 1}]）"
+        if cell in base_solid or cell in occupied:
+            return None, f"生成格被方块/对象占用: local={list(cell)}"
+        if cell in reserved_body:
+            return None, f"生成格与玩家站位身体重叠: local={list(cell)}"
+        if cell in entity_cells:
+            return None, f"生成格与其它生物/限制笼重叠: local={list(cell)}"
+        cage_info: list[dict[str, Any]] = []
+        cage_block: BlockDef | None = None
+        sealed = True
+        if ent_spec.confine.enabled:
+            cage_block = resolver.resolve(ent_spec.confine.block)
+            faces: list[tuple[tuple[int, int, int], str]] = [
+                ((x + 1, y, z), "side:+x"),
+                ((x - 1, y, z), "side:-x"),
+                ((x, y, z + 1), "side:+z"),
+                ((x, y, z - 1), "side:-z"),
+                ((x, y - 1, z), "bottom"),
+            ]
+            if ent_spec.confine.top:
+                faces.append(((x, y + 1, z), "top"))
+            else:
+                sealed = False
+            for loc, face in faces:
+                if loc in reserved_body:
+                    return None, f"限制笼 {face} 格与玩家身体重叠: local={list(loc)}"
+                if loc in entity_cells:
+                    return None, f"限制笼 {face} 格与其它生物/限制笼重叠: local={list(loc)}"
+                if loc in manual_object_cells:
+                    return None, f"限制笼 {face} 格与手动对象重叠: local={list(loc)}"
+                if loc in base_solid or loc in occupied:
+                    cage_info.append({
+                        "local": list(loc), "world": list(_world_tuple(frame, loc)),
+                        "face": face, "action": "reused", "reason": _solid_reason(loc),
+                    })
+                    continue
+                if not frame.in_outer(loc):
+                    return None, f"限制笼 {face} 格超出外包盒: local={list(loc)}"
+                cage_info.append({
+                    "local": list(loc), "world": list(_world_tuple(frame, loc)),
+                    "face": face, "action": "placed", "reason": "air",
+                })
+        return {
+            "cell": cell,
+            "cage_cells": cage_info,
+            "cage_block": cage_block,
+            "sealed": sealed,
+        }, ""
+
+    def _commit_entity(
+        ent_spec: Any,
+        cell: tuple[int, int, int],
+        at_source: str,
+        at_requested: Any,
+        planned: dict[str, Any],
+    ) -> None:
+        nonlocal entity_cells
+        mob_def = resolve_mob(ent_spec.mob)
+        entity_cells.add(cell)
+        for c in planned["cage_cells"]:
+            entity_cells.add((int(c["local"][0]), int(c["local"][1]), int(c["local"][2])))
+        placed_entities.append(PlacedEntity(
+            name=ent_spec.name,
+            mob_ref=ent_spec.mob,
+            mob_id=mob_def.id,
+            mob_name=mob_def.name,
+            count=ent_spec.count,
+            local=cell,
+            world=_world_tuple(frame, cell),
+            at_source=at_source,
+            requested_at=at_requested,
+            confine_enabled=bool(ent_spec.confine.enabled),
+            confine_block_ref=ent_spec.confine.block if ent_spec.confine.enabled else None,
+            confine_block=planned["cage_block"],
+            confine_top=bool(ent_spec.confine.top),
+            cage_cells=list(planned["cage_cells"]),
+            sealed=bool(planned["sealed"]),
+        ))
+        if ent_spec.confine.enabled and not planned["sealed"]:
+            placement_warnings.append(f"生物 {ent_spec.name} 声明了 confine.top=false：顶部未封，限制笼不是完全封闭")
+        if ent_spec.confine.enabled and ent_spec.count > 1:
+            placement_warnings.append(f"生物 {ent_spec.name} count={ent_spec.count}：多个生物生成在同一格笼内")
+
+    # 显式声明了生物且玩家用的是默认 center：先释放 center 预占，让生物的显式坐标优先；
+    # 生物/限制笼摆完后再为玩家就近找合法站位（若 center 未被占用仍会回到 center）。
+    relocate_default_player = source == "anchor:center" and any(e.at is not None for e in spec.entities)
+    if relocate_default_player:
+        reserved_body = set()
+
+    for ent in spec.entities:
+        if ent.at is not None:
+            if isinstance(ent.at, str):
+                if ent.at in custom_points:
+                    cell = custom_points[ent.at]
+                elif ent.at in frame.anchors():
+                    cell = frame.anchor(ent.at)
+                else:
+                    raise TestEnvError(
+                        "invalid_entity_at",
+                        f"生物 {ent.name} 的 at 指向未知锚点/点名: {ent.at!r}",
+                        hint=f"可用内置锚点: {', '.join(sorted(frame.anchors()))}；或先在 player.points 定义点名，或直接给局部坐标 [x,y,z]",
+                        detail={"entity": ent.name, "at": ent.at},
+                    )
+                planned, reason = _plan_entity_at(ent, cell)
+                if planned is None:
+                    raise TestEnvError(
+                        "entity_placement_failed",
+                        f"生物 {ent.name} 无法在指定点 {ent.at!r}（local={list(cell)}）生成: {reason}",
+                        hint="换一个内部空气格、关闭 confine，或给笼子留出空间",
+                        detail={"entity": ent.name, "requested_at": ent.at, "local": list(cell), "reason": reason},
+                    )
+                _commit_entity(ent, cell, "declared", ent.at, planned)
+                continue
+            # 显式局部坐标（tuple）
+            cell = tuple(ent.at)  # type: ignore[assignment]
+            planned, reason = _plan_entity_at(ent, cell)
+            if planned is None:
+                raise TestEnvError(
+                    "entity_placement_failed",
+                    f"生物 {ent.name} 无法在指定坐标 local={list(cell)} 生成: {reason}",
+                    hint="换一个内部空气格、关闭 confine，或给笼子留出空间",
+                    detail={"entity": ent.name, "requested_at": list(cell), "reason": reason},
+                )
+            _commit_entity(ent, cell, "declared", ent.at, planned)
+            continue
+
+        # 未声明 at：预设点 center 优先；被占用则按内置锚点/内部格兜底
+        candidate_list: list[tuple[tuple[int, int, int], str]] = []
+        seen_c: set[tuple[int, int, int]] = set()
+        for nm in ("center", "corner:x0_z0", "corner:x0_zmax", "corner:xmax_z0", "corner:xmax_zmax"):
+            c = frame.anchor(nm)
+            if c not in seen_c:
+                seen_c.add(c)
+                candidate_list.append((c, "default_anchor" if nm == "center" else "auto_fallback"))
+        cx0, cz0 = frame.inner.x // 2, frame.inner.z // 2
+        rest = [
+            (x, y, z)
+            for y in range(1, frame.inner.y + 1)
+            for z in range(frame.inner.z)
+            for x in range(frame.inner.x)
+            if (x, y, z) not in seen_c
+        ]
+        rest.sort(key=lambda c: (abs(c[0] - cx0) + abs(c[2] - cz0), c[1], c[2], c[0]))
+        candidate_list.extend((c, "auto_fallback") for c in rest)
+        chosen_plan = None
+        chosen_cell = None
+        chosen_source = ""
+        last_reason = ""
+        for cand, src in candidate_list:
+            planned, reason = _plan_entity_at(ent, cand)
+            if planned is not None:
+                chosen_plan, chosen_cell, chosen_source = planned, cand, src
+                break
+            last_reason = reason
+        if chosen_plan is None or chosen_cell is None:
+            raise TestEnvError(
+                "entity_placement_failed",
+                f"生物 {ent.name} 找不到自动生成位置（{last_reason or '内部空气区不足'}）",
+                hint="扩大 inner、声明 at 坐标，或减少对象/其它生物",
+                detail={"entity": ent.name, "inner": spec.inner.to_dict()},
+            )
+        if chosen_source == "auto_fallback":
+            placement_warnings.append(
+                f"生物 {ent.name} 未声明 at，预设点 center 不可用，已自动改在 local={list(chosen_cell)}（source=auto_fallback）"
+            )
+        _commit_entity(ent, chosen_cell, chosen_source, None, chosen_plan)
+
+    if relocate_default_player:
+        cx, cy, cz = frame.anchor("center")
+        blocked = occupied | entity_cells
+        candidates = [
+            (x, y, z)
+            for y in range(1, frame.inner.y)
+            for z in range(frame.inner.z)
+            for x in range(frame.inner.x)
+            if _valid_station_reason(frame, (x, y, z), blocked) is None
+        ]
+        if not candidates:
+            _raise_invalid_station(
+                frame, blocked, source=source,
+                reason="显式生物/限制笼占用后找不到玩家合法站位", requested=requested,
+            )
+        candidates.sort(key=lambda c: (abs(c[0] - cx) + abs(c[1] - cy) + abs(c[2] - cz), c[1], c[2], c[0]))
+        player_station = candidates[0]
+        if player_station != (cx, cy, cz):
+            placement_warnings.append(
+                f"玩家默认站位 center 被显式生物/限制笼避让占用，已自动改到 local={list(player_station)}"
+            )
+        px2, py2, pz2 = player_station
+        reserved_body = {(px2, py2, pz2), (px2, py2 + 1, pz2)}
 
     # 8) 视线目标
     look_raw = spec.player.look_at
@@ -636,6 +926,9 @@ def plan_env(
                     hint="先给该对象 anchor，或改用局部坐标",
                 )
             look_local = obj.click_local if obj.click_local is not None else obj.anchor_local
+        elif isinstance(look_raw, str) and any(e.name == look_raw for e in placed_entities):
+            ent_ref = next(e for e in placed_entities if e.name == look_raw)
+            look_local = ent_ref.local
         elif isinstance(look_raw, str) and (look_raw in frame.anchors() or look_raw in custom_points):
             look_local = custom_points.get(look_raw) or frame.anchor(look_raw)
         else:
@@ -645,9 +938,9 @@ def plan_env(
 
     # 9) 站位结果与候选
     final_station = player_station
-    reason = _valid_station_reason(frame, final_station, occupied)
+    reason = _valid_station_reason(frame, final_station, occupied | entity_cells)
     if reason:
-        _raise_invalid_station(frame, occupied, source=source, reason=reason, requested=requested)
+        _raise_invalid_station(frame, occupied | entity_cells, source=source, reason=reason, requested=requested)
 
     stations: dict[str, tuple[int, int, int]] = dict(frame.anchors())
     stations.update(custom_points)
@@ -690,6 +983,16 @@ def plan_env(
             continue
         for p in obj.parts:
             build_ops.append(BlockOp("set", "object", p.local, p.world, p.block, obj.name, p.index))
+    # 生物限制笼方块（复用既有墙/顶/地板/对象的格不重复写）
+    for ent in placed_entities:
+        if not ent.confine_enabled or ent.confine_block is None:
+            continue
+        for idx, c in enumerate(ent.cage_cells):
+            if c.get("action") != "placed":
+                continue
+            local = (int(c["local"][0]), int(c["local"][1]), int(c["local"][2]))
+            world = (int(c["world"][0]), int(c["world"][1]), int(c["world"][2]))
+            build_ops.append(BlockOp("set", "entity_cage", local, world, ent.confine_block, ent.name, idx))
 
     # 11) 清场操作：整个外包盒逐格清成空气（平台/封边/封顶/内部残留/对象）
     clear_ops: list[BlockOp] = []
@@ -783,7 +1086,7 @@ def plan_env(
         "look_at_world": list(_world_tuple(frame, look_local)) if look_local is not None else None,
     }
 
-    warnings = list(report.warnings)
+    warnings = list(report.warnings) + list(placement_warnings)
     experimental = list(report.experimental)
     if spec.player.points:
         # 自定义点名也参与；确保在结果里可见
@@ -796,6 +1099,7 @@ def plan_env(
         walls_block=walls_def,
         ceiling_block=ceiling_def,
         objects=placed_objects,
+        entities=placed_entities,
         player_station=final_station,
         player_station_world=_world_tuple(frame, final_station),
         player_station_source=source,

@@ -115,15 +115,20 @@ class BatchFakeWorld(FakeWorld):
 
 
 class FakeBackend:
-    def __init__(self, *, player_pos=(100, 70, 200), fail_teleport=False, fail_state=False, world_id="w1"):
+    def __init__(self, *, player_pos=(100, 70, 200), fail_teleport=False, fail_state=False, world_id="w1",
+                 fail_spawn=False, fail_despawn=False):
         self.player_pos = list(player_pos)
         self.world_id = world_id
         self.fail_teleport = fail_teleport
         self.fail_state = fail_state
+        self.fail_spawn = fail_spawn
+        self.fail_despawn = fail_despawn
         self.calls: list[tuple] = []
         self.state_applied: list[dict] = []
         self.restored: list[tuple] = []
         self.poses: list[dict] = []
+        self.spawn_seq = 9000
+        self.despawned: list[int] = []
 
     async def read_player_pos(self):
         return list(self.player_pos)
@@ -170,6 +175,29 @@ class FakeBackend:
         self.calls.append(("apply_player_pose", pose_context))
         self.poses.append(pose_context)
         return {"status": "applied", "items": {}, "warnings": []}
+
+    async def spawn_creature(self, pos, mob_id, count=1):
+        self.calls.append(("spawn_creature", list(pos), int(mob_id), int(count)))
+        if self.fail_spawn:
+            raise TestEnvError("entity_spawn_failed", "fake spawn fail", detail={"stage": "spawn"})
+        ids = []
+        positions = []
+        for i in range(int(count)):
+            self.spawn_seq += 1
+            ids.append(self.spawn_seq)
+            positions.append([float(pos[0]) + i * 0.5, float(pos[1]), float(pos[2])])
+        return {"ok": True, "objids": ids, "positions": positions, "alive": [True] * len(ids), "raw": "OK"}
+
+    async def despawn_creatures(self, objids):
+        ids = [int(x) for x in objids]
+        self.calls.append(("despawn_creatures", list(ids)))
+        if not self.fail_despawn:
+            self.despawned.extend(ids)
+        return {
+            "ok": not self.fail_despawn,
+            "items": [{"objid": i, "status": "failed" if self.fail_despawn else "despawned"} for i in ids],
+            "warnings": ["fake despawn failed"] if self.fail_despawn else [],
+        }
 
 
 class RuntimeTestBase(unittest.TestCase):
@@ -592,6 +620,94 @@ class UseTests(RuntimeTestBase):
         self.assertEqual(use_res["status"], "already_active")
         self.assertTrue(any("pending_manual" in w for w in use_res["warnings"]))
         self.assertEqual(use_res["named_targets"]["pair"]["status"], "pending_manual")
+
+
+    def test_new_spawns_entity_and_cage_then_end_despawns(self):
+        spec = {"name": "mobRoom", "inner": [3, 3, 3], "entities": [{"name": "chick", "mob": "鸡", "confine": True}]}
+        res = self._new(spec)
+        rec = res["instance"]
+        ent_plan = res["plan"]["entities"][0]
+        self.assertEqual(ent_plan["mob_id"], 3400)
+        self.assertEqual(ent_plan["at_source"], "auto_fallback")
+        self.assertEqual(ent_plan["confine"]["block"]["resolved"]["id"], 632)
+        self.assertTrue(ent_plan["confine"]["sealed"])
+        # 生物格本身保持空气，笼子已放置格写入透明玻璃块 632
+        ew = tuple(ent_plan["world"])
+        self.assertEqual(self.world.blocks.get(ew, {"id": 0})["id"], 0)
+        placed_cells = [c for c in ent_plan["confine"]["cells"] if c["action"] == "placed"]
+        self.assertEqual(len(placed_cells), 3)
+        for c in placed_cells:
+            self.assertEqual(self.world.blocks[tuple(c["world"])]["id"], 632)
+        # runtime 记录生成的 objid，backend 收到生成调用
+        self.assertEqual(rec["runtime"]["entities"]["status"], "applied")
+        self.assertEqual(rec["runtime"]["entities"]["spawned_objids"], [9001])
+        spawn_calls = [c for c in self.backend.calls if c[0] == "spawn_creature"]
+        self.assertEqual(spawn_calls, [("spawn_creature", list(ent_plan["world"]), 3400, 1)])
+        # end 清场时先移除生物
+        end = asyncio.run(self.runtime.end("mobRoom@v1"))
+        self.assertFalse(end["kept"])
+        self.assertEqual(end["entity_cleanup"]["status"], "applied")
+        self.assertEqual(self.backend.despawned, [9001])
+        self.assertEqual(self.world.blocks.get(ew, {"id": 0})["id"], 0)
+        self.assertEqual(self.store.list_instances(), [])
+
+    def test_explicit_center_entity_relocates_default_player(self):
+        spec = {
+            "name": "centerMob", "inner": [4, 4, 4],
+            "entities": [{"name": "panda", "mob": "熊猫", "at": "center", "confine": True}],
+        }
+        res = self._new(spec)
+        plan = res["plan"]
+        self.assertEqual(plan["entities"][0]["at_source"], "declared")
+        self.assertEqual(plan["entities"][0]["local"], [2, 1, 2])
+        self.assertEqual(plan["entities"][0]["world"], [12, 151, 22])
+        self.assertNotEqual(plan["player"]["station_local"], [2, 1, 2])
+        self.assertTrue(any("被显式生物" in w for w in plan["summary"]["warnings"]))
+        self.assertEqual(self.backend.player_pos, plan["player"]["station_world"])
+        asyncio.run(self.runtime.end("centerMob@v1"))
+        self.assertEqual(self.backend.despawned, [9001])
+
+    def test_spawn_failure_rolls_back_blocks_and_record(self):
+        self.backend.fail_spawn = True
+        spec = {"name": "mobFail", "inner": [3, 3, 3], "entities": [{"name": "chick", "mob": 3400, "confine": True}]}
+        with self.assertRaises(TestEnvError) as cm:
+            self._new(spec)
+        exc = cm.exception
+        self.assertEqual(exc.kind, "entity_spawn_failed")
+        self.assertIn("abort", exc.detail)
+        self.assertEqual(self.store.list_instances(), [])
+        self.assertEqual(self.backend.despawned, [])
+        # 已写入的方块被回滚
+        self.assertTrue(self.world.blocks)
+        self.assertTrue(all(v["id"] == 0 for v in self.world.blocks.values()))
+
+    def test_end_despawn_failure_keeps_active_for_retry(self):
+        spec = {"name": "mobRetry", "inner": [3, 3, 3], "entities": [{"name": "chick", "mob": 3400}]}
+        self._new(spec)
+        self.backend.fail_despawn = True
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(self.runtime.end("mobRetry@v1"))
+        self.assertEqual(cm.exception.kind, "entity_cleanup_failed")
+        rec = self.store.get_instance("mobRetry@v1")
+        self.assertEqual(rec["state"], "active")
+        self.assertEqual(rec["runtime"]["entities"]["cleanup"]["status"], "failed")
+        self.assertTrue(any(v["id"] == 104 for v in self.world.blocks.values()))
+        self.backend.fail_despawn = False
+        end = asyncio.run(self.runtime.end("mobRetry@v1"))
+        self.assertEqual(end["entity_cleanup"]["status"], "applied")
+        self.assertEqual(self.backend.despawned, [9001])
+        self.assertEqual(self.store.list_instances(), [])
+
+    def test_delete_kept_snapshot_despawns_entity(self):
+        spec = {"name": "mobKeep", "inner": [3, 3, 3], "entities": [{"name": "chick", "mob": 3400}]}
+        self._new(spec)
+        asyncio.run(self.runtime.end("mobKeep@v1", keep=True))
+        self.assertEqual(self.backend.despawned, [])
+        self.assertEqual(self.store.get_instance("mobKeep@v1")["state"], "kept")
+        res = asyncio.run(self.runtime.delete("mobKeep@v1"))
+        self.assertEqual(res["entity_cleanup"]["status"], "applied")
+        self.assertEqual(self.backend.despawned, [9001])
+        self.assertEqual(self.store.list_instances(), [])
 
 
 class CliRuntimeTests(RuntimeTestBase):

@@ -116,6 +116,48 @@ class BasicBackendTests(unittest.TestCase):
         self.assertEqual(cm.exception.kind, "invalid_param")
 
 
+    def test_spawn_creature_ok_and_failure(self):
+        be, session = _backend(lambda name, code: "OK|9001:10,151,20:true|9002:10.5,151.5,20.5:true")
+        res = asyncio.run(be.spawn_creature([10, 151, 20], 3400, 2))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["objids"], [9001, 9002])
+        self.assertEqual(res["positions"], [[10, 151, 20], [10.5, 151.5, 20.5]])
+        self.assertEqual(res["alive"], [True, True])
+        self.assertEqual(session.lua.calls[-1][0], "mwce_env_spawn_creature")
+        self.assertIn("World:SpawnCreature(10,151,20,3400,2,true)", session.lua.calls[-1][1])
+
+        be2, _ = _backend(lambda name, code: "ERR:spawn_failed:bad_pos")
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(be2.spawn_creature([0, 0, 0], 3400))
+        self.assertEqual(cm.exception.kind, "entity_spawn_failed")
+        self.assertIn("spawn_failed", cm.exception.message)
+
+        be3, _ = _backend(lambda name, code: "OK|")
+        res3 = asyncio.run(be3.spawn_creature([0, 0, 0], 3400))
+        self.assertFalse(res3["ok"])
+        self.assertEqual(res3["objids"], [])
+
+    def test_despawn_creatures_ok_and_failure(self):
+        be, session = _backend(lambda name, code: "OK|9001:despawned|9002:absent")
+        res = asyncio.run(be.despawn_creatures([9001, 9002, 9001]))
+        self.assertTrue(res["ok"])
+        self.assertEqual([i["status"] for i in res["items"]], ["despawned", "absent"])
+        self.assertEqual(session.lua.calls[-1][0], "mwce_env_despawn_creatures")
+        code = session.lua.calls[-1][1]
+        self.assertIn("local ids = {9001,9002}", code)
+        self.assertIn("World:DespawnActor(id)", code)
+
+        be2, _ = _backend(lambda name, code: "OK|9001:failed")
+        res2 = asyncio.run(be2.despawn_creatures([9001]))
+        self.assertFalse(res2["ok"])
+        self.assertTrue(res2["warnings"])
+
+        be3, _ = _backend(lambda name, code: "ERR:ugc_down")
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(be3.despawn_creatures([9001]))
+        self.assertEqual(cm.exception.kind, "entity_cleanup_failed")
+
+
 class BaselineStateTests(unittest.TestCase):
     def _responder(self, name, code):
         if name.endswith("world_id"):

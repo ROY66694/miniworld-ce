@@ -27,6 +27,8 @@ from mwce_testenv import (  # noqa: E402
     plan_env,
     clear_plan_for_origin,
     normalize_block_ref,
+    glass_def,
+    resolve_mob,
 )
 
 
@@ -677,6 +679,125 @@ class ObjectPlacementTests(unittest.TestCase):
                 "action": {"type": "spawn_egg", "spawn_egg_pad": {"block": "stone", "at": [3, 0, 0]}},
             }, resolver=r)
         self.assertEqual(cm.exception.kind, "invalid_param")
+
+
+class EntityAndMobTests(unittest.TestCase):
+    def test_mob_aliases_and_errors(self):
+        self.assertEqual(resolve_mob("鸡").id, 3400)
+        self.assertEqual(resolve_mob("CHICKEN").id, 3400)
+        self.assertEqual(resolve_mob("3400").id, 3400)
+        self.assertEqual(resolve_mob(3416).id, 3416)
+        self.assertEqual(resolve_mob("野人").id, 3101)
+        for bad in ("不存在的怪", 0, -3, True, ""):
+            with self.assertRaises(TestEnvError):
+                resolve_mob(bad)
+        with self.assertRaises(TestEnvError) as cm:
+            resolve_mob("不存在的怪")
+        self.assertEqual(cm.exception.kind, "mob_unresolved")
+
+    def test_glass_alias_and_def(self):
+        r = DefaultBlockResolver()
+        self.assertEqual(r.resolve("glass").id, 632)
+        self.assertEqual(r.resolve("透明玻璃块").id, 632)
+        self.assertEqual(r.resolve("Glass_Block").id, 632)
+        self.assertEqual(glass_def().id, 632)
+
+    def test_entity_spec_parsing_and_to_dict(self):
+        spec = EnvSpec.from_dict({
+            "inner": [5, 4, 5],
+            "entities": [
+                {"name": "chick", "mob": "鸡", "confine": True},
+                {"mob": 3416, "at": "corner:x0_z0", "count": 2, "confine": {"block": "透明玻璃", "top": False}},
+            ],
+        })
+        self.assertEqual(len(spec.entities), 2)
+        self.assertEqual(spec.entities[0].mob, "鸡")
+        self.assertTrue(spec.entities[0].confine.enabled)
+        self.assertEqual(spec.entities[0].confine.block, "glass")
+        self.assertTrue(spec.entities[0].confine.top)
+        self.assertEqual(spec.entities[1].name, "entity1")
+        self.assertFalse(spec.entities[1].confine.top)
+        self.assertEqual(spec.entities[1].confine.block, "glass")
+        d = spec.to_dict()
+        self.assertEqual(d["entities"][0]["mob"], "鸡")
+        self.assertEqual(d["entities"][1]["count"], 2)
+        # 旧 entity 实验字段仍被规划器拒绝
+        with self.assertRaises(TestEnvError) as cm:
+            _ok_plan({"inner": [3, 3, 3], "entity": {"mob": "鸡"}})
+        self.assertEqual(cm.exception.kind, "unsupported_feature")
+
+    def test_entity_spec_rejects_bad_values(self):
+        bad_specs = [
+            {"inner": [3, 3, 3], "entities": [{"mob": "不存在"}]},
+            {"inner": [3, 3, 3], "entities": [{"mob": "鸡", "count": 0}]},
+            {"inner": [3, 3, 3], "entities": [{"mob": "鸡", "count": 21}]},
+            {"inner": [3, 3, 3], "entities": [{"mob": "鸡", "confine": "空气"}]},
+            {"inner": [3, 3, 3], "entities": [{"mob": "鸡", "confine": 0}]},
+            {"inner": [3, 3, 3], "entities": [{"mob": "鸡", "at": "ghost_point"}]},
+            {"inner": [3, 3, 3], "entities": [{"name": "dup", "mob": "鸡"}, {"name": "dup", "mob": 3400}]},
+        ]
+        for raw in bad_specs:
+            with self.assertRaises(TestEnvError):
+                spec = EnvSpec.from_dict(raw)
+                rep = spec.validate()
+                if not rep.ok:
+                    raise TestEnvError("validation_failed", rep.errors[0]["message"])
+
+    def test_entity_auto_and_confine_plan(self):
+        plan = _ok_plan({"inner": [3, 3, 3], "entities": [{"name": "chick", "mob": "鸡", "confine": True}]})
+        ent = plan.entities[0]
+        self.assertEqual(ent.mob_id, 3400)
+        self.assertEqual(ent.at_source, "auto_fallback")
+        self.assertEqual(ent.local, (0, 1, 0))
+        self.assertEqual(ent.world, (10, 151, 20))
+        self.assertTrue(ent.sealed)
+        self.assertEqual(ent.confine_block.id, 632)
+        self.assertEqual(len(ent.cage_cells), 6)
+        placed = [c for c in ent.cage_cells if c["action"] == "placed"]
+        reused = [c for c in ent.cage_cells if c["action"] == "reused"]
+        self.assertEqual(len(placed), 3)
+        self.assertEqual(len(reused), 3)
+        cage_ops = [op for op in plan.build_ops if op.role == "entity_cage"]
+        self.assertEqual(len(cage_ops), 3)
+        self.assertTrue(all(op.block.id == 632 for op in cage_ops))
+        self.assertEqual(plan.player_station, (1, 1, 1))
+        self.assertIn("entities", plan.to_dict(include_ops=False)["summary"])
+        self.assertEqual(plan.to_dict(include_ops=False)["summary"]["entities"][0]["cage_cells"], 6)
+
+    def test_explicit_center_entity_relocates_default_player(self):
+        plan = _ok_plan({
+            "inner": [4, 4, 4],
+            "entities": [{"name": "panda", "mob": "熊猫", "at": "center", "confine": True}],
+            "player": {"look_at": "panda"},
+        })
+        ent = plan.entities[0]
+        self.assertEqual(ent.local, (2, 1, 2))
+        self.assertEqual(ent.at_source, "declared")
+        self.assertTrue(ent.sealed)
+        self.assertNotEqual(plan.player_station, (2, 1, 2))
+        self.assertEqual(plan.player_look_at_local, (2, 1, 2))
+        self.assertTrue(any("被显式生物" in w for w in plan.warnings))
+
+    def test_entity_confine_top_false_and_validation_errors(self):
+        plan = _ok_plan({
+            "inner": [4, 4, 4],
+            "entities": [{"name": "p", "mob": 3400, "at": [0, 1, 0], "confine": {"block": "stone", "top": False}}],
+        })
+        ent = plan.entities[0]
+        self.assertFalse(ent.sealed)
+        self.assertEqual(ent.confine_block.id, 104)
+        self.assertTrue(any("confine.top=false" in w for w in plan.warnings))
+        self.assertFalse(any(c["face"] == "top" for c in ent.cage_cells))
+        # 与玩家显式站位冲突/指定在墙上/未知锚点
+        with self.assertRaises(TestEnvError) as cm2:
+            _ok_plan({
+                "inner": [3, 3, 3], "player": {"pos": [0, 1, 0]},
+                "entities": [{"name": "a", "mob": "鸡", "at": [0, 1, 0]}],
+            })
+        self.assertEqual(cm2.exception.kind, "entity_placement_failed")
+        with self.assertRaises(TestEnvError) as cm3:
+            _ok_plan({"inner": [3, 3, 3], "entities": [{"name": "a", "mob": "鸡", "at": [-1, 1, 0]}]})
+        self.assertEqual(cm3.exception.kind, "entity_placement_failed")
 
 
 if __name__ == "__main__":

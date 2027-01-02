@@ -157,6 +157,58 @@ class TestEnvCliTests(unittest.TestCase):
         out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="delete", name="click_base"), store=self.store)
         self.assertFalse(out["data"]["deleted"])
 
+    def test_preset_short_command_and_envelope_input(self):
+        ent_spec = {
+            "name": "mob_base", "inner": [4, 4, 4],
+            "entities": [{"name": "chick", "mob": "鸡", "confine": True}],
+        }
+        ent_path = self.root / "entity_spec.json"
+        ent_path.write_text(json.dumps(ent_spec, ensure_ascii=False), encoding="utf-8")
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="save", name="mob_base",
+                          spec_file=str(ent_path), include="inner,entities", exclude=None, bedrock_id=None), store=self.store)
+        self.assertTrue(out["ok"], out)
+        # env new --preset --dry-run（无 spec_file）
+        out2 = cmd_env(_ns(env_cmd="new", spec_file=None, preset="mob_base", overrides=None,
+                           dry_run=True, origin=[10, 150, 20], alt=150, name=None,
+                           owid=None, world_id=None, keep=False, bedrock_id=None), store=self.store)
+        self.assertTrue(out2["ok"], out2)
+        self.assertEqual(out2["data"]["plan"]["entities"][0]["mob_id"], 3400)
+        # --overrides 覆盖 inner，再叠加到实体
+        out3 = cmd_env(_ns(env_cmd="new", spec_file=None, preset="mob_base", overrides='{"inner":[5,4,5]}',
+                           dry_run=True, origin=[10, 150, 20], alt=150, name=None,
+                           owid=None, world_id=None, keep=False, bedrock_id=None), store=self.store)
+        self.assertTrue(out3["ok"], out3)
+        self.assertEqual(out3["data"]["plan"]["summary"]["inner"], {"x": 5, "y": 4, "z": 5})
+        # validate 也支持 --preset
+        out4 = cmd_env(_ns(env_cmd="validate", spec_file=None, preset="mob_base",
+                           overrides='{"inner":[3,3,3]}', bedrock_id=None), store=self.store)
+        self.assertTrue(out4["ok"], out4)
+        self.assertEqual(out4["data"]["normalized"]["inner"], {"x": 3, "y": 3, "z": 3})
+        # 自动解包 env preset instantiate 输出信封
+        envelope = {
+            "schema": "mwce.result.v1", "ok": True, "action": "env.preset.instantiate",
+            "data": {"spec": {"inner": [4, 3, 4], "entities": [{"mob": 3400}]}},
+        }
+        env_path = self.root / "instantiated.json"
+        env_path.write_text(json.dumps(envelope, ensure_ascii=False), encoding="utf-8")
+        out5 = cmd_env(_ns(env_cmd="validate", spec_file=str(env_path), preset=None,
+                           overrides=None, bedrock_id=None), store=self.store)
+        self.assertTrue(out5["ok"], out5)
+        self.assertEqual(out5["data"]["normalized"]["inner"], {"x": 4, "y": 3, "z": 4})
+        self.assertEqual(len(out5["data"]["normalized"]["entities"]), 1)
+        # 缺声明 / spec_file 与 --preset 互斥 / 孤儿 --overrides
+        out6 = cmd_env(_ns(env_cmd="new", spec_file=None, preset=None, overrides=None,
+                           dry_run=True, origin=None, alt=150, name=None,
+                           owid=None, world_id=None, keep=False, bedrock_id=None), store=self.store)
+        self.assertEqual(out6["error"]["kind"], "missing_spec")
+        out7 = cmd_env(_ns(env_cmd="new", spec_file=str(self.spec_path), preset="mob_base",
+                           overrides=None, dry_run=True, origin=None, alt=150, name=None,
+                           owid=None, world_id=None, keep=False, bedrock_id=None), store=self.store)
+        self.assertEqual(out7["error"]["kind"], "invalid_args")
+        out8 = cmd_env(_ns(env_cmd="validate", spec_file=str(self.spec_path), preset=None,
+                           overrides='{"inner":[3,3,3]}', bedrock_id=None), store=self.store)
+        self.assertEqual(out8["error"]["kind"], "invalid_args")
+
     def test_instance_list_show(self):
         rec = self.store.create_instance(BASE_SPEC, [10, 150, 20], world_id="w1")
         rec2 = self.store.create_instance(BASE_SPEC, [30, 150, 20])

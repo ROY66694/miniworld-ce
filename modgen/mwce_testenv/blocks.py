@@ -24,6 +24,10 @@ KNOWN_ALIASES = {
     "草块": 100,
     "brown": 101,
     "土块": 101,
+    "glass": 632,
+    "glass_block": 632,
+    "透明玻璃": 632,
+    "透明玻璃块": 632,
     "air": 0,
     "空气": 0,
 }
@@ -68,6 +72,8 @@ def _canonical_alias(alias: str) -> str:
         return "grass"
     if alias in ("brown", "土块"):
         return "brown"
+    if alias.lower() in ("glass", "glass_block") or alias in ("透明玻璃", "透明玻璃块"):
+        return "glass"
     return "air"
 
 
@@ -95,6 +101,10 @@ def stone_def() -> BlockDef:
 
 def air_def() -> BlockDef:
     return BlockDef(id=0, name="air")
+
+
+def glass_def() -> BlockDef:
+    return BlockDef(id=632, name="glass")
 
 
 def bedrock_def(block_id: int) -> BlockDef:

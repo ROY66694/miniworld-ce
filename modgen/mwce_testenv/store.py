@@ -25,7 +25,7 @@ from .version import INSTANCE_SCHEMA, PRESET_SCHEMA, STORE_SCHEMA, TESTENV_VERSI
 
 PRESET_FIELDS = (
     "name", "inner", "enclosure", "materials", "protection", "lighting",
-    "moblock", "time", "weather", "player", "objects", "action", "cleanup", "experimental",
+    "moblock", "time", "weather", "player", "objects", "entities", "action", "cleanup", "experimental",
 )
 
 
@@ -237,6 +237,7 @@ class EnvStore:
             "spec": spec_obj.to_dict(),
             "materials": plan_dict["materials"],
             "objects": plan_dict["objects"],
+            "entities": plan_dict.get("entities", []),
             "player": plan_dict["player"],
             "stations_local": plan_dict.get("stations_local", {}),
             "stations_world": plan_dict.get("stations_world", {}),

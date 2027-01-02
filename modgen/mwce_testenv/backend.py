@@ -167,6 +167,119 @@ class GameSessionBackend:
             out["readback"] = actual is not None
         return out
 
+    async def spawn_creature(self, pos: Any, mob_id: int, count: int = 1) -> dict[str, Any]:
+        """真机生成生物：World:SpawnCreature(x,y,z,mobid,num,true)，回读 objid 存活与位置。"""
+        if not isinstance(pos, (list, tuple)) or len(pos) < 3:
+            raise TestEnvError("invalid_param", f"生物生成坐标非法: {pos!r}")
+        x, y, z = (_lua_num(v) for v in pos[:3])
+        mid = _lua_num(int(mob_id))
+        num = _lua_num(int(count))
+        code = (
+            "local ok, objs = pcall(function() return World:SpawnCreature(" + f"{x},{y},{z},{mid},{num},true" + ") end)\n"
+            "if not ok then return 'ERR:spawn_failed:' .. tostring(objs) end\n"
+            "if type(objs) ~= 'table' then return 'ERR:no_ids:' .. tostring(objs) end\n"
+            "local parts = {}\n"
+            "for i, id in ipairs(objs) do\n"
+            "  local okp, px, py, pz = pcall(function() return Actor:GetPosition(id) end)\n"
+            "  local oka, ex = pcall(function() return Actor:IsExist(id) end)\n"
+            "  local posstr = (okp and px ~= nil) and (tostring(px)..','..tostring(py)..','..tostring(pz)) or 'nil,nil,nil'\n"
+            "  parts[#parts+1] = tostring(id)..':'..posstr..':'..tostring(oka and ex or false)\n"
+            "end\n"
+            "return 'OK|' .. table.concat(parts, '|')\n"
+        )
+        text = await self._ugc(code, "spawn_creature")
+        if not text.startswith("OK|"):
+            raise TestEnvError(
+                "entity_spawn_failed",
+                f"生成生物失败(mob={mob_id}, pos={[x,y,z]}): {text[:240] or '空返回'}",
+                hint="确认游戏处于试玩态且生物 id/坐标合法",
+                detail={"mob_id": int(mob_id), "pos": [x, y, z], "detail": text[:240]},
+            )
+        body = text[3:].strip()
+        objids: list[int] = []
+        positions: list[list[float | int]] = []
+        alive: list[bool] = []
+        for part in body.split("|") if body else []:
+            if not part:
+                continue
+            pieces = part.split(":")
+            if len(pieces) < 3:
+                continue
+            oid_n = _to_num(pieces[0])
+            if oid_n is None:
+                continue
+            objids.append(int(oid_n))
+            pos_vals = _to_pos(pieces[1].split(","))
+            positions.append(pos_vals or [])
+            alive.append(str(pieces[2]).strip().lower() == "true")
+        return {
+            "ok": bool(objids),
+            "objids": objids,
+            "positions": positions,
+            "alive": alive,
+            "requested": {"mob_id": int(mob_id), "count": int(count), "pos": [float(v) if isinstance(v, float) else v for v in pos[:3]]},
+            "raw": text[:300],
+        }
+
+    async def despawn_creatures(self, objids: list[Any]) -> dict[str, Any]:
+        """移除运行时生成的生物：按 objid 调 World:DespawnActor，并回读是否已消失。"""
+        ids: list[int] = []
+        for x in objids or []:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in ids:
+                ids.append(n)
+        if not ids:
+            return {"ok": True, "items": [], "warnings": []}
+        id_list = ",".join(str(i) for i in ids)
+        code = (
+            f"local ids = {{{id_list}}}\n"
+            "local parts = {}\n"
+            "for _, id in ipairs(ids) do\n"
+            "  local oka, ex = pcall(function() return Actor:IsExist(id) end)\n"
+            "  if oka and ex == false then\n"
+            "    parts[#parts+1] = tostring(id)..':absent'\n"
+            "  else\n"
+            "    local okd, r = pcall(function() return World:DespawnActor(id) end)\n"
+            "    local oka2, ex2 = pcall(function() return Actor:IsExist(id) end)\n"
+            "    local gone = (oka2 and ex2 == false)\n"
+            "    if not gone and ((not okd) or r == false) then\n"
+            "      pcall(function() return GameObject:Destroy(id) end)\n"
+            "      local oka3, ex3 = pcall(function() return Actor:IsExist(id) end)\n"
+            "      gone = (oka3 and ex3 == false)\n"
+            "    end\n"
+            "    parts[#parts+1] = tostring(id)..':'..(gone and 'despawned' or 'failed')\n"
+            "  end\n"
+            "end\n"
+            "return 'OK|' .. table.concat(parts, '|')\n"
+        )
+        text = await self._ugc(code, "despawn_creatures")
+        if not text.startswith("OK|"):
+            raise TestEnvError(
+                "entity_cleanup_failed",
+                f"移除生物失败: {text[:240] or '空返回'}",
+                hint="确认游戏仍在线；可重试 env end / env delete",
+                detail={"objids": ids, "detail": text[:240]},
+            )
+        items: list[dict[str, Any]] = []
+        failed = 0
+        unknown = text[3:].strip()
+        raw_parts = unknown.split("|") if unknown else []
+        for part in raw_parts:
+            if ":" not in part:
+                continue
+            oid_s, status = part.split(":", 1)
+            oid_n = _to_num(oid_s)
+            if oid_n is None:
+                continue
+            item = {"objid": int(oid_n), "status": status.strip()}
+            items.append(item)
+            if item["status"] == "failed":
+                failed += 1
+        return {"ok": failed == 0, "items": items, "warnings": [f"{failed} 个生物未能确认移除"] if failed else []}
+
     async def capture_baseline(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         warnings: list[str] = []
         baseline: dict[str, Any] = {

@@ -13,9 +13,11 @@ from .blocks import (
     DefaultBlockResolver,
     air_def,
     bedrock_def,
+    glass_def,
     normalize_block_ref,
     stone_def,
 )
+from .mobs import KNOWN_MOBS, MobDef, normalize_mob_ref, resolve_mob
 from .backend import GameSessionBackend, extract_ugc_text
 from .errors import TestEnvError
 from .frame import InnerSize, LocalFrame
@@ -23,6 +25,7 @@ from .runtime import EnvRuntime, allocate_origin
 from .planner import (
     BlockOp,
     EnvPlan,
+    PlacedEntity,
     PlacedObject,
     PlacedPart,
     clear_plan_for_origin,
@@ -30,6 +33,8 @@ from .planner import (
 )
 from .spec import (
     EnclosureSpec,
+    EntityConfineSpec,
+    EntitySpec,
     EnvActionSpec,
     EnvSpec,
     LightingSpec,
@@ -62,6 +67,14 @@ __all__ = [
     "PRESET_FIELDS",
     "KNOWN_ALIASES",
     "BEDROCK_ALIASES",
+    "KNOWN_MOBS",
+    "MobDef",
+    "resolve_mob",
+    "normalize_mob_ref",
+    "glass_def",
+    "EntitySpec",
+    "EntityConfineSpec",
+    "PlacedEntity",
     "BlockDef",
     "BlockResolver",
     "DefaultBlockResolver",
