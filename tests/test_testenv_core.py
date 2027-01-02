@@ -181,6 +181,63 @@ class SpecParsingTests(unittest.TestCase):
         ok_spec = EnvSpec.from_dict({"inner": [3, 3, 3], "action": {"type": "spawn_egg"}})
         self.assertTrue(ok_spec.validate(DefaultBlockResolver()).ok)
 
+    def test_spawn_egg_pad_declaration(self):
+        # 基岩外壳 + 垫块：只替换地板一格，允许放生物蛋
+        base = {
+            "inner": [3, 3, 3],
+            "materials": {"floor": "bedrock", "walls": "bedrock", "ceiling": "bedrock"},
+            "protection": {"blast": True, "fire": True},
+            "action": {"type": "spawn_egg", "spawn_egg_pad": "stone"},
+        }
+        r = DefaultBlockResolver(bedrock_id=9)
+        spec = EnvSpec.from_dict(base)
+        rep = spec.validate(r)
+        self.assertTrue(rep.ok, rep.errors)
+        self.assertTrue(any("未在材质档案中标记为抗爆" in w for w in rep.warnings))
+        # 显式 at 与 true/对象写法
+        spec_at = EnvSpec.from_dict({
+            "inner": [3, 3, 3],
+            "action": {"type": "spawn_egg", "spawn_egg_pad": {"block": "stone", "at": [2, 0, 0]}},
+        })
+        self.assertEqual(spec_at.action.spawn_egg_pad.to_dict(), {"block": "stone", "at": [2, 0, 0]})
+        self.assertTrue(spec_at.validate(DefaultBlockResolver()).ok)
+        spec_true = EnvSpec.from_dict({"inner": [3, 3, 3], "action": {"type": "spawn_egg", "spawn_egg_pad": True}})
+        self.assertEqual(spec_true.action.spawn_egg_pad.block, "stone")
+        # 解析出的完整字典可往返
+        self.assertEqual(EnvSpec.from_dict(spec_at.to_dict()).to_dict(), spec_at.to_dict())
+        # 自定义“抗爆且可放生物蛋”的材质：无抗爆警告
+        r.register_def("blast_egg_block", BlockDef(250, "blast_egg_block", spawn_egg_placeable=True, fireproof=True, blastproof=True))
+        spec_bl = EnvSpec.from_dict({
+            "inner": [3, 3, 3],
+            "materials": {"floor": "bedrock", "walls": "bedrock", "ceiling": "bedrock"},
+            "protection": {"blast": True},
+            "action": {"type": "spawn_egg", "spawn_egg_pad": "blast_egg_block"},
+        })
+        rep_bl = spec_bl.validate(r)
+        self.assertTrue(rep_bl.ok, rep_bl.errors)
+        self.assertFalse(any("未在材质档案中标记为抗爆" in w for w in rep_bl.warnings))
+
+    def test_spawn_egg_pad_rejects_bad_values(self):
+        r = DefaultBlockResolver(bedrock_id=9)
+        # 垫块本身是基岩 / 空气 / 不可放置方块 → 拒绝
+        for bad in ("bedrock", "air", 0):
+            spec = EnvSpec.from_dict({
+                "inner": [3, 3, 3],
+                "materials": {"floor": "bedrock"},
+                "action": {"type": "spawn_egg", "spawn_egg_pad": bad},
+            })
+            rep = spec.validate(r)
+            self.assertFalse(rep.ok)
+            self.assertTrue(any(e["kind"] == "spawn_egg_pad_not_placeable" for e in rep.errors), rep.errors)
+        # 非 spawn_egg 动作不能带垫块
+        with self.assertRaises(TestEnvError) as cm:
+            EnvSpec.from_dict({"inner": [3, 3, 3], "action": {"type": "none", "spawn_egg_pad": "stone"}})
+        self.assertEqual(cm.exception.kind, "invalid_param")
+        # at 必须在 y=0 地板层
+        with self.assertRaises(TestEnvError) as cm:
+            EnvSpec.from_dict({"inner": [3, 3, 3], "action": {"type": "spawn_egg", "spawn_egg_pad": {"block": "stone", "at": [1, 1, 1]}}})
+        self.assertEqual(cm.exception.kind, "invalid_param")
+
     def test_to_dict_roundtrip(self):
         data = {
             "name": "roomA",
@@ -579,6 +636,47 @@ class ObjectPlacementTests(unittest.TestCase):
         plan = _ok_plan({"inner": [3, 3, 3], "action": {"type": "spawn_egg"}})
         self.assertEqual(plan.state_plan["action"]["status"], "planned")
         self.assertTrue(plan.state_plan["action"]["floor_spawn_egg_placeable"])
+        self.assertIsNone(plan.state_plan["action"]["spawn_egg_pad"])
+
+    def test_spawn_egg_pad_replaces_one_floor_block(self):
+        r = DefaultBlockResolver(bedrock_id=9)
+        plan = _ok_plan({
+            "inner": [3, 3, 3],
+            "materials": {"floor": "bedrock", "walls": "bedrock", "ceiling": "bedrock"},
+            "protection": {"blast": True, "fire": True},
+            "action": {"type": "spawn_egg", "spawn_egg_pad": "stone"},
+        }, resolver=r)
+        pad_ops = [op for op in plan.build_ops if op.role == "spawn_egg_pad"]
+        self.assertEqual(len(pad_ops), 1)
+        self.assertEqual(pad_ops[0].local, (1, 0, 1))  # 默认玩家站位脚下
+        self.assertEqual(pad_ops[0].block.id, 104)
+        floor_ops = [op for op in plan.build_ops if op.role == "floor"]
+        self.assertEqual(len(floor_ops), 24)  # 3x3 地板 25 格，替换 1 格
+        self.assertTrue(all(op.block.id == 9 for op in floor_ops))
+        ap = plan.state_plan["action"]
+        self.assertTrue(ap["floor_spawn_egg_placeable"])
+        self.assertFalse(ap["base_floor_spawn_egg_placeable"])
+        self.assertEqual(ap["spawn_egg_pad"]["local"], [1, 0, 1])
+        self.assertEqual(ap["spawn_egg_pad"]["at_source"], "player_station_foot")
+        self.assertEqual(ap["spawn_egg_pad"]["replaces_floor"]["ref"], "bedrock")
+        self.assertTrue(ap["spawn_egg_pad"]["spawn_egg_placeable"])
+        # 显式 at：替换指定地板格
+        plan2 = _ok_plan({
+            "inner": [3, 3, 3],
+            "materials": {"floor": "bedrock"},
+            "action": {"type": "spawn_egg", "spawn_egg_pad": {"block": "stone", "at": [2, 0, 0]}},
+        }, resolver=r)
+        pad_ops2 = [op for op in plan2.build_ops if op.role == "spawn_egg_pad"]
+        self.assertEqual([op.local for op in pad_ops2], [(2, 0, 0)])
+        self.assertEqual(plan2.state_plan["action"]["spawn_egg_pad"]["at_source"], "declared")
+        # at 超出内部地板范围拒绝
+        with self.assertRaises(TestEnvError) as cm:
+            _ok_plan({
+                "inner": [3, 3, 3],
+                "materials": {"floor": "bedrock"},
+                "action": {"type": "spawn_egg", "spawn_egg_pad": {"block": "stone", "at": [3, 0, 0]}},
+            }, resolver=r)
+        self.assertEqual(cm.exception.kind, "invalid_param")
 
 
 if __name__ == "__main__":

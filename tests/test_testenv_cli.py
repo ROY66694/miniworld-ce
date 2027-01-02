@@ -84,6 +84,21 @@ class TestEnvCliTests(unittest.TestCase):
         self.assertEqual(out5["error"]["kind"], "validation_failed")
         out5b = cmd_env(_ns(env_cmd="validate", spec_file=str(egg), bedrock_id=9), store=self.store)
         self.assertEqual(out5b["error"]["kind"], "validation_failed")
+        # 基岩防爆壳 + spawn_egg_pad 声明后可通过
+        egg_pad = self.root / "egg_pad.json"
+        egg_pad.write_text(json.dumps({
+            "inner": [3, 3, 3],
+            "materials": {"floor": "bedrock", "walls": "bedrock", "ceiling": "bedrock"},
+            "protection": {"blast": True},
+            "action": {"type": "spawn_egg", "spawn_egg_pad": "stone"},
+        }), encoding="utf-8")
+        out5c = cmd_env(_ns(env_cmd="validate", spec_file=str(egg_pad), bedrock_id=9), store=self.store)
+        self.assertTrue(out5c["ok"], out5c)
+        out5d = cmd_env(_ns(env_cmd="plan", spec_file=str(egg_pad), origin=[10, 150, 20], no_ops=False, bedrock_id=9), store=self.store)
+        self.assertTrue(out5d["ok"], out5d)
+        pad_ops = [op for op in out5d["data"]["plan"]["build_ops"] if op["role"] == "spawn_egg_pad"]
+        self.assertEqual(len(pad_ops), 1)
+        self.assertEqual(pad_ops[0]["block"]["id"], 104)
 
     def test_plan_ok_and_no_ops(self):
         out = cmd_env(_ns(env_cmd="plan", spec_file=str(self.spec_path), origin=[10, 150, 20], no_ops=False), store=self.store)

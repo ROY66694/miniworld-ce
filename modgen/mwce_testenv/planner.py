@@ -19,7 +19,7 @@ from .spec import EnvSpec, ObjectSpec, PartSpec
 @dataclass(frozen=True)
 class BlockOp:
     op: str  # set | clear
-    role: str  # floor | walls | ceiling | object | clear
+    role: str  # floor | spawn_egg_pad | walls | ceiling | object | clear
     local: tuple[int, int, int]
     world: tuple[int, int, int]
     block: BlockDef
@@ -456,6 +456,24 @@ def plan_env(
     origin_t = origin_c.int_tuple()
     frame = LocalFrame(Coordinate(*origin_t, space="world"), spec.inner)
 
+    # 3.5) 生物蛋垫块：只替换地板其中一格，其余外壳材质/防爆验证仍按原 materials 走
+    egg_pad_ref: Any = None
+    egg_pad_def: BlockDef | None = None
+    egg_pad_at: tuple[int, int, int] | None = None
+    if spec.action and spec.action.type == "spawn_egg" and spec.action.spawn_egg_pad is not None:
+        egg_pad_ref = spec.action.spawn_egg_pad.block
+        egg_pad_def = resolver.resolve(egg_pad_ref)
+        egg_pad_at = spec.action.spawn_egg_pad.at
+        if egg_pad_at is not None:
+            px, py, pz = egg_pad_at
+            if py != 0 or not (0 <= px < frame.inner.x and 0 <= pz < frame.inner.z):
+                raise TestEnvError(
+                    "invalid_param",
+                    f"action.spawn_egg_pad.at 必须位于房间内部地板格: {list(egg_pad_at)}",
+                    hint=f"at=[x,0,z]，x∈[0,{frame.inner.x - 1}]，z∈[0,{frame.inner.z - 1}]；省略则用玩家站位脚下那格",
+                    detail={"at": list(egg_pad_at), "inner": spec.inner.to_dict()},
+                )
+
     # 4) 自定义站位点名
     custom_points: dict[str, tuple[int, int, int]] = {}
     for pname, raw in spec.player.points.items():
@@ -637,11 +655,17 @@ def plan_env(
 
     # 10) 外壳 + 自动对象方块操作
     build_ops: list[BlockOp] = []
-    # 地板
+    egg_pad_local: tuple[int, int, int] | None = None
+    if egg_pad_def is not None:
+        egg_pad_local = egg_pad_at if egg_pad_at is not None else (final_station[0], 0, final_station[2])
+    # 地板（若有生物蛋垫块，只替换其中一格）
     for z in range(-1, frame.inner.z + 1):
         for x in range(-1, frame.inner.x + 1):
             local = (x, 0, z)
-            build_ops.append(BlockOp("set", "floor", local, _world_tuple(frame, local), floor_def))
+            if egg_pad_def is not None and local == egg_pad_local:
+                build_ops.append(BlockOp("set", "spawn_egg_pad", local, _world_tuple(frame, local), egg_pad_def))
+            else:
+                build_ops.append(BlockOp("set", "floor", local, _world_tuple(frame, local), floor_def))
     # 封边
     if spec.enclosure.walls and walls_def is not None:
         seen: set[tuple[int, int, int]] = set()
@@ -725,7 +749,28 @@ def plan_env(
                 "object_status": obj.status,
             })
         elif spec.action.type == "spawn_egg":
-            action_plan.update({"status": "planned", "floor_spawn_egg_placeable": bool(floor_def.spawn_egg_placeable)})
+            pad_info: dict[str, Any] | None = None
+            if egg_pad_def is not None and egg_pad_local is not None:
+                pad_info = {
+                    "ref": egg_pad_ref,
+                    "block": egg_pad_def.to_dict(),
+                    "local": list(egg_pad_local),
+                    "world": list(_world_tuple(frame, egg_pad_local)),
+                    "at_source": "declared" if egg_pad_at is not None else "player_station_foot",
+                    "replaces_floor": {"ref": spec.materials.floor, "block": floor_def.to_dict()},
+                    "spawn_egg_placeable": bool(egg_pad_def.spawn_egg_placeable),
+                    "blastproof": bool(egg_pad_def.blastproof),
+                    "fireproof": bool(egg_pad_def.fireproof),
+                }
+            effective_placeable = bool(floor_def.spawn_egg_placeable) or bool(
+                egg_pad_def is not None and egg_pad_def.spawn_egg_placeable
+            )
+            action_plan.update({
+                "status": "planned",
+                "floor_spawn_egg_placeable": effective_placeable,
+                "base_floor_spawn_egg_placeable": bool(floor_def.spawn_egg_placeable),
+                "spawn_egg_pad": pad_info,
+            })
         else:
             action_plan.update({"status": "noop"})
 

@@ -38,6 +38,7 @@ from .spec import (
     PartSpec,
     PlayerSpec,
     ProtectionSpec,
+    SpawnEggPadSpec,
     TimeSpec,
     ValidationReport,
 )
@@ -80,6 +81,7 @@ __all__ = [
     "PartSpec",
     "ObjectSpec",
     "EnvActionSpec",
+    "SpawnEggPadSpec",
     "ValidationReport",
     "EnvSpec",
     "BlockOp",
