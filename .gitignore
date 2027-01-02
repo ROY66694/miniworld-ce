@@ -10,6 +10,7 @@ modgen/logs/*.html
 modgen/logs/*.png
 modgen/logs/viewer_settings.json
 modgen/logs/testenv/
+modgen/logs/snaps/
 *.log
 
 # 本机配置（含个人路径 / 世界 owid，不入库；模板见 config.example.json）

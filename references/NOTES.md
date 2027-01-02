@@ -2222,6 +2222,21 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 
 ---
 
+## ㊱ 1.11.0 测试环境动作层接通（2027-01-02）
+
+1. **动作层执行器**：`modgen/modgen.py` 新增 `_env_action_executor(ctx)`，复用 `world click-block` 的 `cmd_world_click_block`；`planner.plan_env` 为 `spawn_egg` 新增 `spawn_egg_target_world`（有 `spawn_egg_pad` 取垫块世界坐标，否则玩家站位脚下地板格的**世界**坐标）与 `spawn_egg_target_source`（`spawn_egg_pad` / `player_station_foot`），修掉了无垫块时误用局部坐标 `[1,0,1]` 的坑。`click` 用 `action.click_world`、按钮取声明值（默认走 vdesk 自动右键）；`spawn_egg` 用上列目标世界坐标、默认右键；`wait` / `expect_log` / `shot` 复用 click-block 的现有链路。
+2. **运行时与 CLI**：`EnvRuntime` 新增可注入 `action_executor`，`new` 在建壳/状态/生物/传送/姿态之后执行声明动作，失败只写入 `runtime.action` 并保留 active，不抛异常、不自动清场；新增 `run_action(ref=None)` 供 active 环境重跑并写 `runtime.last_action`；`modgen env act [ref]` 接入。`new/act` 动作失败返回 `mwce.result.v1` 失败信封：`error.kind` 取动作 `error_kind`、`stage:"action"`，`detail.instance_id` + `detail.action` 带完整动作明细，退出码 1。
+3. **`spawn_egg` 前后生物差集与清理**：动作执行前/后各调一次 UGC `Area:GetAllCreaturesInAreaRange({x=minx,y=miny,z=minz},{x=maxx,y=maxy,z=maxz})`（注意 `Area` 命名空间不在 2027-01-01 全量扫描归档里，但真机可用；`World:FindNearActorListByObjType` 多种参数组合均返回 false，不采用；`World:getActorsByBox` 为 nil）。新增生物 objid 写入动作结果 `spawned_objids` 与实例 `runtime.action_spawned_objids`（`env act` 多次重跑会累积去重）；`_despawn_record_entities` 把 `runtime.entities.spawned_objids`、`runtime.action_spawned_objids`、`runtime.action.spawned_objids` 合并后统一 `World:DespawnActor`，`env end/delete` 自动移除蛋生成的生物。若右键点击成功但前后无新生物，动作返回 `ok:false`、`stage:"verify"`、`error_kind:"action_spawn_egg_no_creature"`，提示检查快捷栏手持生物蛋、落点可达、`action.wait` 是否足够（空手不再假成功）；环境保持 active，可用 `env act` 重跑。若范围读取失败则只追加 warning `未能读取环境内生物快照…`，仍按点击结果返回。
+4. **真机验证（`modgen_test`，owid=83491291913127，vdesk/game session 2）**：
+   - `act_click_test@v1`：`env new` 自动点击石头目标成功（`clicked=true`、`aim.hit=true`、`target_after.id=104`、`block_broken=false`），`env end` 清场 125 格并还原玩家 `[212.5,72,800.5]`。
+   - `act_fail_test@v1`：动作声明不存在的日志断言，`env new` 退出码 1、`error.kind=action_expect_log`、`stage=action`，环境仍 active；`env act` 重跑同样失败；`env end` 正常清场。
+   - `act_egg_track@v1`：先用 UGC `Backpack:AddItem(u, 13400, 1)` 给快捷栏放入「生物蛋-嘟嘟鸟」（itemdef id 13400），`env new` 的 `spawn_egg` 自动化 `wait` 1.0s + `shot`：`spawned_objids=[4296494294]`、`area_creatures_before=0`、`area_creatures_after=1`；随后空手 `env act` 退出码 1、`error.kind=action_spawn_egg_no_creature`，环境仍 active；`env end` 自动清理 `entity_cleanup={status:"applied", requested:1, items:[{objid:4296494294,status:"despawned"}]}`、清场 98 格、玩家回原位、`env list` 为空；UGC 复查环境范围生物 0、快捷栏为空。
+   - 教训：上一轮 `act_egg_test@v1` 的蛋生成生物最初不在受控 `entities` 列表，需要手动 `World:DespawnActor(4296494195)` 后 `env end`；本轮差分跟踪正是为补这个缺口。
+5. **测试/文档/版本**：`tests/test_testenv_runtime.py` 新增 `ActionExecutionTests`（click/spawn_egg 目标解析、动作失败保持 active 与 `env act` 重跑、`spawn_egg` 生成 objid 登记与 `env end` 清理、重跑累积）及 CLI 动作失败测试；`tests/test_testenv_core.py` 补 `spawn_egg_target_*` 断言；全量 `discover` **247 项通过**。`SKILL.md`/`README.md` 增 v1.11.0 说明与 `env act` 速查；`installer`、`tools/runlog.py`、`tools/vdesk_viewer.ps1`、`testmod.lua`、`test_params.lua` 升 1.11.0；`dist\MWCE-Setup-1.11.0.exe` 构建并覆盖安装。验收记录同步到 `ROY66694/docs` 的 `notes/2027-01-02-*.md` 与 `releases/v1.11.0-*.md`。
+6. **已知边界**：`env use` 仍只补方块/重应用状态，不重建 `entities` 与动作生成的生物；`spawn_egg` 判定依赖外包盒范围查询，若未来 UGC 范围 API 失效会降级为 warning 而非硬失败。
+
+---
+
 ## ㉟ 1.10.0 测试环境主线起步（2027-01-02）
 
 1. **底座与测试环境**：新增 `modgen/mwce_base` 与 `modgen/mwce_testenv`，`modgen env` 接入 `validate / plan / new / end / delete / use / list / show / save-preset / preset list|save|show|delete|instantiate`。声明支持 `inner / enclosure / materials / protection / lighting / moblock / time / weather / player / objects / entities / action / cleanup`；`env new` 后保持 active，`env end` 默认回原位、还原状态并清空外包盒（`--keep` 存不可变快照），`delete` 强制清场删记录，`use` 原地补块并重新应用状态。

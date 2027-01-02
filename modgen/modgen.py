@@ -7061,7 +7061,7 @@ def build_parser():
     add_out(bex)
 
     # ---- env：积木式测试环境（离线核心 + 运行时 new/end/delete/use）----
-    eap = sub.add_parser("env", help="积木式测试环境：validate / plan / new / end / delete / use / preset / instance")
+    eap = sub.add_parser("env", help="积木式测试环境：validate / plan / new / act / end / delete / use / preset / instance")
     esp = eap.add_subparsers(dest="env_cmd")
     evp = esp.add_parser("validate", help="解析并校验一份环境声明 JSON（不碰游戏；也支持 --preset）")
     evp.add_argument("spec_file", nargs="?", default=None, help="环境声明 JSON 文件路径；- 表示从 stdin 读取；可省略用 --preset")
@@ -7090,6 +7090,12 @@ def build_parser():
     enp.add_argument("--dry-run", action="store_true", help="只做规划和空间分配，不碰游戏、不写存储")
     enp.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None, help="基岩方块数值 id（可选）")
     add_out(enp)
+    eac = esp.add_parser("act", help="在当前 active 环境上重跑声明动作（click / spawn_egg；不重建方块/不改变生命周期）")
+    eac.add_argument("ref", nargs="?", default=None, help="环境名或 ID（省略=当前 active）")
+    eac.add_argument("--owid", type=int, default=None)
+    eac.add_argument("--world-id", dest="world_id", default=None)
+    eac.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None)
+    add_out(eac)
     eed = esp.add_parser("end", help="结束测试：送回玩家/还原全局状态，按策略清场或 --keep 保留为不可变快照")
     eed.add_argument("ref", nargs="?", default=None, help="环境名或 ID（省略=当前 active）")
     eed.add_argument("--keep", action="store_true", help="本次保留环境并冻结为 kept 快照")
@@ -7616,6 +7622,129 @@ def _not_connected_result(exc):
     }
 
 
+async def _env_area_creature_ids(b, outer_world):
+    """读取外包盒范围内的生物 objid 列表（供 spawn_egg 验证与后续清理登记）。"""
+    box = outer_world or {}
+    mn = box.get("min")
+    mx = box.get("max")
+    if not (isinstance(mn, (list, tuple)) and len(mn) == 3 and isinstance(mx, (list, tuple)) and len(mx) == 3):
+        return None
+    code = (
+        "local ids = Area:GetAllCreaturesInAreaRange("
+        "{x=%d,y=%d,z=%d},{x=%d,y=%d,z=%d})\n"
+        "local out = {}\n"
+        "for i, id in ipairs(ids or {}) do table.insert(out, tostring(id)) end\n"
+        "return table.concat(out, \",\")"
+    ) % (int(mn[0]), int(mn[1]), int(mn[2]), int(mx[0]), int(mx[1]), int(mx[2]))
+    try:
+        r = await b.ugc(code, name="env_action_area_creatures")
+        returns = (r or {}).get("returns") or []
+        text = str(returns[0]) if returns else ""
+        out = []
+        for part in text.split(","):
+            part = part.strip()
+            if part.lstrip("-").isdigit():
+                out.append(int(part))
+        return out
+    except Exception:
+        return None
+
+
+async def _env_action_executor(ctx):
+    """测试环境动作层执行器：把 env 声明的 click / spawn_egg 接到 world click-block。
+
+    - click：按 plan 解析出的 click_world 真点一下（可带 wait/expect_log/shot）
+    - spawn_egg：右键玩家脚下地板 / spawn_egg_pad 垫块，并通过 Area 范围查询确认新生物
+    """
+    action = ctx.get("action") or {}
+    typ = action.get("type")
+    btn = None
+    if typ == "click":
+        target = action.get("click_world")
+        if not target:
+            return {
+                "ok": False, "type": typ, "stage": "resolve", "error_kind": "action_target_unresolved",
+                "error": "click 动作没有解析出世界坐标（click_world 为空，status=%s）" % action.get("status"),
+                "hint": "目标方块可能被清空/覆盖或声明为 pending_manual；用 modgen env show <ref> 查看 objects，或调整对象位置/方块",
+            }
+        btn = action.get("button")
+    elif typ == "spawn_egg":
+        target = action.get("spawn_egg_target_world")
+        if not target:
+            p = ctx.get("player") or {}
+            st = p.get("station_world")
+            if isinstance(st, (list, tuple)) and len(st) == 3:
+                target = [int(st[0]), int(st[1]) - 1, int(st[2])]
+        if not target:
+            return {
+                "ok": False, "type": typ, "stage": "resolve", "error_kind": "action_target_unresolved",
+                "error": "spawn_egg 动作没有解析出可点击的地板格坐标",
+                "hint": "检查 player.station_world 或 spawn_egg_pad；也可显式声明 spawn_egg_pad",
+            }
+        btn = action.get("button") or "right"
+    else:
+        return {"ok": False, "type": str(typ), "stage": "resolve", "error_kind": "action_unsupported",
+                "error": "不支持的 env 动作类型: %r" % (typ,), "hint": "目前支持 click / spawn_egg"}
+
+    target = [int(target[0]), int(target[1]), int(target[2])]
+    wait_s = action.get("wait")
+    if wait_s is None:
+        wait_s = 1.0 if typ == "spawn_egg" else 0.8
+    ns = argparse.Namespace(
+        cmd="world", coords=target, coordinates=target, target=target,
+        no_aim=False, dry_run=False,
+        rounds=8, deg_per_px=0.165, steps=8, max_step=160, settle=0.35,
+        move_to=None, stand_offset=None,
+        button=btn, safe=False, allow_vdesk_left=False,
+        wait=float(wait_s), expect_log=list(action.get("expect_log") or []),
+        shot=action.get("shot"),
+    )
+    try:
+        async with streamablehttp_client(URL) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                b = Bridge(session)
+                before_ids = None
+                if typ == "spawn_egg":
+                    before_ids = await _env_area_creature_ids(b, ctx.get("outer_world"))
+                res = await cmd_world_click_block(b, ns)
+                out = dict(res)
+                if typ == "spawn_egg" and out.get("ok"):
+                    after_ids = await _env_area_creature_ids(b, ctx.get("outer_world"))
+                    if before_ids is not None and after_ids is not None:
+                        before_set = set(before_ids)
+                        new_ids = [oid for oid in after_ids if oid not in before_set]
+                        out["spawned_objids"] = new_ids
+                        out["area_creatures_before"] = len(before_ids)
+                        out["area_creatures_after"] = len(after_ids)
+                        if not new_ids:
+                            out["ok"] = False
+                            out["stage"] = "verify"
+                            out["error_kind"] = "action_spawn_egg_no_creature"
+                            out["error"] = "右键点击已完成，但环境外包盒内没有检测到新生成的生物"
+                            out["hint"] = ("确认快捷栏当前手持生物蛋（不是空手）、落点是可放置方块且 action.wait 足够；"
+                                           "环境保持 active，换好物品后可用 modgen env act 重跑")
+                        else:
+                            out.pop("error", None)
+                            out.pop("hint", None)
+                            out.pop("stage", None)
+                    else:
+                        out.setdefault("warnings", []).append(
+                            "未能读取环境内生物快照，spawn_egg 仅确认点击完成，未验证是否生成生物")
+    except Exception as exc:
+        return {
+            "ok": False, "type": typ, "stage": "connect", "error_kind": "action_channel_failed",
+            "error": "动作执行通道失败: %s: %s" % (type(exc).__name__, str(exc)[:240]),
+            "hint": "确认游戏已开试玩/准星捕获、vdesk 与 mwrc MCP 在运行；环境仍保持 active，可用 modgen env act 重跑",
+        }
+    out["action_type"] = typ
+    out["target_world"] = target
+    out["executed"] = True
+    if not out.get("ok") and not out.get("error_kind"):
+        out["error_kind"] = "action_%s" % str(out.get("stage") or "failed").replace("-", "_")
+    return out
+
+
 async def main(argv):
     if argv and argv[0] == "world" and "-h" not in argv and "--help" not in argv:
         _ensure_actlog_viewer()   # P1-1：悬浮窗在主桌面（本进程所在会话）拉起，别在 vdesk 子会话里弹
@@ -7640,7 +7769,7 @@ async def main(argv):
     # env 是测试环境入口：离线命令不碰游戏；运行时命令经 GameSession 通道执行
     if args.cmd == "env":
         from mwce_testenv.cli import cmd_env_async
-        out = await cmd_env_async(args)
+        out = await cmd_env_async(args, action_executor=_env_action_executor)
         if getattr(args, "out", None):
             write_text(args.out, json.dumps(out, ensure_ascii=False, indent=2))
         print(json.dumps(out, ensure_ascii=False, indent=2))

@@ -1,4 +1,4 @@
-﻿# vdesk_viewer.ps1 — MWCE 虚拟桌面监视窗（v1.10.0）
+﻿# vdesk_viewer.ps1 — MWCE 虚拟桌面监视窗（v1.11.0）
 #
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -STA -File tools\vdesk_viewer.ps1
 #       （vdesk.py start 成功会自动拉起；也可 vdesk.py viewer 手动开；单实例互斥）
@@ -206,7 +206,7 @@ $script:FontSmall = New-Object Drawing.Font('Microsoft YaHei', 8.25)
 $script:FontMono = New-Object Drawing.Font('Consolas', 9)
 
 $form = New-Object Windows.Forms.Form
-$form.Text = 'MWCE 虚拟桌面监视窗 v1.10.0'
+$form.Text = 'MWCE 虚拟桌面监视窗 v1.11.0'
 $form.Size = New-Object Drawing.Size(1000, 830)
 $form.MinimumSize = New-Object Drawing.Size(780, 620)
 $form.StartPosition = 'CenterScreen'

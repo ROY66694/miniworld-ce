@@ -639,6 +639,7 @@ class ObjectPlacementTests(unittest.TestCase):
         self.assertEqual(plan.state_plan["action"]["status"], "planned")
         self.assertTrue(plan.state_plan["action"]["floor_spawn_egg_placeable"])
         self.assertIsNone(plan.state_plan["action"]["spawn_egg_pad"])
+        self.assertEqual(plan.state_plan["action"]["spawn_egg_target_source"], "player_station_foot")
 
     def test_spawn_egg_pad_replaces_one_floor_block(self):
         r = DefaultBlockResolver(bedrock_id=9)
@@ -659,6 +660,8 @@ class ObjectPlacementTests(unittest.TestCase):
         self.assertTrue(ap["floor_spawn_egg_placeable"])
         self.assertFalse(ap["base_floor_spawn_egg_placeable"])
         self.assertEqual(ap["spawn_egg_pad"]["local"], [1, 0, 1])
+        self.assertEqual(ap["spawn_egg_target_source"], "spawn_egg_pad")
+        self.assertEqual(ap["spawn_egg_target_world"], ap["spawn_egg_pad"]["world"])
         self.assertEqual(ap["spawn_egg_pad"]["at_source"], "player_station_foot")
         self.assertEqual(ap["spawn_egg_pad"]["replaces_floor"]["ref"], "bedrock")
         self.assertTrue(ap["spawn_egg_pad"]["spawn_egg_placeable"])

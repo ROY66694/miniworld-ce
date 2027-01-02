@@ -102,7 +102,7 @@ def _resolver(bedrock_id: int | None) -> DefaultBlockResolver:
     return DefaultBlockResolver(bedrock_id=bedrock_id)
 
 
-def _real_runtime(args: Any, store: EnvStore, resolver: DefaultBlockResolver) -> EnvRuntime:
+def _real_runtime(args: Any, store: EnvStore, resolver: DefaultBlockResolver, action_executor: Any = None) -> EnvRuntime:
     from mwce_base import GameSession
     from .backend import GameSessionBackend
 
@@ -122,14 +122,44 @@ def _real_runtime(args: Any, store: EnvStore, resolver: DefaultBlockResolver) ->
         resolver=resolver,
         owid=owid,
         world_id=getattr(args, "world_id", None),
+        action_executor=action_executor,
     )
+
+
+def _action_fail(action_name: str, data: dict[str, Any], t0: float) -> dict[str, Any]:
+    """动作执行失败：环境仍保持 active，用统一失败信封把动作明细带回去。"""
+    act = data.get("action") if isinstance(data.get("action"), dict) else {}
+    inst = data.get("instance") if isinstance(data.get("instance"), dict) else {}
+    inst_id = data.get("instance_id") or inst.get("id")
+    stage = str(act.get("stage") or "action")
+    msg = act.get("error") or f"动作执行失败（{stage}）"
+    detail: dict[str, Any] = {"action": act, "warnings": data.get("warnings") or []}
+    if inst_id:
+        detail["instance_id"] = inst_id
+    if inst:
+        detail["instance"] = {k: inst.get(k) for k in ("id", "name", "version", "state", "cleanup_policy")}
+    return fail_result(
+        action_name,
+        act.get("error_kind") or "action_failed",
+        str(msg),
+        stage="action",
+        hint=act.get("hint") or "环境保持 active；修好后可用 modgen env act 重跑动作，或 modgen env end 收尾",
+        detail=detail,
+        timings={"total_ms": int((time.perf_counter() - t0) * 1000)},
+    ).to_dict()
 
 
 def _instance_brief(rec: dict[str, Any]) -> dict[str, Any]:
     return {k: rec.get(k) for k in ("id", "name", "version", "state", "immutable", "created_at_text", "world_id", "cleanup_policy")}
 
 
-async def cmd_env_async(args: Any, *, store: EnvStore | None = None, runtime: EnvRuntime | None = None) -> dict[str, Any]:
+async def cmd_env_async(
+    args: Any,
+    *,
+    store: EnvStore | None = None,
+    runtime: EnvRuntime | None = None,
+    action_executor: Any = None,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
     sub = getattr(args, "env_cmd", None) or ""
     action = f"env.{sub}"
@@ -173,7 +203,7 @@ async def cmd_env_async(args: Any, *, store: EnvStore | None = None, runtime: En
                     owid=getattr(args, "owid", None), world_id=getattr(args, "world_id", None),
                 )
             else:
-                rt = runtime or _real_runtime(args, st, resolver)
+                rt = runtime or _real_runtime(args, st, resolver, action_executor=action_executor)
             data = await rt.new(
                 spec,
                 origin=getattr(args, "origin", None),
@@ -182,6 +212,19 @@ async def cmd_env_async(args: Any, *, store: EnvStore | None = None, runtime: En
                 keep=bool(getattr(args, "keep", False)),
                 alt=int(getattr(args, "alt", 150)),
             )
+            act = data.get("action") if isinstance(data, dict) else None
+            if isinstance(act, dict) and act.get("executed") and not act.get("ok"):
+                return _action_fail(action, data, t0)
+            return _ok(action, data, t0)
+
+        if sub == "act":
+            action = "env.act"
+            rt = runtime or _real_runtime(args, st, _resolver(getattr(args, "bedrock_id", None)),
+                                          action_executor=action_executor)
+            data = await rt.run_action(getattr(args, "ref", None))
+            act = data.get("action") if isinstance(data, dict) else None
+            if isinstance(act, dict) and act.get("executed") and not act.get("ok"):
+                return _action_fail(action, data, t0)
             return _ok(action, data, t0)
 
         if sub == "end":
@@ -287,7 +330,7 @@ async def cmd_env_async(args: Any, *, store: EnvStore | None = None, runtime: En
             action or "env",
             "unknown_command",
             f"未知 env 子命令: {sub!r}",
-            hint="可用: validate / plan / new / end / delete / use / save-preset / preset / instance / list / show",
+            hint="可用: validate / plan / new / act / end / delete / use / save-preset / preset / instance / list / show",
         ).to_dict()
     except TestEnvError as exc:
         return _fail(action, exc, stage=sub, t0=t0)
@@ -301,10 +344,16 @@ async def cmd_env_async(args: Any, *, store: EnvStore | None = None, runtime: En
         ).to_dict()
 
 
-def cmd_env(args: Any, *, store: EnvStore | None = None, runtime: EnvRuntime | None = None) -> dict[str, Any]:
+def cmd_env(
+    args: Any,
+    *,
+    store: EnvStore | None = None,
+    runtime: EnvRuntime | None = None,
+    action_executor: Any = None,
+) -> dict[str, Any]:
     """同步包装（供普通脚本/单测直接调用）；事件循环里请 await cmd_env_async。"""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(cmd_env_async(args, store=store, runtime=runtime))
+        return asyncio.run(cmd_env_async(args, store=store, runtime=runtime, action_executor=action_executor))
     raise RuntimeError("cmd_env() 不能在运行中的事件循环里同步调用；请使用 await cmd_env_async(...)")

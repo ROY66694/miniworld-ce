@@ -710,6 +710,141 @@ class UseTests(RuntimeTestBase):
         self.assertEqual(self.store.list_instances(), [])
 
 
+class ActionExecutionTests(RuntimeTestBase):
+    def setUp(self):
+        super().setUp()
+        self.ctxs = []
+        self.response = {"ok": True, "clicked": True}
+        self.calls = 0
+
+        async def executor(ctx):
+            self.calls += 1
+            self.ctxs.append(ctx)
+            return dict(self.response)
+
+        self.executor = executor
+        self.runtime = EnvRuntime(
+            world=self.world, backend=self.backend, store=self.store,
+            world_id="w1", action_executor=self.executor,
+        )
+
+    def test_click_action_executes_after_env_ready(self):
+        spec = {
+            "name": "actRoom", "inner": [4, 4, 4],
+            "materials": {"floor": "stone", "walls": "stone", "ceiling": "stone"},
+            "objects": [{"name": "special_menu", "parts": [
+                {"offset": [0, 1, 0], "block": "stone"},
+                {"offset": [0, 1, 1], "block": 104},
+            ], "click_target": 1}],
+            "action": {"type": "click", "target": "special_menu", "wait": 0.5,
+                       "expect_log": ["menu opened"], "shot": "after_click"},
+        }
+        res = self._new(spec, origin=[10, 150, 20])
+        self.assertTrue(res["action"]["executed"])
+        self.assertTrue(res["action"]["ok"])
+        self.assertEqual(self.calls, 1)
+        ctx = self.ctxs[0]
+        self.assertEqual(ctx["instance_id"], "actRoom@v1")
+        self.assertEqual(ctx["action"]["status"], "resolved")
+        self.assertEqual(ctx["action"]["click_world"], res["instance"]["objects"][0]["click_world"])
+        self.assertEqual(ctx["action"]["wait"], 0.5)
+        self.assertEqual(ctx["action"]["expect_log"], ["menu opened"])
+        self.assertEqual(ctx["action"]["shot"], "after_click")
+        rec = self.store.get_instance("actRoom@v1")
+        self.assertEqual(rec["state"], "active")
+        self.assertEqual(rec["runtime"]["action"]["clicked"], True)
+
+    def test_spawn_egg_action_target_uses_pad_world(self):
+        from mwce_testenv.blocks import DefaultBlockResolver
+        self.runtime = EnvRuntime(
+            world=self.world, backend=self.backend, store=self.store, world_id="w1",
+            resolver=DefaultBlockResolver(bedrock_id=9), action_executor=self.executor,
+        )
+        spec = {
+            "name": "eggRoom", "inner": [3, 3, 3],
+            "materials": {"floor": "bedrock", "walls": "stone", "ceiling": "stone"},
+            "action": {"type": "spawn_egg", "spawn_egg_pad": "stone"},
+        }
+        res = self._new(spec, origin=[10, 150, 20])
+        ctx = self.ctxs[0]
+        self.assertEqual(ctx["action"]["spawn_egg_target_source"], "spawn_egg_pad")
+        self.assertEqual(ctx["action"]["spawn_egg_target_world"], [11, 150, 21])
+        self.assertTrue(res["action"]["executed"])
+
+    def test_spawn_egg_action_target_defaults_to_station_foot(self):
+        spec = {"name": "eggFoot", "inner": [3, 3, 3], "action": {"type": "spawn_egg"}}
+        self._new(spec, origin=[10, 150, 20])
+        ctx = self.ctxs[0]
+        self.assertEqual(ctx["action"]["spawn_egg_target_source"], "player_station_foot")
+        self.assertEqual(ctx["action"]["spawn_egg_target_world"], [11, 150, 21])
+
+    def test_action_failure_keeps_env_active_and_can_rerun(self):
+        self.response = {"ok": False, "stage": "expect-log", "error_kind": "action_expect_log",
+                         "error": "missing log", "hint": "retry"}
+        spec = {
+            "name": "failRoom", "inner": [3, 3, 3],
+            "objects": [{"name": "btn", "parts": [{"offset": [0, 1, 0], "block": "stone"}],
+                         "click_target": 0}],
+            "action": {"type": "click", "target": "btn", "expect_log": ["opened"]},
+        }
+        res = self._new(spec, origin=[10, 150, 20])
+        self.assertTrue(res["action"]["executed"])
+        self.assertFalse(res["action"]["ok"])
+        rec = self.store.get_instance("failRoom@v1")
+        self.assertEqual(rec["state"], "active")
+        self.assertFalse(rec["runtime"]["action"]["ok"])
+        # 单独重跑动作（修好/重试时不用重建环境）
+        self.response = {"ok": True, "clicked": True}
+        rerun = asyncio.run(self.runtime.run_action("failRoom@v1"))
+        self.assertTrue(rerun["ok"])
+        self.assertEqual(self.calls, 2)
+        rec2 = self.store.get_instance("failRoom@v1")
+        self.assertTrue(rec2["runtime"]["action"]["ok"])
+        self.assertEqual(rec2["runtime"]["last_action"]["result"]["ok"], True)
+
+    def test_noop_action_skips_executor(self):
+        spec = {"name": "noAct", "inner": [3, 3, 3], "action": {"type": "none"}}
+        res = self._new(spec, origin=[10, 150, 20])
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(res["action"]["status"], "noop")
+        self.assertFalse(res["action"]["executed"])
+
+    def test_run_action_requires_active_env(self):
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(self.runtime.run_action("ghost"))
+        self.assertEqual(cm.exception.kind, "not_found")
+
+    def test_spawn_egg_spawned_objids_tracked_and_cleaned_on_end(self):
+        self.response = {"ok": True, "clicked": True, "spawned_objids": [777]}
+        spec = {"name": "eggTrack", "inner": [3, 3, 3],
+                "action": {"type": "spawn_egg", "spawn_egg_pad": "stone"}}
+        res = self._new(spec, origin=[10, 150, 20])
+        self.assertEqual(res["action"]["spawned_objids"], [777])
+        rec = self.store.get_instance("eggTrack@v1")
+        self.assertEqual(rec["runtime"]["action_spawned_objids"], [777])
+        end = asyncio.run(self.runtime.end("eggTrack@v1"))
+        self.assertTrue(end["cleared"])
+        self.assertEqual(self.backend.despawned, [777])
+        self.assertEqual(end["entity_cleanup"]["status"], "applied")
+
+    def test_spawn_egg_retry_accumulates_spawned_objids_and_cleans(self):
+        self.response = {"ok": False, "stage": "verify", "error_kind": "action_spawn_egg_no_creature",
+                         "error": "no creature"}
+        spec = {"name": "eggRetry", "inner": [3, 3, 3],
+                "action": {"type": "spawn_egg", "spawn_egg_pad": "stone"}}
+        res = self._new(spec, origin=[10, 150, 20])
+        self.assertFalse(res["action"]["ok"])
+        self.assertEqual(self.store.get_instance("eggRetry@v1")["state"], "active")
+        self.response = {"ok": True, "clicked": True, "spawned_objids": [888]}
+        rerun = asyncio.run(self.runtime.run_action("eggRetry@v1"))
+        self.assertTrue(rerun["ok"])
+        rec = self.store.get_instance("eggRetry@v1")
+        self.assertEqual(rec["runtime"]["action_spawned_objids"], [888])
+        end = asyncio.run(self.runtime.end("eggRetry@v1"))
+        self.assertEqual(self.backend.despawned, [888])
+        self.assertEqual(end["entity_cleanup"]["status"], "applied")
+
+
 class CliRuntimeTests(RuntimeTestBase):
     def setUp(self):
         super().setUp()
@@ -776,6 +911,38 @@ class CliRuntimeTests(RuntimeTestBase):
         out2 = cmd_env(self._ns(env_cmd="use", ref="ghost"), store=self.store, runtime=self.runtime)
         self.assertFalse(out2["ok"])
         self.assertEqual(out2["error"]["kind"], "not_found")
+
+    def test_cli_action_failure_keeps_instance_and_act_reruns(self):
+        spec = {
+            "name": "clicAct", "inner": [3, 3, 3],
+            "objects": [{"name": "btn", "parts": [{"offset": [0, 1, 0], "block": "stone"}],
+                         "click_target": 0}],
+            "action": {"type": "click", "target": "btn"},
+        }
+        self.spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+        self.response = {"ok": False, "stage": "aim", "error_kind": "action_aim",
+                         "error": "瞄准未命中", "hint": "走位"}
+        calls = []
+
+        async def executor(ctx):
+            calls.append(ctx)
+            return dict(self.response)
+
+        rt = EnvRuntime(world=self.world, backend=self.backend, store=self.store,
+                        world_id="w1", action_executor=executor)
+        out = cmd_env(self._ns(env_cmd="new", origin=[10, 150, 20]), store=self.store, runtime=rt)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"]["kind"], "action_aim")
+        self.assertEqual(out["error"]["stage"], "action")
+        self.assertEqual(out["error"]["detail"]["instance_id"], "clicAct@v1")
+        self.assertEqual(out["error"]["detail"]["action"]["error_kind"], "action_aim")
+        self.assertEqual(self.store.get_instance("clicAct@v1")["state"], "active")
+        self.response = {"ok": True, "clicked": True}
+        out2 = cmd_env(self._ns(env_cmd="act", ref="clicAct@v1"), store=self.store, runtime=rt)
+        self.assertTrue(out2["ok"], out2)
+        self.assertEqual(out2["action"], "env.act")
+        self.assertTrue(out2["data"]["action"]["ok"])
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":

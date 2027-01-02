@@ -1068,11 +1068,19 @@ def plan_env(
             effective_placeable = bool(floor_def.spawn_egg_placeable) or bool(
                 egg_pad_def is not None and egg_pad_def.spawn_egg_placeable
             )
+            if egg_pad_local is not None:
+                spawn_target = _world_tuple(frame, egg_pad_local)
+                spawn_target_source = "spawn_egg_pad"
+            else:
+                spawn_target = _world_tuple(frame, (final_station[0], final_station[1] - 1, final_station[2]))
+                spawn_target_source = "player_station_foot"
             action_plan.update({
                 "status": "planned",
                 "floor_spawn_egg_placeable": effective_placeable,
                 "base_floor_spawn_egg_placeable": bool(floor_def.spawn_egg_placeable),
                 "spawn_egg_pad": pad_info,
+                "spawn_egg_target_world": list(spawn_target),
+                "spawn_egg_target_source": spawn_target_source,
             })
         else:
             action_plan.update({"status": "noop"})

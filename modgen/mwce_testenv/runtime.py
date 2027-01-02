@@ -138,6 +138,7 @@ class EnvRuntime:
         resolver: BlockResolver | None = None,
         owid: int | None = None,
         world_id: str | None = None,
+        action_executor: Any = None,
     ) -> None:
         self.world = world
         self.backend = backend
@@ -145,6 +146,7 @@ class EnvRuntime:
         self.resolver = resolver if resolver is not None else DefaultBlockResolver()
         self.owid = int(owid) if owid is not None else None
         self.world_id = str(world_id) if world_id is not None else None
+        self.action_executor = action_executor
 
     # ------------------------------------------------------------------ #
     # 通道辅助
@@ -672,6 +674,17 @@ class EnvRuntime:
                 continue
             if n not in objids:
                 objids.append(n)
+        # 动作层（spawn_egg）在环境内生成的生物也归本实例清理
+        action_ids = list(runtime.get("action_spawned_objids") or [])
+        act_doc = runtime.get("action") if isinstance(runtime.get("action"), dict) else {}
+        action_ids.extend(act_doc.get("spawned_objids") or [])
+        for x in action_ids:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in objids:
+                objids.append(n)
         if not objids:
             return {"status": "noop", "requested": 0, "items": [], "warnings": []}
         be = self._require_backend()
@@ -985,10 +998,21 @@ class EnvRuntime:
         # 4) 玩家初始姿态（未验证项显式标 pending）
         pose_ctx = {"player": plan.to_dict(include_ops=False)["player"], "spec": spec_obj.to_dict()}
         pose_res = await self._apply_pose(pose_ctx)
+        # 4.5) 动作层：环境已建好、玩家已就位后执行声明动作；失败不自动清场
+        action_res = await self._execute_action(rec, spec_obj)
         warnings = list(plan.warnings) + list(baseline.get("warnings") or [])
         warnings += list(state_res.get("warnings") or [])
         warnings += list(spawn_res.get("warnings") or [])
         warnings += list(pose_res.get("warnings") or [])
+        warnings += list(action_res.get("warnings") or [])
+        tracked_action_mobs: list[int] = []
+        for x in action_res.get("spawned_objids") or []:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in tracked_action_mobs:
+                tracked_action_mobs.append(n)
         runtime = {
             "phase": "active",
             "build": build_res,
@@ -996,10 +1020,13 @@ class EnvRuntime:
             "entities": spawn_res,
             "teleport": tele_res,
             "pose": pose_res,
+            "action": action_res,
             "warnings": warnings,
             "started_at": time.time(),
             "started_at_text": _time_text(),
         }
+        if tracked_action_mobs:
+            runtime["action_spawned_objids"] = tracked_action_mobs
         rec["runtime"] = runtime
         rec = self.store.update_instance(rec)
         return {
@@ -1007,7 +1034,99 @@ class EnvRuntime:
             "origin": list(origin_t),
             "instance": rec,
             "plan": plan.to_dict(include_ops=False),
+            "action": action_res,
             "warnings": warnings,
+        }
+
+    # ------------------------------------------------------------------ #
+    # 动作层执行
+    # ------------------------------------------------------------------ #
+    def _action_context(self, rec: dict[str, Any], spec_obj: EnvSpec) -> dict[str, Any]:
+        action_plan = copy.deepcopy((rec.get("state_plan") or {}).get("action"))
+        if action_plan is None and spec_obj.action is not None:
+            action_plan = spec_obj.action.to_dict()
+        return {
+            "instance_id": rec.get("id"),
+            "action": action_plan,
+            "spec": spec_obj.to_dict(),
+            "objects": copy.deepcopy(rec.get("objects") or []),
+            "player": copy.deepcopy(rec.get("player") or {}),
+            "origin": list(rec.get("origin") or []),
+            "outer_world": copy.deepcopy(rec.get("outer_world") or {}),
+        }
+
+    async def _execute_action(self, rec: dict[str, Any], spec_obj: EnvSpec) -> dict[str, Any]:
+        """执行声明动作；动作失败只记结果不抛异常，也不自动结束环境。"""
+        if spec_obj.action is None or spec_obj.action.type == "none":
+            return {"executed": False, "status": "noop", "ok": True, "type": "none"}
+        if self.action_executor is None:
+            return {
+                "executed": False, "status": "not_executed", "ok": False,
+                "type": spec_obj.action.type, "error_kind": "action_executor_unavailable",
+                "error": "未注入动作执行器，动作未执行",
+                "hint": "真实游戏会话下由 modgen env new/act 自动注入执行器；离线/假运行时只验证规划",
+            }
+        ctx = self._action_context(rec, spec_obj)
+        try:
+            res = await self.action_executor(ctx)
+        except Exception as exc:
+            res = {
+                "ok": False, "type": spec_obj.action.type, "stage": "action",
+                "error_kind": "action_failed",
+                "error": f"动作执行异常: {type(exc).__name__}: {str(exc)[:300]}",
+                "hint": "检查游戏是否处于试玩/准星捕获态与 mwrc 连接",
+            }
+        if not isinstance(res, dict):
+            res = {"ok": bool(res), "raw": res}
+        res = dict(res)
+        res.setdefault("type", spec_obj.action.type)
+        res["executed"] = bool(res.get("executed", True))
+        res["ok"] = bool(res.get("ok"))
+        return res
+
+    async def run_action(self, ref: Any = None) -> dict[str, Any]:
+        """在 active 环境上单独重跑声明动作（不重建方块、不改变生命周期）。"""
+        if ref is None:
+            actives = self.store.active_instances()
+            if not actives:
+                raise TestEnvError("not_found", "当前没有 active 测试环境", hint="先 modgen env new ...")
+            if len(actives) > 1:
+                ids = [r.get("id") for r in actives]
+                raise TestEnvError("ambiguous_instance", "存在多个 active 实例，必须显式指定 ref", detail={"candidates": ids})
+            rec = actives[0]
+        else:
+            rec = self.store.get_instance(ref)
+            if rec is None:
+                raise TestEnvError("not_found", f"找不到测试环境: {ref!r}", hint="用 modgen env list 查看环境")
+            if rec.get("state") != "active":
+                raise TestEnvError("not_active", f"{rec.get('id')} 当前不是 active 状态（{rec.get('state')}）",
+                                    hint=f"先 modgen env use {rec.get('id')} 激活后再执行动作")
+        spec_obj = EnvSpec.from_dict(rec.get("spec") or {})
+        action_res = await self._execute_action(rec, spec_obj)
+        runtime = dict(rec.get("runtime") or {})
+        runtime["action"] = action_res
+        tracked = list(runtime.get("action_spawned_objids") or [])
+        for x in action_res.get("spawned_objids") or []:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in tracked:
+                tracked.append(n)
+        if tracked:
+            runtime["action_spawned_objids"] = tracked
+        runtime["last_action"] = {
+            "at": time.time(),
+            "at_text": _time_text(),
+            "result": action_res,
+        }
+        rec["runtime"] = runtime
+        rec = self.store.update_instance(rec)
+        return {
+            "ok": bool(action_res.get("ok")),
+            "instance_id": rec.get("id"),
+            "action": action_res,
+            "warnings": list(action_res.get("warnings") or []),
         }
 
     # ------------------------------------------------------------------ #

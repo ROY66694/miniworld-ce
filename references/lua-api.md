@@ -288,6 +288,8 @@ return Script
 
 ---
 
+> 补充（2027-01-02，v1.11.0）：`Area:GetAllCreaturesInAreaRange({x=..,y=..,z=..},{x=..,y=..,z=..})` 真机可用，返回该闭区间内生物 objid table（之前扫描归档未收录 `Area` 命名空间）；`World:DespawnActor(objid)` 可移除这些生物。`Area` 查询用于测试环境 `spawn_egg` 动作前后差集检测与清理登记。
+
 ## 9. 全量 UGC API 沙箱扫描
 
 > 真机只读扫描（`exec_lua(mode=ugc)` 枚举命名空间里的函数/常量/表）。2026-12-29 首扫、2027-01-01 用 `scripts/probe_ugc_surface.py` 在《冰封末日》试玩态复扫，两次计数完全一致。
