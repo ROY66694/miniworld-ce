@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script create/bind/get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.14.1 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.14.2 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.14.1.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.14.2.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -70,6 +70,11 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 - **v1.1 P0-2**：`start.ps1` 发现 11460 被占时会打印占用者（pid / 进程名 / 路径）并比对是否属于本安装目录；若不是（旧版或别处的 mwrc）→ **默认自动结束它并用本目录的 mwrc 重启**（`-KeepForeign` 可禁用）。换安装目录/升级后旧 mwrc 残留占端口 → 注入后 `minigameapp` 闪退的坑由此避免。
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
+
+> **v1.14.2 修复（2027-01-02 `ui_click` 受保护节点确认门禁）**
+> - `ui_click` 遇到受保护节点（`ui_result.code=CONFIRM_REQUIRED`）时，CLI 返回 `error.kind="action_ui_confirm_required"`（`stage:"action"`，`error.detail.ui_result` 保留原始 `code/raw`），hint 会提示给该动作加 `"confirm": true` 后重跑；环境保持 active，可直接 `modgen env act <id>`。
+> - 真机已验证：无 confirm 明确失败；带 `"confirm": true` 的 `ui_click`（可接 `wait`/`shot`）走 `InputProcessor:simulateClick` 成功。新增单测后全量 **286 tests OK**。
+> - 范围说明：**「启动游戏→进入世界」自动化链路暂停开发**（2027-01-02 用户决定），保留现有命令，不再继续投入；测试环境主线继续。
 
 > **v1.14.1 修复（2027-01-02 `use_item` 结果校验：不再把“右键没反应”当成功）**
 > - `use_item` 新增可选 `verify`（默认 `true`；仅 `use_item` 可带，非布尔 `invalid_type`，其它动作带 `verify` 报 `invalid_param`）。有 `item` 时先记 `Backpack:GetItemNum(u,item,false)` 基线 → `AddItem` 后复核数量；返回 `ret<=0`/`ERR`/数量没增加报 `action_use_item_give_failed`。当前游戏版本 `AddItem` 偶发返回 1 但未入包，执行器会扫描快捷栏 `1000..1007` 空格用 `SetGridItem` 兜底（结果 `give_fallback`）；仍不增加才失败。

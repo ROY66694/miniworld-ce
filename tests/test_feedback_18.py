@@ -675,7 +675,7 @@ class Feedback18Test(unittest.TestCase):
         txt = open(p, encoding="utf-8").read()
         self.assertIn("resolve_sky_block", txt)
         self.assertIn("block_src=", txt)
-        self.assertIn("version=1.14.1", txt)
+        self.assertIn("version=1.14.2", txt)
         self.assertIn("build_sky(size, alt, args[3])", txt)
         self.assertIn("grass = 100, brown = 101", txt)
 
@@ -795,7 +795,7 @@ class Feedback18Test(unittest.TestCase):
         self.assertIn("world id-map", skill)
         self.assertIn("--with-uuid", skill)
         self.assertIn("--allow-vdesk-left", skill)
-        self.assertIn("MWCE-Setup-1.14.1.exe", skill)
+        self.assertIn("MWCE-Setup-1.14.2.exe", skill)
         notes = open(os.path.join(ROOT, "references", "NOTES.md"), encoding="utf-8").read()
         self.assertIn("1.9.2", notes)
         readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
