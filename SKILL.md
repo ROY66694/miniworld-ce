@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.9.2 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.10.0 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.9.2.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.10.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -71,6 +71,12 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
 
+> **v1.10.0 新增（2027-01-02 测试环境主线起步：mwce_testenv 积木式环境）**
+> - **`modgen env`**：`validate` / `plan` / `new` / `end` / `delete` / `use` / `save-preset` / `preset list|save|show|delete|instantiate` / `list` / `show`；环境声明 JSON 支持 `inner`、`enclosure`、`materials`、`protection`、`lighting`、`moblock`、`time`、`weather`、`player`、`objects`、`entities`、`action`、`cleanup`。
+> - `env new <spec.json>` 建壳/落对象/生成生物/传送玩家/应用状态后保持 active；`env new --preset <预设名> [--overrides '<JSON>']` 短命令直接套预设（`validate`/`plan` 也支持 `--preset`）；`env preset instantiate` 的输出信封可自动解包喂给 `env new/validate/plan`。`env new --dry-run` 离线看计划。
+> - 光照 `lighting.mode=auto|fixed`（`fixed` 按 `level` 控制）、方块批量读写、防爆壳 `action.spawn_egg_pad`、生物生成 `entities`（`mob`/`count`/`at`/`confine`，`confine:true` 默认四周+头顶透明玻璃块）均已落地；`env end` 回原位、还原状态并清空外包盒（`--keep` 保留快照）；`env delete` 强制清场删记录（含 kept 快照）；`env use` 原地补修方块并重新应用状态/站位。
+> - 真机已验证：`env new/end/end --keep/use/delete/list/show/save-preset/preset list|show|instantiate`、`lighting auto/fixed` 还原、生物生成 `World:SpawnCreature` 与 `env end` 时 `DespawnActor`、透明玻璃笼 id=632、`env new --preset`。动作层执行（`action.click/spawn_egg/wait/expect_log/shot`）仍待接入；`env use` 只补方块不重建生物。
+>
 > **v1.9.2 真机修复（2027-01-01 首次真实游戏 `modgen_test` 世界部署 `mwtest` + `tp_probe` 实测暴露的 5 类缺陷）**
 > - **P0 `workbench run` 崩溃**：`cmd_workbench` 的 `click_args` 只带 `coordinates`，而 `cmd_world_click_block` 只读 `coords/target` → `TypeError` 被顶层包成 `ExceptionGroup/internal_error`；现 `click-block` 依次兼容 `coords/coordinates/target`，`click_args` 三字段都填。`tests` 增加 `coordinates` 命名空间回归。
 > - **P0 `test_params.lua` 永远回 `ERR 1`**：`TP:set` 成功返回 `old, value` 被 `handle_chat` 当 err；改返回 `old, nil`。真机探针 `tp_probe` 实测 `mwp set fuelNeed 1` → `OK key=fuelNeed old=10 new=1 overridden=true`，`list`/`clear` OK。
@@ -272,6 +278,14 @@ testenv [--size 5] [--alt 150] [--block auto|grass|brown|数字id] [--time H] [-
                                         v1.8.0：测试环境一条龙（依赖已部署 mwtest；未部署返回 error_kind:"mwtest_not_deployed"+hint，不自动添加组件）
                                         正常：ping 记基线并备份 → sky → time → weather → moblock → ping 复核；备份 %LOCALAPPDATA%\MWCE\logs\testenv_last.json
                                         --restore：按备份恢复 刷怪锁(若曾锁)/玩家坐标/时间/天气；--dry-run 只输出每条要发的聊天指令
+env validate|plan|new <spec.json | -> [--origin X Y Z] [--dry-run] [--bedrock-id N]
+env validate|plan|new --preset <预设名> [--overrides '<JSON>']     v1.10.0：积木式测试环境；--preset 为短命令
+env end [环境ID] [--keep] | delete <环境ID> | use <环境ID> | list | show <环境ID>
+env save-preset <环境ID> <预设名> [--include a,b | --exclude a,b]
+env preset list | show <名> | save <名> <spec.json> [--include a,b | --exclude a,b] | delete <名> | instantiate <名> [--overrides '<JSON>']
+                                        env 环境声明含 inner / enclosure / materials / protection / lighting / moblock / time / weather /
+                                        player / objects / entities / action / cleanup；new 保持 active，end 默认回原位+还原+清场，
+                                        end --keep 存不可变快照，delete 强制清场删记录（含 kept）。new --preset 可直接套预设生成。
 workbench list | show <preset> | up <preset> | run <preset> | down
         [--param K=V ...] [--test-param KEY=VALUE ...] [--timeout 8] [--dry-run] [--keep]
         [--expect-log SUBSTR ...] [--button left|right] [--safe] [--allow-vdesk-left] [--shot [TAG]]
@@ -534,7 +548,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 4. **拿回执**：`modgen chat ...` 已直接返回解码后的 `data`/`raw`；要翻历史/看事件：`modgen logs --grep MWTEST --tail 30 --out x.json`（`--tail`/`--limit` 等价）→ `python tools\chat_contract.py parse <文本>`。`[MWTEST] RSP <seq> OK …` = 命令回执，`[MWTEST] EV <Event> …` = 事件（已证实 `PlayerClickBlock`、`UIButtonClick`）
 5. ⚠ 脚本 print 的日志分组是 `cmp_name=cmpid="system"` → `modgen run` 按组件 id 过滤抓不到；**加 `--log-tag MWTEST`** 让它回退到 system 组按标签匹配（`pick_component_entries`），不加会误报 `no_output`；跨组件日志仍用 `modgen logs --grep`
 6. ⚠ 光标态（`mwctl info` state=`play_cursor` / captured=False）：`Player:GetAimPos` 是 nil、`world aim` 转不动视角、光标态点方块不触发 `PlayerClickBlock` → **`mwctl key esc` 回准星态**（captured=True / state=play），再 aim / click-block
-7. 模组命令（**1.9.2 调试控制台**）：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt] [block]`（已有同类平台返回 `reused=~N` 可复用）/ `echo <token>` / `block x y z`（读方块）/ `place <blockid> x y z`（放方块并回读 `was/now`）/ `fill <blockid> x1 y1 z1 x2 y2 z2`（闭区间，体积上限 512）/ `param set <k> <v> | get <k> | list | clear`（mwtest 自己的调试参数表，数值 `~` 编码）；改完世界状态记得改回（weather 1、moblock off，或直接 `testenv --restore` / `workbench down`）
+7. 模组命令（**1.10.0 调试控制台**）：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt] [block]`（已有同类平台返回 `reused=~N` 可复用）/ `echo <token>` / `block x y z`（读方块）/ `place <blockid> x y z`（放方块并回读 `was/now`）/ `fill <blockid> x1 y1 z1 x2 y2 z2`（闭区间，体积上限 512）/ `param set <k> <v> | get <k> | list | clear`（mwtest 自己的调试参数表，数值 `~` 编码）；改完世界状态记得改回（weather 1、moblock off，或直接 `testenv --restore` / `workbench down`）
 8. **UI 按钮回调**（缺口2 已证实，但 v1.5.0 起有 P0 红线）：要让按钮点击进 Lua，必须用 **官方绑定的界面脚本**。**⛔ 不要点 UI 编辑器顶栏「脚本」按钮**（会拉起 VisualCode → `minigameapp` 未响应 / `mwrc` 断开，只能强杀重启）。已有 ScriptDev「界面组件N」时直接用 `modgen ui-script get/save --uiid <U> [--script-id c...] --file x.lua` 写入 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick)` → `modgen run ... --keep-playing --fresh-ui --open-ui <U> --log-tag MWTEST` 应见 `UIBOOT`/`UIREG` → `fgui find text=确认` 拿按钮 ref → `fgui act op=click target={"ref":"..."}` → 日志出 `[MWTEST] EV UIButtonClick ... uielement=<uiid>_4`。MCP `create_component(component_scope="ui")` 建的 ScriptDev **不绑定 UI、打开不运行**。若没有官方绑定脚本，应先用其他稳定路径创建/复用，不要点顶栏按钮。
 9. **v1.9.2 声明式测试工位 + TEST_PARAMS（工作日 backlog 落地，已在真实游戏 `modgen_test` 世界跑通）**：
    - `modgen workbench list` / `show click_block` / `run click_block --dry-run`（离线）；实际执行 `modgen workbench run click_block --param block=100 --param fill=2 --param alt=150 --param time=23 --param moblock=true [--test-param fuelNeed=1] [--expect-log "[MWTEST] EV PlayerClickBlock"] [--shot workbench_run]`：`up` 自动在当前位置正上方 `alt` 造 `size×size` 高空平台 + 目标方块（`target_offset [0,0,2]`，v1.9.2 起放在平台顶面同层，避免被前方平台格挡）+ 先锁刷怪再设定时间/天气/开 UI/传站位/写 TEST_PARAMS → `ensure-play` → 复用 `world click-block` 点目标并断言日志/截图 → 默认 `down` 撤回原位、关预开 UI、清参数；`--keep` 可保留现场，之后手动 `modgen workbench down`；失败输出带 `error_kind/error/hint`。预设参数定义见 `tools\env_presets\click_block.json`（`block/fill/ground/size/alt/time/weather/moblock/ui`；`size` 必须奇数）与 `empty_sky.json`（仅空中平台，无 target）。

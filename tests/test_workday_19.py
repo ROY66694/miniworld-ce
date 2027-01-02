@@ -672,7 +672,7 @@ class Workday19Test(unittest.TestCase):
     def test_testmod_lua_v19_commands(self):
         p = os.path.join(MODGEN_DIR, "testmod.lua")
         txt = open(p, encoding="utf-8").read()
-        self.assertIn("version=1.9.2", txt)
+        self.assertIn("version=1.10.0", txt)
         self.assertNotIn("version=1.9.1", txt)
         self.assertNotIn("version=1.8.0", txt)
         for needle in ['cmd == "place"', 'cmd == "fill"', 'cmd == "block"', 'cmd == "param"',
@@ -705,11 +705,12 @@ class Workday19Test(unittest.TestCase):
         readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
         notes = open(os.path.join(ROOT, "references", "NOTES.md"), encoding="utf-8").read()
         la = open(os.path.join(ROOT, "references", "lua-api.md"), encoding="utf-8").read()
-        for s in ["modgen workbench", "modgen testparams", "env_presets", "TEST_PARAMS",
-                  "MWCE-Setup-1.9.2.exe", "test_params.lua", "1.9.2", "mwp"]:
+        for s in ["modgen workbench", "modgen testparams", "modgen env", "env_presets", "TEST_PARAMS",
+                  "MWCE-Setup-1.10.0.exe", "test_params.lua", "1.10.0", "1.9.2", "mwp"]:
             self.assertIn(s, skill, s)
-        for s in ["1.9.2", "workbench", "TEST_PARAMS", "MWCE-Setup-1.9.2.exe", "mwp"]:
+        for s in ["1.10.0", "1.9.2", "workbench", "modgen env", "TEST_PARAMS", "MWCE-Setup-1.10.0.exe", "mwp"]:
             self.assertIn(s, readme, s)
+        self.assertIn("1.10.0", notes)
         self.assertIn("1.9.2", notes)
         self.assertIn("mwp clear", notes)
         for s in ["block <x> <y> <z>", "place <block> <x> <y> <z>", "fill <block>", "mwp", "test_params.lua"]:

@@ -1,4 +1,4 @@
--- modgen/test_params.lua — MWCE 1.9.2「TEST_PARAMS 条件降级」标准助手（供模组脚本内嵌/复制使用）
+-- modgen/test_params.lua — MWCE 1.10.0「TEST_PARAMS 条件降级」标准助手（供模组脚本内嵌/复制使用）
 --
 -- v1.9.2 真机修复：TP:set 成功返回 old, nil（原 return old, value 会被 handle_chat 当成 err，永远回 ERR 1）
 --

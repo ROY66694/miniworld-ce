@@ -2220,4 +2220,16 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 - `modgen testparams` 与被测脚本内嵌 `test_params.lua` 的真实聊天往返（`TP:attach` 真机未测）；
 - 1.8.0 遗留真机四项（`world id-map/get --with-uuid` CLI、`world set/restore` 自定义方块、`world click-block` vdesk 自动右键/`block_broken`/`--shot`、`testenv` 真实链路）未做。
 
+---
+
+## ㉟ 1.10.0 测试环境主线起步（2027-01-02）
+
+1. **底座与测试环境**：新增 `modgen/mwce_base` 与 `modgen/mwce_testenv`，`modgen env` 接入 `validate / plan / new / end / delete / use / list / show / save-preset / preset list|save|show|delete|instantiate`。声明支持 `inner / enclosure / materials / protection / lighting / moblock / time / weather / player / objects / entities / action / cleanup`；`env new` 后保持 active，`env end` 默认回原位、还原状态并清空外包盒（`--keep` 存不可变快照），`delete` 强制清场删记录，`use` 原地补块并重新应用状态。
+2. **光照**：`lighting.mode=auto|fixed` 逐格 `GetLightByPos/SetLightByPos`，0.8s 延迟回读 + 最多 2 轮重试，结束/删除按 `_G.__MWCE_ENV_LIGHT_BACKUP` 还原；真机验证 auto（默认 12）、fixed（7）与还原。
+3. **批量读写**：`LuaWorldChannel.read_blocks/write_blocks` 走单次 `mode=global` Lua（`_G.CurWorld`、`BATCH_SIZE=512`），运行时建环境/清场/回滚/补修优先批量并保留单格回退；真机 3×3×3 `new` 2.26s、`end` 0.94s、`delete` 0.31s。
+4. **基岩垫块与生物生成**：基岩默认不可放生物蛋，`action.spawn_egg_pad` 只替换地板一格；顶层 `entities` 支持生物别名/数字 id、`count`、`at`、`confine`，`confine:true` 默认四周+头顶透明玻璃块（方块 id 632），`World:SpawnCreature` 生成、`World:DespawnActor` 清理，默认玩家 center 冲突时自动避让；真机验证鸡 3400 落在 `[208,151,805]`、objid `4296493343`、`env end` `despawned`、`env new --preset` 重跑成功。
+5. **预设短命令**：`env new --preset <名> [--overrides JSON]`，`validate/plan` 同样支持；`env preset instantiate` 的 CLI 信封自动解包；`env save-preset --include/--exclude` 稀疏字段可自由选择。
+6. **文档/版本/测试**：`SKILL.md` 增 `modgen env` 速查与 v1.10.0 说明，`README.md` 增 1.10.0 章节，`testmod.lua`/`test_params.lua`/`runlog.py`/`vdesk_viewer.ps1`/`installer` 默认版本升 1.10.0；离线单测 **238 项通过**。
+7. **发布**：`dist\MWCE-Setup-1.10.0.exe` 构建并静默覆盖安装；验收记录同步到 `ROY66694/docs` 的 `notes/2027-01-02-*.md` 与 `releases/v1.10.0-*.md`。
+
 
