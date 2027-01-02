@@ -2360,3 +2360,28 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 8. **版本与交付**：版本升 **1.14.2**（`installer\build.ps1`、`installer\mwce.iss`、`tools\runlog.py`、`tools\vdesk_viewer.ps1`、`modgen\testmod.lua`、`modgen\test_params.lua`、`SKILL.md`、`README.md`、测试断言同步）；安装包 `dist\MWCE-Setup-1.14.2.exe` 重建，大小与 SHA256 记在本次 release 提交说明。
 9. **范围调整（2027-01-02 用户决定）**：**暂停「启动游戏→进入世界」自动化链路开发**（问题多、暂无力维护；现有命令保留不删，不再继续投入）；之后转向其它开发线，测试环境继续作为验证底座。
 
+## ㊸ 触发器编写底座：目录 / 校验 / 自动建组件（2027-01-02）
+
+1. **目标**：补齐触发器线「能稳定编写」的四项基础能力，不改写旧 spec 格式（仍是单事件 + 线性 `actions[]` + `expect`）。
+2. **新增模块**：`modgen/mwce_trigger.py`（纯标准库，不碰游戏）：
+   - 目录加载/保存（`mwce.trigger_catalog.v1`）、查询 `list_blocks(category/search/limit)`、详情 `get_block_detail(id)`。
+   - `validate_spec(spec, catalog)`：校验 `event`/`actions[]` 积木 id 存在且类别对；`args` 必须是对象、键为数字 paramid、值只能是标量；未知 paramid 报错并附 `known_paramids`；未知积木给 `--search` 提示；`expect` 必须是字符串数组。警告：`args_empty`（带参数积木未写 args）、`no_actions`、`duplicate_paramid`（同一积木模板里 paramid 重复）、`arg_type_hint`（String 参数传了数字等，不阻断）。
+   - `read_spec_file`：兼容 UTF-8 BOM，缺失/坏 JSON 返回结构化 `TriggerSpecError`。
+   - `refresh_catalog_from_game(bridge)`：分块 120 个 id 从 `VisualCodeDataManager:GetBlockDef` dump 全量定义并写 `trigger_blocks.json`。
+3. **目录数据**：`modgen/trigger_blocks.json`（498,963 B，2027-01-02 19:07:34 抓取）：**1362** 条 = 事件 232 / 条件 126 / 动作 526 / 取值 478。每条含 id/name/category/type/block_type/config_type/messages[{msg,args}]/function（有则存）；args 保留 paramid/type/valuetype/enumid/check/checktype/input/leftorright。`GetEnumDef` 返回超大无关表，本版不做枚举值合法性校验。
+4. **CLI**（`modgen/modgen.py`）：
+   - `trigger blocks [--type ...] [--search S] [--id ID] [--limit 50] [--catalog P]` 离线 → 查目录；`trigger validate --spec S` 离线 → 校验；二者在 main 网络分支之前早退，不要求 mwrc 在线。
+   - `trigger refresh [--no-create] [--create-name N]` 在线 → 找/建触发器组件并挂世界，关闭已开界面→打开 VisualCode→dump→关闭。
+   - `trigger apply --spec S [--uiid U | --name N | --create-name N] [--no-create] ...` 在线 → 先离线校验（失败直接退出，不动游戏）→ 找/自动建挂组件 → 造块串链保存 → 关重开冲刷重存 → 试玩 → 日志断言；旧 `trigger --spec` 省略子命令等价 apply。
+   - 组件选择：`--uiid` 精确 → `--name` display_name 精确（找不到报错不建）→ 默认取 **uiid 最大的已挂世界触发器**（避免多组件时写到旧的）；一个都没有时走 `create_component(kind=trigger, name=--create-name, component_scope=world, open_editor=true)`，再用官方 `create_script_component` upvalue 里的 `AttachScriptToWorld` 挂世界（`--no-create` 禁止自动建）。
+5. **修复的两处真机坑**：
+   - `LUA_ATTACH` 原代码 `local okc, _upname, cc = pcall(debug.getupvalue, run, 1)` 把第一个返回值（upvalue 名）当函数，导致 `ERR no CreateComponent upvalue`；改为取第三个返回值后，任意 trigger 组件可经 `modgen attach --uiid` 挂世界。
+   - 自动创建的空触发器 workspace `blockDB` 为空，旧 `LUA_TRIGGER_BUILD` 找不到 `VCBlock` 类；改为 `mw:NewBlock()` 取实例再 `getmetatable(probe).__index` 拿类，`cls:new()+InitFromTable` 在空 workspace 上可正常造块。
+6. **真机验证（`modgen_test`，2027-01-02）**：
+   - `trigger refresh` 在无触发器组件时自动创建并挂接 `s77261648814813910159324`（attach `attached=true saved=true tree_attached=true world_id=world_1`），打开 VisualCode 后成功 dump **1362** 条到本地目录，0 错误；多次刷新均全量成功。
+   - 从 0 触发器的状态执行 `trigger apply --spec specs/example_two_prints.json --wait 2`：自动创建挂接 `s77261662343960892559326` → `closed already-open screen` → `opened VisualCode` → `built + saved` → 关重开重存 → 进试玩 → 日志命中 `cli_hello`、`cli_second`（`ok=true`，无缺失断言），事件/动作链在空 workspace 上验证可用。
+   - 故意传错 spec（事件位置放动作块 + 未知参数 9999）：`trigger apply` 返回 `error_kind=spec_invalid`，列出 `wrong_category` 与 `unknown_arg(known_paramids=[3114,3115])`，退出码 1，未进入游戏操作。
+   - 自动创建组件的 displayName 实测被游戏重置为「世界组件1」：尝试在打开/关闭 VisualCode 前后用 Lua 改 `ComponentsMgr.scriptInfo[uiid].displayName` + `def.displayName` 并 `OnSaveEditData`，关闭编辑器时看似生效，但下次打开 VisualCode 即被项目内旧名覆盖；`--create-name` 仅是 create 请求名，不保证持久显示名。多触发器时用 `--uiid` 锁定，默认取最大 uiid。
+7. **离线单测**：新增 `tests/test_trigger_foundation.py` 26 项（目录 schema/统计 1362/详情/搜索/分页、validate 错误与警告、BOM/缺失/坏 JSON、自动建/复用/重挂/多触发器取最新、CLI parser 与 main 离线早退）；全量 `python -m unittest discover -s tests` **312 tests OK**（约 29.7s）。
+8. **状态**：基础底座已落地并真机验证；未升版本、未重建安装包（安装目录仍 v1.14.2）。条件/取值积木、多事件、分支/变量、多触发器组、非破坏性编辑尚未实现；自动建组件显示名不持久的问题待后续处理。
+

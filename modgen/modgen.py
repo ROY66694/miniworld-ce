@@ -60,6 +60,7 @@ except Exception:
 
 URL = os.environ.get("MW_MCP_URL", "http://127.0.0.1:11460/mcp")
 from mwce_config import default_owid as _cfg_default_owid, OWID_HINT  # noqa: E402
+import mwce_trigger  # noqa: E402
 DEFAULT_OWID = _cfg_default_owid()   # 0 = 未配置（MWCE_OWID / <PKG>/config.local.json，见 config.example.json）
 SCRIPT_TAG = "modgen"
 
@@ -238,7 +239,7 @@ local okm, m = pcall(require, "luascript.ugc.mcp.tools.ComponentAssetTools")
 if not okm or type(m) ~= "table" then return "ERR\trequire: " .. tostring(m) end
 local run = m.create_script_component and m.create_script_component.run
 if type(run) ~= "function" then return "ERR\tno create_script_component.run" end
-local okc, cc = pcall(debug.getupvalue, run, 1)
+local okc, _upname, cc = pcall(debug.getupvalue, run, 1)
 if not okc or type(cc) ~= "function" then return "ERR\tno CreateComponent upvalue" end
 local att
 for i = 1, 24 do
@@ -288,11 +289,12 @@ local bm = GetInst("VCBlockMgr")
 local mw = wm and wm.MainWorkspace
 if type(mw) ~= "table" or type(mw.blockDB) ~= "table" then return "ERR\tMainWorkspace 未加载" end
 
-local anyblock
-for _, b in pairs(mw.blockDB) do anyblock = b break end
-if anyblock == nil then return "ERR\tblockDB 为空，拿不到 VCBlock 类" end
-local cls = getmetatable(anyblock) and getmetatable(anyblock).__index
-if type(cls) ~= "table" then return "ERR\tno VCBlock class" end
+-- 空触发器组件的 workspace 里一个方块都没有，不能从 blockDB 里取样；直接向 workspace 要一个 VCBlock 实例取类。
+local okp, probe = pcall(function() return mw:NewBlock() end)
+local cls = okp and type(probe) == "table" and getmetatable(probe) and getmetatable(probe).__index or nil
+if type(cls) ~= "table" then
+  return "ERR\t拿不到 VCBlock 类（mw:NewBlock 失败: " .. tostring(probe) .. "）"
+end
 
 local used = {}
 for k in pairs(mw.blockDB) do used[tostring(k)] = true end
@@ -4120,29 +4122,240 @@ async def cmd_heal(b, args):
 # --------------------------------------------------------------------------- #
 # trigger（触发器数据层生成：spec → blocks → save → playtest → log verify）
 # --------------------------------------------------------------------------- #
-async def cmd_trigger(b, args):
-    rep = {"ok": False, "steps": []}
-    spec = json.loads(read_text(args.spec))
-    comps = await list_components(b)
+def cmd_trigger_offline(args):
+    """trigger 的离线子命令：blocks（查目录）/ validate（校验 spec）。"""
+    action = getattr(args, "trigger_cmd", None) or "apply"
+    if action == "blocks":
+        try:
+            catalog = mwce_trigger.load_catalog(getattr(args, "catalog", None))
+        except mwce_trigger.TriggerCatalogError as e:
+            return {"ok": False, "error_kind": "catalog_unavailable", "error": str(e)}
+        stats = mwce_trigger.catalog_stats(catalog)
+        meta = {
+            "schema": catalog.get("schema"), "captured_at": catalog.get("captured_at"),
+            "source": catalog.get("source"), "stats": stats,
+        }
+        block_id = getattr(args, "block_id", None)
+        if block_id is not None:
+            detail = mwce_trigger.get_block_detail(catalog, block_id)
+            if not detail:
+                return {"ok": False, "error_kind": "unknown_block",
+                        "error": "积木目录里没有 id=%s" % block_id,
+                        "hint": "用 `modgen trigger blocks --search 关键词` 查可用积木 id", "catalog": meta}
+            return {"ok": True, "catalog": meta, "block": detail}
+        try:
+            out = mwce_trigger.list_blocks(
+                catalog, category=getattr(args, "block_type", None),
+                search=getattr(args, "search", None), limit=getattr(args, "limit", 50),
+            )
+        except ValueError as e:
+            return {"ok": False, "error_kind": "invalid_category", "error": str(e)}
+        out["ok"] = True
+        out["catalog"] = meta
+        return out
+    if action == "validate":
+        spec_path = getattr(args, "spec", None)
+        if not spec_path:
+            return {"ok": False, "error_kind": "spec_required", "error": "缺少 --spec spec.json"}
+        try:
+            spec = mwce_trigger.read_spec_file(spec_path)
+        except mwce_trigger.TriggerSpecError as e:
+            return {"ok": False, "error_kind": e.kind, "error": e.message}
+        try:
+            catalog = mwce_trigger.load_catalog(getattr(args, "catalog", None))
+        except mwce_trigger.TriggerCatalogError as e:
+            return {"ok": False, "error_kind": "catalog_unavailable", "error": str(e)}
+        val = mwce_trigger.validate_spec(spec, catalog)
+        out = dict(val)
+        out["spec"] = spec_path
+        out["catalog"] = {
+            "schema": catalog.get("schema"), "captured_at": catalog.get("captured_at"),
+            "stats": mwce_trigger.catalog_stats(catalog),
+        }
+        return out
+    return {"ok": False, "error_kind": "unsupported_action",
+            "error": "trigger %s 需要在线执行" % action}
+
+
+# --------------------------------------------------------------------------- #
+# trigger（触发器数据层生成：spec → blocks → save → playtest → log verify）
+# --------------------------------------------------------------------------- #
+async def _ensure_trigger_component(b, args):
+    """找现成触发器组件（--uiid / --name / 第一个），没有就自动创建并挂到世界。"""
+    try:
+        comps = await list_components(b)
+    except Exception as e:
+        return {"ok": False, "error_kind": "list_components_failed", "error": str(e)[:300]}
     trig = [c for c in comps if c.get("kind") == "trigger"]
-    uiid = args.uiid
-    if not uiid and args.name:
-        m = [c for c in trig if c["display_name"] == args.name]
-        uiid = m[0]["uiid"] if m else None
-    if not uiid and trig:
-        uiid = trig[0]["uiid"]
-    if not uiid:
-        rep["error"] = "no trigger component (世界组件里没有 kind=trigger 的组件)"
+    info = None
+    uiid = getattr(args, "uiid", None)
+    name = getattr(args, "name", None)
+    if uiid:
+        m = [c for c in trig if c["uiid"] == uiid]
+        if not m:
+            return {"ok": False, "error_kind": "trigger_not_found",
+                    "error": "找不到 uiid=%s 的触发器组件" % uiid,
+                    "trigger_components": [{"uiid": c["uiid"], "display_name": c["display_name"]} for c in trig]}
+        info = {"ok": True, "uiid": m[0]["uiid"], "display_name": m[0]["display_name"],
+                "attached": bool(m[0].get("attached")), "created": False}
+    elif name:
+        m = [c for c in trig if c["display_name"] == name]
+        if not m:
+            return {"ok": False, "error_kind": "trigger_not_found",
+                    "error": "找不到 display_name=%s 的触发器组件" % name,
+                    "trigger_components": [{"uiid": c["uiid"], "display_name": c["display_name"]} for c in trig]}
+        info = {"ok": True, "uiid": m[0]["uiid"], "display_name": m[0]["display_name"],
+                "attached": bool(m[0].get("attached")), "created": False}
+    elif trig:
+        attached = [c for c in trig if c.get("attached")]
+        # 多个触发器时默认选 uiid 最大的（最新创建/挂上的），避免写到更早的测试组件里。
+        pick = max(attached or trig, key=lambda c: c["uiid"])
+        info = {"ok": True, "uiid": pick["uiid"], "display_name": pick["display_name"],
+                "attached": bool(pick.get("attached")), "created": False}
+    else:
+        if getattr(args, "no_create", False):
+            return {"ok": False, "error_kind": "no_trigger_component",
+                    "error": "世界组件里没有 kind=trigger 的触发器组件（--no-create 禁止自动创建）",
+                    "hint": "去掉 --no-create，或先用 create_component kind=trigger 建一个"}
+        cname = (getattr(args, "create_name", None) or "modgen_trigger").strip() or "modgen_trigger"
+        try:
+            r = await b.call("create_component", {
+                "kind": "trigger", "name": cname, "display_name": cname,
+                "component_scope": "world", "open_editor": True,
+            })
+        except Exception as e:
+            return {"ok": False, "error_kind": "create_component_failed",
+                    "error": "create_component(kind=trigger) 失败：%s" % str(e)[:300]}
+        comp = (r or {}).get("component") or {}
+        new_uiid = comp.get("uiid") or comp.get("id") or comp.get("uuid")
+        if not new_uiid:
+            return {"ok": False, "error_kind": "create_component_failed",
+                    "error": "create_component 返回里没有 component.uiuid",
+                    "response": str(r)[:500]}
+        info = {"ok": True, "uiid": new_uiid,
+                "display_name": comp.get("display_name") or comp.get("name") or cname,
+                "attached": bool(comp.get("attached")), "created": True,
+                "requested_name": cname}
+        await asyncio.sleep(0.5)
+
+    if not info.get("attached"):
+        try:
+            out = (await b.lua(LUA_ATTACH % lua_str(info["uiid"])) or "").strip()
+        except Exception as e:
+            out = "ERR\t" + str(e)
+        info["attach_out"] = out[:400]
+        if not out.startswith("OK"):
+            info["ok"] = False
+            info["error_kind"] = "attach_failed"
+            info["error"] = "挂接触发器组件到世界失败：%s" % out[:300]
+            return info
+        info["attached"] = True
+    return info
+
+
+async def _cmd_trigger_refresh(b, args):
+    rep = {"ok": False, "steps": []}
+    st = await get_state(b)
+    if st != "true":
+        ok, steps = await ensure_editor(b)
+        rep["steps"].extend(steps)
+        if not ok:
+            rep["error_kind"] = "not_in_editor"
+            rep["error"] = "not in editor (state=%s)" % st
+            return rep
+    comp = await _ensure_trigger_component(b, args)
+    rep["component"] = comp
+    if comp.get("created"):
+        rep["steps"].append("created trigger component %s" % comp.get("uiid"))
+    if comp.get("attach_out"):
+        rep["steps"].append("attach: %s" % comp["attach_out"][:120])
+    if not comp.get("ok"):
+        rep["error_kind"] = comp.get("error_kind", "component_failed")
+        rep["error"] = comp.get("error")
         return rep
+    uiid = comp["uiid"]
     rep["uiid"] = uiid
+
+    p = await click_node(b, "closeBtn", quiet=True)
+    if p:
+        rep["steps"].append("closed already-open screen: %s" % p)
+        await asyncio.sleep(0.8)
+    out = (await b.lua(LUA_OPEN_VC % lua_str(uiid)) or "").strip()
+    if not out.startswith("OK"):
+        rep["error_kind"] = "open_vc_failed"
+        rep["error"] = "OpenVisualCode failed: " + out[:300]
+        return rep
+    rep["steps"].append("opened VisualCode")
+    await asyncio.sleep(1.5)
+
+    def _progress(done, total, _got):
+        if done == total or done % 360 == 0:
+            rep["steps"].append("dump defs %d/%d" % (done, total))
+
+    try:
+        res = await mwce_trigger.refresh_catalog_from_game(
+            b, path=getattr(args, "catalog", None), progress=_progress)
+    except Exception as e:
+        rep["error_kind"] = "catalog_refresh_failed"
+        rep["error"] = str(e)[:500]
+        return rep
+    rep["catalog"] = res
+    rep["ok"] = bool(res.get("ok"))
+    p = await click_node(b, "closeBtn", quiet=True)
+    if p:
+        rep["steps"].append("closed VisualCode")
+    await asyncio.sleep(0.5)
+    return rep
+
+
+async def _cmd_trigger_apply(b, args):
+    rep = {"ok": False, "steps": []}
+    if not getattr(args, "spec", None):
+        rep["error_kind"] = "spec_required"
+        rep["error"] = "缺少 --spec spec.json（用法：modgen trigger apply --spec spec.json）"
+        return rep
+    try:
+        spec = mwce_trigger.read_spec_file(args.spec)
+    except mwce_trigger.TriggerSpecError as e:
+        rep["error_kind"] = e.kind
+        rep["error"] = e.message
+        return rep
+
+    # 0) 先用本地积木目录离线校验；目录缺失时退化为不校验（不阻塞旧 spec）
+    catalog = mwce_trigger.load_catalog(required=False)
+    if catalog:
+        val = mwce_trigger.validate_spec(spec, catalog)
+        rep["validation"] = {k: val.get(k) for k in ("ok", "valid", "errors", "warnings", "summary")}
+        rep["validation"]["catalog_captured_at"] = catalog.get("captured_at")
+        if not val.get("ok"):
+            rep["error_kind"] = "spec_invalid"
+            rep["error"] = "spec 校验失败：%d 个错误（详见 validation.errors）" % len(val.get("errors") or [])
+            return rep
+    else:
+        rep["validation"] = {"ok": True, "skipped": True, "reason": "catalog_missing"}
 
     st = await get_state(b)
     if st != "true":
         ok, steps = await ensure_editor(b)
         rep["steps"].extend(steps)
         if not ok:
+            rep["error_kind"] = "not_in_editor"
             rep["error"] = "not in editor (state=%s)" % st
             return rep
+
+    # 0.5) 找触发器组件；没有就自动建一个并挂到世界
+    comp = await _ensure_trigger_component(b, args)
+    rep["component"] = comp
+    if comp.get("created"):
+        rep["steps"].append("created trigger component %s" % comp.get("uiid"))
+    if comp.get("attach_out"):
+        rep["steps"].append("attach: %s" % comp["attach_out"][:120])
+    if not comp.get("ok"):
+        rep["error_kind"] = comp.get("error_kind", "component_failed")
+        rep["error"] = comp.get("error")
+        return rep
+    uiid = comp["uiid"]
+    rep["uiid"] = uiid
 
     # 1) 若 VisualCode 界面已开着，先关；再打开（加载 MainWorkspace）
     p = await click_node(b, "closeBtn", quiet=True)
@@ -4219,6 +4432,18 @@ async def cmd_trigger(b, args):
     rep["expects_missing"] = missing
     rep["ok"] = (not missing) and (len(entries) > 0 if not expects else True)
     return rep
+
+
+async def cmd_trigger(b, args):
+    action = getattr(args, "trigger_cmd", None) or "apply"
+    if action in ("blocks", "validate"):
+        return cmd_trigger_offline(args)
+    if action == "refresh":
+        return await _cmd_trigger_refresh(b, args)
+    if action == "apply":
+        return await _cmd_trigger_apply(b, args)
+    return {"ok": False, "error_kind": "unsupported_action",
+            "error": "未知 trigger 子命令：%s" % action}
 
 
 # --------------------------------------------------------------------------- #
@@ -6905,10 +7130,25 @@ def build_parser():
     cl.add_argument("--prefix", default="modgen_")
     add_out(cl)
 
-    tg = sub.add_parser("trigger", help="触发器：spec JSON → 造块串链 → 保存 → 试玩 → 日志验证")
-    tg.add_argument("--spec", required=True, help="触发器 spec JSON（event/actions/expect）")
-    tg.add_argument("--uiid", default=None, help="触发器组件 uiid（默认取第一个 kind=trigger 的组件）")
-    tg.add_argument("--name", default=None, help="按 displayName 找触发器组件")
+    tg = sub.add_parser(
+        "trigger",
+        help="触发器：blocks 查积木目录 / validate 校验 spec（离线）；refresh 刷目录 / apply 写入并试玩（在线）",
+    )
+    tg.add_argument("trigger_cmd", nargs="?", default=None,
+                    choices=("blocks", "validate", "refresh", "apply"),
+                    help="blocks|validate 离线可用；refresh|apply 需游戏在线；省略时按 apply 兼容旧用法")
+    tg.add_argument("--spec", default=None, help="触发器 spec JSON（validate/apply；旧用法可直接 --spec）")
+    tg.add_argument("--uiid", default=None, help="指定触发器组件 uiid（默认取 uiid 最大的已挂世界 kind=trigger 组件）")
+    tg.add_argument("--name", default=None, help="按 displayName 找已有触发器组件（找不到不自动创建）")
+    tg.add_argument("--create-name", dest="create_name", default="modgen_trigger",
+                    help="没有触发器组件时自动创建用的资源名（默认 modgen_trigger）")
+    tg.add_argument("--no-create", action="store_true", help="没有触发器组件时直接报错，不自动创建")
+    tg.add_argument("--type", dest="block_type", default=None,
+                    help="blocks: 按类型过滤 event/condition/action/value（也支持事件/条件/动作/取值）")
+    tg.add_argument("--search", default=None, help="blocks: 按 id/名称/模板关键词搜索")
+    tg.add_argument("--id", dest="block_id", default=None, help="blocks: 查指定积木 id 的完整参数定义")
+    tg.add_argument("--limit", type=int, default=50, help="blocks: 最多返回条数（0=全部，默认 50）")
+    tg.add_argument("--catalog", default=None, help="指定本地积木目录路径（默认 modgen/trigger_blocks.json）")
     tg.add_argument("--expect", action="append", default=None, help="期望出现在日志里的子串（可重复；覆盖 spec.expect）")
     tg.add_argument("--wait", type=float, default=3.0, help="进试玩后等多久再回编辑器读日志")
     tg.add_argument("--skip-playtest", action="store_true")
@@ -8569,6 +8809,21 @@ async def main(argv):
     if args.cmd == "env":
         from mwce_testenv.cli import cmd_env_async
         out = await cmd_env_async(args, action_executor=_env_action_executor)
+        if getattr(args, "out", None):
+            write_text(args.out, json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if isinstance(out, dict) and out.get("ok") else 1
+
+    # trigger 的离线子命令（blocks/validate）不需要连 mwrc
+    if args.cmd == "trigger" and (
+        getattr(args, "trigger_cmd", None) in ("blocks", "validate")
+        or (getattr(args, "trigger_cmd", None) is None and not getattr(args, "spec", None))
+    ):
+        if getattr(args, "trigger_cmd", None) is None and not getattr(args, "spec", None):
+            out = {"ok": False, "error_kind": "spec_required",
+                   "error": "缺少 --spec spec.json（用法：modgen trigger apply --spec spec.json）"}
+        else:
+            out = cmd_trigger_offline(args)
         if getattr(args, "out", None):
             write_text(args.out, json.dumps(out, ensure_ascii=False, indent=2))
         print(json.dumps(out, ensure_ascii=False, indent=2))

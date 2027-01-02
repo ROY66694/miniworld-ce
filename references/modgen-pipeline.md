@@ -12,7 +12,7 @@
 |---|---|---|---|
 | ① 规格层 | `mod.json`（元数据 + 触发器规则表 + 脚本清单 + 资产清单 + 建筑/地形清单） | 本地文件，AI 生成 | ✅ 纯生成 |
 | ② 脚本层 | `.lua`（`Script.propertys` / `OnStart` / 事件回调 / 定时器 / `CreatePrefab`…） | 编辑器脚本组件 | ✅ mwctl 从磁盘灌入编辑器（`跑脚本`/`改代码` 工作流）→ 试玩 → OCR 日志 → 断言 |
-| ③ 触发器层 | 「当…就…」规则 | 路线 A：`ugc\` 数据直写（待探）　路线 B：**等效成 Lua**（`AddTriggerEvent` / `AddCustomEvent` / `DoTaskInTime` / `DoPeriodicTask`，✅ 模板已确认） | ⚠️ A 待 probe；B 现在可用 |
+| ③ 触发器层 | 「当…就…」规则 | ✅ 数据层直写：`modgen trigger blocks/validate/refresh/apply`，单事件 + 线性动作链，自动建/挂触发器组件，随包 1362 条积木目录；条件/取值积木、多事件、分支/变量尚未支持。路线 B 等效成 Lua（`AddTriggerEvent` 等）仍可用 | ⚠️→✅ 单事件线性链已打通（2027-01-02 基础底座） |
 | ④ 贴图 / 模型层 | 贴图 png；模型 `.cm` | 贴图：AI 生图 → 编辑器 UI 导入（mwctl 点击+OCR）或 `ugc` 资源目录直写（待探）；模型：`.cm` 私有二进制 ❌ 不自造 → 走官方预制体 `CreatePrefab` / 蓝图 / 原版材质变化 | ⚠️ |
 | ⑤ 地图 / 地形层 | 地形、特殊建筑 | 地形区块 `m0` 私有 ❌ 不硬造 → 路线 1 克隆模板地形（区块字节可复用，见 save-generation §6）；路线 2 Lua 运行时生成建筑（方块放置 API 待验证）；特殊建筑 = 坐标清单 → 生成 Lua | ⚠️ |
 | ⑥ 装配 / 发布层 | `data\w<id>\` 工程 + `wdesc.fb` 新 ID + 本地版 `wdesc.ex` 模板 | `worldgen.py`（新 ID 公式、三件套、备份 ZIP）→ 启动游戏 → 云同步 → 试玩 → 游戏内发布 | ⚠️ 待 1.61.0 实测 |
@@ -66,3 +66,13 @@ mwctl 已经给了「手」（UI 自动化 + 不抢鼠标 + OCR）和「眼」�
 - **模型**：`.cm` 自定义模型是私有二进制，AI 不能凭空合成；可行替代 = 官方预制体（`ObjType` / `CreatePrefab` 的 prefab id 表要探）+ 贴图 + 原版模型缩放/发光等属性。
 - **地形**：`m0` 区块直接造不现实；三种替代：克隆模板地形（区块字节可复用）、Lua 运行时建建筑、克隆地形后替换/叠加。
 - **触发器的边界**：能用 Lua 等效实现就别等格式破解；触发器组件更适合把「可读规则表」给玩家看，纯功能用 Lua 等效没有差别。
+
+---
+
+## 5. 触发器层当前实现（2027-01-02）
+
+- **命令**：`modgen trigger blocks`（离线查积木目录）、`modgen trigger validate --spec`（离线校验 spec）、`modgen trigger refresh`（在线重 dump 1362 条积木定义）、`modgen trigger apply --spec`（校验→自动建/挂触发器组件→造块串链→保存→试玩→日志断言）。旧 `modgen trigger --spec` 等价 apply。
+- **目录**：`modgen/trigger_blocks.json`（`mwce.trigger_catalog.v1`，事件 232 / 条件 126 / 动作 526 / 取值 478）。
+- **spec 当前范围**：单 `event` + 线性 `actions[]` + `expect`；`args` 键为 paramid 字符串，值为标量。条件/取值积木、多事件、分支、变量、多触发器组、非破坏性编辑尚未实现。
+- **组件**：默认取 uiid 最大的已挂世界触发器；不存在时自动 `create_component(kind=trigger)` + `AttachScriptToWorld` 挂世界。空 workspace 用 `mw:NewBlock()` 取 VCBlock 类。自动创建组件的 displayName 会被游戏重置为「世界组件1」，多组件场景用 `--uiid` 锁定。
+- **设计/实测**：docs 仓库 `projects/miniworld-ce/design/2027-01-02-触发器编写底座.md`。

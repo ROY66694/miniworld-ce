@@ -221,8 +221,13 @@ heal    --script F --name N [--expect S ...] [--rounds 3] [--fixer "<cmd>"] [--w
 delete  --name N | --uiid ID            卸挂 + OnSaveEditData + 删资源索引
 attach  --name N | --uiid ID            重新挂到世界
 cleanup --prefix modgen_                按 displayName 前缀批量删
-trigger --spec S.json [--uiid U | --name N] [--expect S] [--wait 3] [--skip-playtest]
-                                        触发器 spec → 造块串链 → 保存 → 试玩 → 日志验证
+trigger blocks [--type event|condition|action|value] [--search S] [--id ID] [--limit 50] [--catalog P]
+                                        离线查积木目录（1362 条：事件 232/条件 126/动作 526/取值 478）；--id 看完整模板与参数定义
+trigger validate --spec S.json          离线校验 spec：积木 id/类别/paramid 是否存在/参数值为标量/expect 格式
+trigger refresh [--no-create] [--create-name N]  在线：打开 VisualCode 重 dump 全量积木定义到本地 trigger_blocks.json
+trigger apply --spec S.json [--uiid U | --name N | --create-name N] [--no-create] [--expect S] [--wait 3] [--skip-playtest]
+                                        校验 → 找/自动建触发器组件并挂世界 → 造块串链 → 保存 → 试玩 → 日志验证
+trigger --spec S.json ...               旧用法，等价 trigger apply（兼容保留）
 blueprint list [--filter S]             官方蓝图目录
 blueprint place (--name N | --key K) --x X --y Y --z Z [--rotate 90] [--mirror] [--replace-all]
 prefab --action list | tree [--uuid U]
@@ -438,7 +443,17 @@ $mg = '<PKG>\modgen\modgen.py'
 
 ### D. 触发器
 
-`trigger --spec spec.json`（spec: event / actions / expect —— 格式见 NOTES 触发器章节）
+`trigger blocks` / `trigger validate` 离线可用；`trigger refresh` / `trigger apply` 需要编辑器态与 mwrc 在线。
+
+```json
+{"event":{"id":1020001},"actions":[{"id":60300001,"args":{"3114":1,"3115":"hello"}}],"expect":["hello"]}
+```
+
+- 当前 spec 仅支持：1 个事件 + 线性 `actions[]`（条件/取值积木、多事件、分支/变量尚未支持）；`args` 键为 paramid 字符串，值只能是字符串/数字/布尔。
+- 积木目录随包 `modgen/trigger_blocks.json`（2027-01-02 全量 1362 条）；文档更新/换版本后用 `trigger refresh` 从游戏内 `VisualCodeDataManager` 重 dump。
+- 组件选择顺序：`--uiid` → `--name`（display_name 精确匹配，找不到报错不建）→ 默认取 uiid 最大的已挂世界触发器；一个触发器都没有时自动 `create_component(kind=trigger)` 并挂世界（`--no-create` 可禁止）。
+- 自动创建组件的 displayName 会被游戏重置为「世界组件1」（`--create-name` 只是请求名，不保证显示名持久）；有多个触发器时用 `--uiid` 锁定目标。
+- 详细设计与实测记录：docs 仓库 `projects/miniworld-ce/design/2027-01-02-触发器编写底座.md`。
 
 ### E. 兜底 mwctl（OCR + 鼠标，mwrc 不通时）
 
