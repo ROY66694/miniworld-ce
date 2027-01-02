@@ -165,6 +165,76 @@ class SpecParsingTests(unittest.TestCase):
         self.assertFalse(rep.ok)
         self.assertEqual(rep.errors[0]["kind"], "duplicate_name")
 
+    def test_actions_pipeline_parsing_validation_and_errors(self):
+        spec = EnvSpec.from_dict({
+            "inner": [4, 3, 4],
+            "objects": [{"name": "btn", "block": "stone"}],
+            "actions": [
+                {"type": "click", "target": "btn", "wait": 0.2},
+                {"type": "wait", "wait": 0.5},
+                {"type": "expect_log", "expect_log": ["OK"], "timeout": 2.5},
+                {"type": "ui_click", "target": "text:打开"},
+                {"type": "use_item", "item": 13400, "count": 2},
+                {"type": "shot", "shot": "after"},
+            ],
+        })
+        self.assertIsNone(spec.action)
+        self.assertEqual(len(spec.actions), 6)
+        self.assertEqual([a.type for a in spec.actions],
+                         ["click", "wait", "expect_log", "ui_click", "use_item", "shot"])
+        self.assertEqual(spec.actions[1].wait, 0.5)
+        self.assertEqual(spec.actions[2].timeout, 2.5)
+        self.assertEqual(spec.actions[4].item, 13400)
+        d = spec.to_dict()
+        self.assertIn("actions", d)
+        self.assertIsNone(d["action"])
+        self.assertEqual(len(EnvSpec.from_dict(d).actions), 6)
+        self.assertTrue(spec.validate().ok)
+
+        with self.assertRaises(TestEnvError) as cm:
+            EnvSpec.from_dict({"inner": [3, 3, 3], "action": {"type": "wait"},
+                               "actions": [{"type": "wait"}]})
+        self.assertEqual(cm.exception.kind, "conflict")
+        for bad, kind in (
+            ({"inner": [3, 3, 3], "actions": []}, "invalid_param"),
+            ({"inner": [3, 3, 3], "actions": "x"}, "invalid_type"),
+            ({"inner": [3, 3, 3], "actions": [None]}, "invalid_type"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "ui_click"}]}, "missing_field"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "expect_log"}]}, "missing_field"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "shot"}]}, "missing_field"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "use_item", "item": True}]}, "invalid_type"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "use_item", "count": 0}]}, "invalid_param"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "wait", "item": 1}]}, "invalid_param"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "click", "target": "b", "confirm": True}]}, "invalid_param"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "dance"}]}, "unsupported_action"),
+        ):
+            with self.assertRaises(TestEnvError) as cm:
+                EnvSpec.from_dict(bad)
+            self.assertEqual(cm.exception.kind, kind, bad)
+
+        bad_obj = EnvSpec.from_dict({
+            "inner": [3, 3, 3],
+            "actions": [{"type": "click", "target": "ghost"}],
+        })
+        rep = bad_obj.validate()
+        self.assertFalse(rep.ok)
+        self.assertEqual(rep.errors[0]["kind"], "unknown_object")
+        self.assertEqual(rep.errors[0]["field"], "actions[0].target")
+        bad_bedrock = EnvSpec.from_dict({
+            "inner": [3, 3, 3],
+            "materials": {"floor": "bedrock"},
+            "actions": [{"type": "wait"}, {"type": "spawn_egg"}],
+        })
+        rep2 = bad_bedrock.validate()
+        self.assertFalse(rep2.ok)
+        self.assertTrue(any(e["kind"] == "bedrock_cannot_hold_spawn_egg" for e in rep2.errors))
+        ok_bedrock = EnvSpec.from_dict({
+            "inner": [3, 3, 3],
+            "materials": {"floor": "bedrock", "walls": "bedrock", "ceiling": "bedrock"},
+            "actions": [{"type": "spawn_egg", "spawn_egg_pad": "stone"}],
+        })
+        self.assertTrue(ok_bedrock.validate(DefaultBlockResolver(bedrock_id=9)).ok)
+
     def test_spawn_egg_bedrock_rule(self):
         spec = EnvSpec.from_dict({
             "inner": [3, 3, 3],
@@ -682,6 +752,46 @@ class ObjectPlacementTests(unittest.TestCase):
                 "action": {"type": "spawn_egg", "spawn_egg_pad": {"block": "stone", "at": [3, 0, 0]}},
             }, resolver=r)
         self.assertEqual(cm.exception.kind, "invalid_param")
+
+
+    def test_actions_pipeline_plan_and_multiple_pads(self):
+        r = DefaultBlockResolver(bedrock_id=9)
+        plan = _ok_plan({
+            "inner": [4, 3, 4],
+            "materials": {"floor": "bedrock", "walls": "bedrock", "ceiling": "bedrock"},
+            "protection": {"blast": True, "fire": True},
+            "objects": [{"name": "btn", "block": "stone"}],
+            "actions": [
+                {"type": "wait", "wait": 0.3},
+                {"type": "spawn_egg", "spawn_egg_pad": {"block": "stone", "at": [2, 0, 0]}},
+                {"type": "click", "target": "btn"},
+                {"type": "shot", "shot": "pipeline_end"},
+            ],
+        }, origin=(10, 150, 20), resolver=r)
+        self.assertIsNone(plan.state_plan["action"])
+        aps = plan.state_plan["actions"]
+        self.assertEqual(len(aps), 4)
+        self.assertEqual(aps[0]["status"], "planned")
+        self.assertEqual(aps[0]["sleep"], 0.3)
+        self.assertEqual(aps[1]["spawn_egg_target_source"], "spawn_egg_pad")
+        self.assertEqual(aps[1]["spawn_egg_pad"]["local"], [2, 0, 0])
+        self.assertEqual(aps[1]["spawn_egg_target_world"], [12, 150, 20])
+        self.assertEqual(aps[2]["status"], "resolved")
+        self.assertEqual(aps[2]["click_world"], list(plan.objects[0].click_world))
+        self.assertEqual(aps[3]["tag"], "pipeline_end")
+        pad_ops = [op for op in plan.build_ops if op.role == "spawn_egg_pad"]
+        self.assertEqual([op.local for op in pad_ops], [(2, 0, 0)])
+        # 两个 spawn_egg 垫块落在同一格但材质不同 → 冲突
+        with self.assertRaises(TestEnvError) as cm:
+            _ok_plan({
+                "inner": [3, 3, 3],
+                "materials": {"floor": "bedrock", "walls": "bedrock", "ceiling": "bedrock"},
+                "actions": [
+                    {"type": "spawn_egg", "spawn_egg_pad": {"block": "stone", "at": [1, 0, 1]}},
+                    {"type": "spawn_egg", "spawn_egg_pad": {"block": 105, "at": [1, 0, 1]}},
+                ],
+            }, resolver=r)
+        self.assertEqual(cm.exception.kind, "conflict")
 
 
 class EntityAndMobTests(unittest.TestCase):

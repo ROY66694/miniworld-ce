@@ -7090,7 +7090,7 @@ def build_parser():
     enp.add_argument("--dry-run", action="store_true", help="只做规划和空间分配，不碰游戏、不写存储")
     enp.add_argument("--bedrock-id", dest="bedrock_id", type=int, default=None, help="基岩方块数值 id（可选）")
     add_out(enp)
-    eac = esp.add_parser("act", help="在当前 active 环境上重跑声明动作（click / spawn_egg；不重建方块/不改变生命周期）")
+    eac = esp.add_parser("act", help="在当前 active 环境上重跑声明动作流水线（actions[] / 旧 action；不重建方块/不改变生命周期）")
     eac.add_argument("ref", nargs="?", default=None, help="环境名或 ID（省略=当前 active）")
     eac.add_argument("--owid", type=int, default=None)
     eac.add_argument("--world-id", dest="world_id", default=None)
@@ -7650,14 +7650,389 @@ async def _env_area_creature_ids(b, outer_world):
         return None
 
 
-async def _env_action_executor(ctx):
-    """测试环境动作层执行器：把 env 声明的 click / spawn_egg 接到 world click-block。
+async def _env_debug_log_snapshot(b, limit=500):
+    try:
+        lg = await b.call("read_debug_log", {"limit": limit})
+        flat = flatten_log(lg)
+        buf = _log_buffer_state(lg, flat)
+        texts = [entry_text(e) for e in flat]
+        return texts, buf, None
+    except Exception as exc:
+        return [], {}, "读调试日志失败: %s" % str(exc)[:200]
 
-    - click：按 plan 解析出的 click_world 真点一下（可带 wait/expect_log/shot）
-    - spawn_egg：右键玩家脚下地板 / spawn_egg_pad 垫块，并通过 Area 范围查询确认新生物
+
+def _env_match_log_patterns(texts, expects):
+    matched, missing = [], []
+    for need in expects:
+        hits = [t for t in texts if need in t]
+        if hits:
+            matched.append({"expect": need, "hit": True, "count": len(hits), "sample": hits[-1][:220]})
+        else:
+            missing.append(need)
+    return matched, missing
+
+
+async def _env_poll_logs(b, expects, timeout_s=8.0):
+    deadline = time.time() + max(0.0, float(timeout_s or 0.0))
+    attempts = 0
+    last = {"matched": [], "missing": list(expects), "texts": [], "buf": {}, "error": None}
+    while True:
+        attempts += 1
+        texts, buf, err = await _env_debug_log_snapshot(b)
+        if err:
+            last = {"matched": [], "missing": list(expects), "texts": [], "buf": buf, "error": err}
+            break
+        matched, missing = _env_match_log_patterns(texts, expects)
+        last = {"matched": matched, "missing": missing, "texts": texts, "buf": buf, "error": None}
+        if not missing or time.time() >= deadline:
+            break
+        await asyncio.sleep(0.25)
+    out = dict(last["buf"] or {})
+    out["matched_logs"] = last["matched"]
+    out["missing_logs"] = last["missing"]
+    out["logs_tail"] = [t[:200] for t in last["texts"][-12:]]
+    out["attempts"] = attempts
+    if last["error"]:
+        out["error"] = last["error"]
+    return out
+
+
+async def _env_clear_debug_logs(b):
+    try:
+        await b.call("read_debug_log", {"limit": 1, "clear": True})
+        return True, None
+    except Exception as exc:
+        return False, str(exc)[:160]
+
+
+def _env_capture_shot(tag):
+    ok_s, sdata, serr = _mwctl_snap_json(tag)
+    payload = _play_shot_payload(tag, ok_s, sdata, serr)
+    return bool(ok_s), payload
+
+
+async def _env_ui_find_matches(b, selector):
+    sel = str(selector or "").strip()
+    if not sel:
+        return [], "UI 选择器为空"
+    is_path = sel.startswith("path:") or ("/" in sel and not sel.startswith(("name:", "text:", "cls:", "id:")))
+    if is_path:
+        path = sel[5:].strip() if sel.startswith("path:") else sel
+        d = await b.fgui(action="snapshot", root="all", max_depth=16, max_nodes=20000)
+        nodes = (d or {}).get("nodes") or []
+        matches = []
+        for n in nodes:
+            p = str(n.get("path") or "")
+            np = str(n.get("name_path") or "")
+            if p == path or p.endswith("/" + path.lstrip("/")) or np == path or np.endswith("/" + path):
+                matches.append(n)
+        return matches, None
+    kwargs = {"action": "find", "limit": 50}
+    if sel.startswith("name:"):
+        kwargs["name"] = sel[5:]
+    elif sel.startswith("text:"):
+        kwargs["text"] = sel[6:]
+    elif sel.startswith("cls:"):
+        kwargs["cls"] = sel[4:]
+    elif sel.startswith("id:"):
+        kwargs["id"] = sel[3:]
+    else:
+        kwargs["name"] = sel
+    d = await b.fgui(**kwargs)
+    return list((d or {}).get("matches") or []), None
+
+
+def _env_ui_pick_target(m):
+    ct = m.get("click_target") if isinstance(m, dict) else None
+    if isinstance(ct, dict) and (ct.get("ref") or ct.get("path")):
+        return {"ref": ct.get("ref"), "path": ct.get("path")}
+    if isinstance(m, dict) and m.get("click_ref"):
+        path = m.get("click_path") or m.get("path")
+        if path:
+            return {"ref": m.get("click_ref"), "path": path}
+    return {"ref": (m or {}).get("ref"), "path": (m or {}).get("path")}
+
+
+def _env_ui_match_score(m):
+    """ui_click 候选排序：优先真实按钮/可点击目标，避免选中带聚合文本的父容器。"""
+    if not isinstance(m, dict):
+        return -1000
+    s = _match_score(m) * 2
+    ct = m.get("click_target") if isinstance(m.get("click_target"), dict) else {}
+    tcls = str(ct.get("cls") or m.get("click_cls") or "")
+    mcls = str(m.get("cls") or "")
+    if "Button" in tcls or "Button" in mcls:
+        s += 40
+    if ct.get("ref") and ct.get("ref") == m.get("ref"):
+        s += 10
+    if m.get("ref") and m.get("ref") == m.get("click_ref"):
+        s += 4
+    children = m.get("children")
+    if children == 0:
+        s += 2
+    elif isinstance(children, int):
+        s -= min(6, children)
+    if not m.get("visible"):
+        s -= 30
+    if not m.get("touchable"):
+        s -= 15
+    return s
+
+
+async def _env_after_input(b, action, out):
+    """ui_click/use_item 输入后的公共收尾：等待、日志断言轮询、截图。"""
+    wait_s = action.get("wait")
+    wait_s = 0.8 if wait_s is None else max(0.0, float(wait_s))
+    if wait_s:
+        await asyncio.sleep(wait_s)
+    expects = list(action.get("expect_log") or [])
+    if expects:
+        poll = await _env_poll_logs(b, expects, action.get("timeout") or 8.0)
+        out["log_attempts"] = poll.pop("attempts", None)
+        p_err = poll.pop("error", None)
+        out.update(poll)
+        if p_err:
+            out["ok"] = False
+            out["stage"] = "log"
+            out["error_kind"] = "action_log_read_failed"
+            out["error"] = p_err
+            out["hint"] = "确认游戏里调试日志「全量监控」开着"
+        elif poll.get("missing_logs"):
+            out["ok"] = False
+            out["stage"] = "expect-log"
+            out["error_kind"] = "action_expect_log"
+            out["error"] = "操作后没在调试日志里找到: %s" % " | ".join(poll["missing_logs"])
+            hint = "确认日志「全量监控」开着，并检查动作是否触发对应脚本分支"
+            if poll.get("buffer_full"):
+                hint += "；" + _LOG_BUFFER_FULL_HINT
+            out["hint"] = hint
+    shot_tag = action.get("shot")
+    if shot_tag:
+        ok_s, payload = _env_capture_shot(shot_tag)
+        out["shot"] = payload
+    return out
+
+
+async def _env_ui_click(b, action):
+    selector = action.get("target")
+    out = {"ok": False, "type": "ui_click", "selector": selector}
+    try:
+        matches, ferr = await _env_ui_find_matches(b, selector)
+    except Exception as exc:
+        out.update({
+            "stage": "ui_find", "error_kind": "action_ui_click_failed",
+            "error": "查找 UI 节点失败: %s: %s" % (type(exc).__name__, str(exc)[:240]),
+            "hint": "确认 UI 已显示且 fgui 通道可用；selector 可用 name:/text:/cls:/id:/path:",
+        })
+        return out
+    if ferr or not matches:
+        out.update({
+            "stage": "ui_find", "error_kind": "action_ui_not_found",
+            "error": ferr or ("未找到匹配的 UI 节点: %r" % (selector,)),
+            "hint": "先用 modgen ui tree 或 fgui find 看节点名/文本；selector 支持 name:/text:/cls:/id:/path:",
+        })
+        return out
+    m = sorted(matches, key=_env_ui_match_score, reverse=True)[0]
+    out["matched"] = {k: m.get(k) for k in (
+        "ref", "path", "name", "cls", "text", "rect", "click_ref", "click_path", "click_target") if m.get(k) is not None}
+    out["matched_count"] = len(matches)
+    tgt = _env_ui_pick_target(m)
+    out["click_target"] = tgt
+    if not (tgt.get("ref") or tgt.get("path")):
+        out.update({
+            "stage": "ui_find", "error_kind": "action_ui_not_found",
+            "error": "UI 节点缺少可点击的 ref/path: %r" % (selector,),
+            "hint": "刷新 fgui snapshot/find 后重试",
+        })
+        return out
+    if action.get("expect_log"):
+        cleared, cerr = await _env_clear_debug_logs(b)
+        out["logs_cleared"] = cleared
+        if not cleared:
+            out["logs_clear_error"] = cerr
+    try:
+        kw = {"action": "act", "op": "click", "target": tgt}
+        if action.get("confirm"):
+            kw["confirm"] = True
+        ar = await b.fgui(**kw)
+    except Exception as exc:
+        out.update({
+            "stage": "ui_click", "error_kind": "action_ui_click_failed",
+            "error": "fgui 点击失败: %s: %s" % (type(exc).__name__, str(exc)[:240]),
+            "hint": "确认节点仍可见且未被新弹窗遮挡；必要时加 confirm:true 或重新 find",
+        })
+        return out
+    out["ui_result"] = ar if isinstance(ar, dict) else {"raw": str(ar)[:300]}
+    if isinstance(ar, dict):
+        if ar.get("confirm_required"):
+            out.update({
+                "stage": "ui_click", "error_kind": "action_ui_confirm_required",
+                "error": "该 UI 节点受保护，需要显式 confirm:true",
+                "hint": "确认可以操作该按钮后，在步骤里加 \"confirm\": true",
+            })
+            return out
+        if ar.get("success") is False or ar.get("error"):
+            err = ar.get("error")
+            if isinstance(err, dict):
+                err = err.get("message") or err.get("code") or str(err)
+            out.update({
+                "stage": "ui_click", "error_kind": "action_ui_click_failed",
+                "error": str(err or ar.get("result") or "fgui act 返回失败")[:300],
+                "hint": "节点 ref 可能已过期，重跑动作让 find 重新取 ref；确认 UI 仍在前台",
+            })
+            return out
+    out["ok"] = True
+    return out
+
+
+async def _env_use_item(b, action):
+    item = action.get("item")
+    count = int(action.get("count") or 1)
+    out = {"ok": False, "type": "use_item", "item": item, "count": count}
+    if item is not None:
+        code = (
+            'local P = Player\n'
+            'if not P then return "ERR: Player nil" end\n'
+            'local u = P:GetHostUin()\n'
+            'if u == nil then return "ERR: no host uin" end\n'
+            'local ok, ret = pcall(function() return Backpack:AddItem(u, %s, %s) end)\n'
+            'return "ADD ok=" .. tostring(ok) .. " ret=" .. tostring(ret)\n'
+        ) % (lua_lit(item), lua_lit(count))
+        try:
+            rr = await b.ugc(code, name="env_use_item_give")
+        except Exception as exc:
+            out.update({
+                "stage": "give", "error_kind": "action_use_item_give_failed",
+                "error": "给快捷栏添加物品失败: %s: %s" % (type(exc).__name__, str(exc)[:240]),
+                "hint": "确认玩家在试玩且 UGC 通道可用；item 用 itemdef 数字 id（如 13400）或可解析物品名",
+            })
+            return out
+        returns = (rr or {}).get("returns") or []
+        detail = str(returns[0]) if returns else ""
+        out["give_detail"] = detail[:300]
+        if "ERR" in detail or "ok=false" in detail.lower():
+            out.update({
+                "stage": "give", "error_kind": "action_use_item_give_failed",
+                "error": "Backpack:AddItem 失败: %s" % detail[:240],
+                "hint": "检查 item id/名称是否正确、背包是否还有空位",
+            })
+            return out
+        out["gave_item"] = {"item": item, "count": count}
+        await asyncio.sleep(0.4)
+    expects = list(action.get("expect_log") or [])
+    if expects:
+        cleared, cerr = await _env_clear_debug_logs(b)
+        out["logs_cleared"] = cleared
+        if not cleared:
+            out["logs_clear_error"] = cerr
+    btn = action.get("button") or "right"
+    cx, cy = CENTER_DESIGN
+    cargv = ["click", str(int(cx)), str(int(cy)), "--allow-captured"]
+    if btn == "right":
+        cargv.append("--right")
+    okc, oc = _mwctl(*cargv, quiet=True)
+    out["clicked"] = bool(okc)
+    out["click_detail"] = (oc or "")[:200]
+    out["button"] = btn
+    if not okc:
+        out.update({
+            "stage": "click", "error_kind": "action_use_item_click_failed",
+            "error": "mwctl 使用道具点击失败: %s" % (oc or "")[:200],
+            "hint": "确认游戏在试玩·准星捕获态（mwctl info）；vdesk 在运行",
+        })
+        return out
+    await _env_after_input(b, action, out)
+    if out.get("ok") or "stage" not in out:
+        out["ok"] = True
+    return out
+
+
+async def _env_expect_log(b, action):
+    expects = list(action.get("expect_log") or [])
+    timeout_s = float(action.get("timeout") or 8.0)
+    out = {"ok": False, "type": "expect_log", "expect_log": expects, "timeout": timeout_s}
+    if not expects:
+        out.update({
+            "stage": "resolve", "error_kind": "action_args",
+            "error": "expect_log 动作没有声明 expect_log 模式",
+            "hint": "给 expect_log 步骤加 expect_log: \"关键字\" 或数组",
+        })
+        return out
+    poll = await _env_poll_logs(b, expects, timeout_s)
+    out["attempts"] = poll.pop("attempts", None)
+    p_err = poll.pop("error", None)
+    out.update(poll)
+    if p_err:
+        out.update({
+            "stage": "log", "error_kind": "action_log_read_failed",
+            "error": p_err, "hint": "确认游戏里调试日志「全量监控」开着",
+        })
+        return out
+    if poll.get("missing_logs"):
+        hint = "确认日志「全量监控」开着；若日志已被覆盖/超过缓冲，可缩短流水线或拆开断言"
+        if poll.get("buffer_full"):
+            hint += "；" + _LOG_BUFFER_FULL_HINT
+        out.update({
+            "stage": "expect-log", "error_kind": "action_expect_log",
+            "error": "没在调试日志里找到: %s" % " | ".join(poll["missing_logs"]),
+            "hint": hint,
+        })
+        return out
+    out["ok"] = True
+    return out
+
+
+async def _env_action_executor(ctx):
+    """测试环境动作层执行器（v1.12.0 多步流水线的单步执行）。
+
+    支持：
+    - click / spawn_egg：复用 world click-block（click 可带 wait/expect_log/shot）
+    - ui_click：fgui find + act simulateClick（可带 wait/expect_log/shot）
+    - use_item：可选 Backpack:AddItem 后右键使用当前手持物品（可带 wait/expect_log/shot）
+    - wait / expect_log / shot：独立步骤
     """
     action = ctx.get("action") or {}
     typ = action.get("type")
+
+    if typ == "wait":
+        wait_s = max(0.0, float(action.get("wait") if action.get("wait") is not None else 0.5))
+        if wait_s:
+            await asyncio.sleep(wait_s)
+        return {
+            "ok": True, "executed": True, "type": "wait", "action_type": "wait",
+            "waited": wait_s,
+        }
+
+    if typ == "shot":
+        tag = action.get("shot")
+        if not tag:
+            return {
+                "ok": False, "executed": True, "type": "shot", "stage": "resolve",
+                "error_kind": "action_args", "error": "shot 动作没有声明 shot 标签",
+                "hint": "给 shot 步骤加 \"shot\": \"标签名\"",
+            }
+        ok_s, payload = _env_capture_shot(tag)
+        if not ok_s:
+            return {
+                "ok": False, "executed": True, "type": "shot", "action_type": "shot",
+                "stage": "shot", "error_kind": "action_shot_failed",
+                "error": "截图失败: %s" % (payload.get("error") or tag),
+                "hint": "确认 mwctl snap 可用且游戏在试玩/前台",
+                "shot": payload,
+            }
+        return {
+            "ok": True, "executed": True, "type": "shot", "action_type": "shot",
+            "shot_tag": tag, "shot": payload,
+        }
+
+    if typ not in ("click", "spawn_egg", "ui_click", "use_item", "expect_log"):
+        return {
+            "ok": False, "type": str(typ), "stage": "resolve", "error_kind": "action_unsupported",
+            "error": "不支持的 env 动作类型: %r" % (typ,),
+            "hint": "支持 click / ui_click / spawn_egg / use_item / wait / expect_log / shot",
+        }
+
+    target = None
     btn = None
     if typ == "click":
         target = action.get("click_world")
@@ -7682,55 +8057,76 @@ async def _env_action_executor(ctx):
                 "hint": "检查 player.station_world 或 spawn_egg_pad；也可显式声明 spawn_egg_pad",
             }
         btn = action.get("button") or "right"
-    else:
-        return {"ok": False, "type": str(typ), "stage": "resolve", "error_kind": "action_unsupported",
-                "error": "不支持的 env 动作类型: %r" % (typ,), "hint": "目前支持 click / spawn_egg"}
+    elif typ == "ui_click":
+        if not action.get("target"):
+            return {
+                "ok": False, "type": typ, "stage": "resolve", "error_kind": "action_args",
+                "error": "ui_click 动作缺少 target（UI 选择器）",
+                "hint": "target 写节点名，或 name:/text:/cls:/id:/path: 前缀选择器",
+            }
+    elif typ == "expect_log":
+        if not action.get("expect_log"):
+            return {
+                "ok": False, "type": typ, "stage": "resolve", "error_kind": "action_args",
+                "error": "expect_log 动作缺少 expect_log 模式",
+                "hint": "给 expect_log 步骤加 expect_log: \"关键字\" 或数组",
+            }
 
-    target = [int(target[0]), int(target[1]), int(target[2])]
-    wait_s = action.get("wait")
-    if wait_s is None:
-        wait_s = 1.0 if typ == "spawn_egg" else 0.8
-    ns = argparse.Namespace(
-        cmd="world", coords=target, coordinates=target, target=target,
-        no_aim=False, dry_run=False,
-        rounds=8, deg_per_px=0.165, steps=8, max_step=160, settle=0.35,
-        move_to=None, stand_offset=None,
-        button=btn, safe=False, allow_vdesk_left=False,
-        wait=float(wait_s), expect_log=list(action.get("expect_log") or []),
-        shot=action.get("shot"),
-    )
+    if target is not None:
+        target = [int(target[0]), int(target[1]), int(target[2])]
     try:
         async with streamablehttp_client(URL) as (read, write, _):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 b = Bridge(session)
-                before_ids = None
-                if typ == "spawn_egg":
-                    before_ids = await _env_area_creature_ids(b, ctx.get("outer_world"))
-                res = await cmd_world_click_block(b, ns)
-                out = dict(res)
-                if typ == "spawn_egg" and out.get("ok"):
-                    after_ids = await _env_area_creature_ids(b, ctx.get("outer_world"))
-                    if before_ids is not None and after_ids is not None:
-                        before_set = set(before_ids)
-                        new_ids = [oid for oid in after_ids if oid not in before_set]
-                        out["spawned_objids"] = new_ids
-                        out["area_creatures_before"] = len(before_ids)
-                        out["area_creatures_after"] = len(after_ids)
-                        if not new_ids:
-                            out["ok"] = False
-                            out["stage"] = "verify"
-                            out["error_kind"] = "action_spawn_egg_no_creature"
-                            out["error"] = "右键点击已完成，但环境外包盒内没有检测到新生成的生物"
-                            out["hint"] = ("确认快捷栏当前手持生物蛋（不是空手）、落点是可放置方块且 action.wait 足够；"
-                                           "环境保持 active，换好物品后可用 modgen env act 重跑")
+                if typ == "ui_click":
+                    out = await _env_ui_click(b, action)
+                    if out.get("ok"):
+                        await _env_after_input(b, action, out)
+                elif typ == "use_item":
+                    out = await _env_use_item(b, action)
+                elif typ == "expect_log":
+                    out = await _env_expect_log(b, action)
+                else:
+                    wait_s = action.get("wait")
+                    if wait_s is None:
+                        wait_s = 1.0 if typ == "spawn_egg" else 0.8
+                    ns = argparse.Namespace(
+                        cmd="world", coords=target, coordinates=target, target=target,
+                        no_aim=False, dry_run=False,
+                        rounds=8, deg_per_px=0.165, steps=8, max_step=160, settle=0.35,
+                        move_to=None, stand_offset=None,
+                        button=btn, safe=False, allow_vdesk_left=False,
+                        wait=float(wait_s), expect_log=list(action.get("expect_log") or []),
+                        shot=action.get("shot"),
+                    )
+                    before_ids = None
+                    if typ == "spawn_egg":
+                        before_ids = await _env_area_creature_ids(b, ctx.get("outer_world"))
+                    res = await cmd_world_click_block(b, ns)
+                    out = dict(res)
+                    if typ == "spawn_egg" and out.get("ok"):
+                        after_ids = await _env_area_creature_ids(b, ctx.get("outer_world"))
+                        if before_ids is not None and after_ids is not None:
+                            before_set = set(before_ids)
+                            new_ids = [oid for oid in after_ids if oid not in before_set]
+                            out["spawned_objids"] = new_ids
+                            out["area_creatures_before"] = len(before_ids)
+                            out["area_creatures_after"] = len(after_ids)
+                            if not new_ids:
+                                out["ok"] = False
+                                out["stage"] = "verify"
+                                out["error_kind"] = "action_spawn_egg_no_creature"
+                                out["error"] = "右键点击已完成，但环境外包盒内没有检测到新生成的生物"
+                                out["hint"] = ("确认快捷栏当前手持生物蛋（不是空手）、落点是可放置方块且 action.wait 足够；"
+                                               "环境保持 active，换好物品后可用 modgen env act 重跑")
+                            else:
+                                out.pop("error", None)
+                                out.pop("hint", None)
+                                out.pop("stage", None)
                         else:
-                            out.pop("error", None)
-                            out.pop("hint", None)
-                            out.pop("stage", None)
-                    else:
-                        out.setdefault("warnings", []).append(
-                            "未能读取环境内生物快照，spawn_egg 仅确认点击完成，未验证是否生成生物")
+                            out.setdefault("warnings", []).append(
+                                "未能读取环境内生物快照，spawn_egg 仅确认点击完成，未验证是否生成生物")
     except Exception as exc:
         return {
             "ok": False, "type": typ, "stage": "connect", "error_kind": "action_channel_failed",
@@ -7738,7 +8134,8 @@ async def _env_action_executor(ctx):
             "hint": "确认游戏已开试玩/准星捕获、vdesk 与 mwrc MCP 在运行；环境仍保持 active，可用 modgen env act 重跑",
         }
     out["action_type"] = typ
-    out["target_world"] = target
+    if target is not None:
+        out["target_world"] = target
     out["executed"] = True
     if not out.get("ok") and not out.get("error_kind"):
         out["error_kind"] = "action_%s" % str(out.get("stage") or "failed").replace("-", "_")

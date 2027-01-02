@@ -511,23 +511,31 @@ def plan_env(
     origin_t = origin_c.int_tuple()
     frame = LocalFrame(Coordinate(*origin_t, space="world"), spec.inner)
 
-    # 3.5) 生物蛋垫块：只替换地板其中一格，其余外壳材质/防爆验证仍按原 materials 走
-    egg_pad_ref: Any = None
-    egg_pad_def: BlockDef | None = None
-    egg_pad_at: tuple[int, int, int] | None = None
-    if spec.action and spec.action.type == "spawn_egg" and spec.action.spawn_egg_pad is not None:
-        egg_pad_ref = spec.action.spawn_egg_pad.block
-        egg_pad_def = resolver.resolve(egg_pad_ref)
-        egg_pad_at = spec.action.spawn_egg_pad.at
-        if egg_pad_at is not None:
-            px, py, pz = egg_pad_at
+    # 3.5) 生物蛋垫块：每个 spawn_egg 步骤可各自声明垫块，只替换地板其中一格
+    egg_pad_entries: list[dict[str, Any]] = []
+    for step_idx, step in enumerate(spec.effective_actions()):
+        if step.type != "spawn_egg" or step.spawn_egg_pad is None:
+            continue
+        pad_spec = step.spawn_egg_pad
+        prefix = "action" if spec.actions is None else f"actions[{step_idx}]"
+        pad_def = resolver.resolve(pad_spec.block)
+        pad_at = pad_spec.at
+        if pad_at is not None:
+            px, py, pz = pad_at
             if py != 0 or not (0 <= px < frame.inner.x and 0 <= pz < frame.inner.z):
                 raise TestEnvError(
                     "invalid_param",
-                    f"action.spawn_egg_pad.at 必须位于房间内部地板格: {list(egg_pad_at)}",
+                    f"{prefix}.spawn_egg_pad.at 必须位于房间内部地板格: {list(pad_at)}",
                     hint=f"at=[x,0,z]，x∈[0,{frame.inner.x - 1}]，z∈[0,{frame.inner.z - 1}]；省略则用玩家站位脚下那格",
-                    detail={"at": list(egg_pad_at), "inner": spec.inner.to_dict()},
+                    detail={"at": list(pad_at), "inner": spec.inner.to_dict()},
                 )
+        egg_pad_entries.append({
+            "step_index": step_idx,
+            "ref": pad_spec.block,
+            "def": pad_def,
+            "at": pad_at,
+            "local": None,
+        })
 
     # 4) 自定义站位点名
     custom_points: dict[str, tuple[int, int, int]] = {}
@@ -950,15 +958,28 @@ def plan_env(
 
     # 10) 外壳 + 自动对象方块操作
     build_ops: list[BlockOp] = []
-    egg_pad_local: tuple[int, int, int] | None = None
-    if egg_pad_def is not None:
-        egg_pad_local = egg_pad_at if egg_pad_at is not None else (final_station[0], 0, final_station[2])
-    # 地板（若有生物蛋垫块，只替换其中一格）
+    egg_pad_by_local: dict[tuple[int, int, int], dict[str, Any]] = {}
+    for entry in egg_pad_entries:
+        local = entry["at"] if entry["at"] is not None else (final_station[0], 0, final_station[2])
+        entry["local"] = local
+        prior = egg_pad_by_local.get(local)
+        if prior is not None and prior["def"].id != entry["def"].id:
+            raise TestEnvError(
+                "conflict",
+                f"多个 spawn_egg_pad 落在同一格 {list(local)} 但材质不同",
+                hint="给不同 spawn_egg 步骤声明不同的 at，或统一成同一种垫块材质",
+                detail={"local": list(local), "blocks": [prior["ref"], entry["ref"]]},
+            )
+        if prior is None:
+            egg_pad_by_local[local] = entry
+    egg_pad_by_step = {entry["step_index"]: entry for entry in egg_pad_entries}
+    # 地板（若有生物蛋垫块，只替换对应格）
     for z in range(-1, frame.inner.z + 1):
         for x in range(-1, frame.inner.x + 1):
             local = (x, 0, z)
-            if egg_pad_def is not None and local == egg_pad_local:
-                build_ops.append(BlockOp("set", "spawn_egg_pad", local, _world_tuple(frame, local), egg_pad_def))
+            pad_entry = egg_pad_by_local.get(local)
+            if pad_entry is not None:
+                build_ops.append(BlockOp("set", "spawn_egg_pad", local, _world_tuple(frame, local), pad_entry["def"]))
             else:
                 build_ops.append(BlockOp("set", "floor", local, _world_tuple(frame, local), floor_def))
     # 封边
@@ -1041,42 +1062,45 @@ def plan_env(
         },
     }
 
-    # 13) 动作计划（click 目标）
-    action_plan: dict[str, Any] | None = None
-    if spec.action is not None:
-        action_plan = spec.action.to_dict()
-        if spec.action.type == "click":
-            obj = next(o for o in placed_objects if o.name == spec.action.target)
-            action_plan.update({
+    # 13) 动作计划（兼容单 action / 多步 actions 流水线）
+    step_plans: list[dict[str, Any]] = []
+    for step_idx, step in enumerate(spec.effective_actions()):
+        ap = step.to_dict()
+        if step.type == "click":
+            obj = next(o for o in placed_objects if o.name == step.target)
+            ap.update({
                 "status": "resolved" if obj.click_local is not None else "pending_manual",
                 "click_local": list(obj.click_local) if obj.click_local is not None else None,
                 "click_world": list(obj.click_world) if obj.click_world is not None else None,
                 "object_status": obj.status,
             })
-        elif spec.action.type == "spawn_egg":
+        elif step.type == "spawn_egg":
+            pad_entry = egg_pad_by_step.get(step_idx)
             pad_info: dict[str, Any] | None = None
-            if egg_pad_def is not None and egg_pad_local is not None:
+            pad_def = pad_entry["def"] if pad_entry is not None else None
+            if pad_entry is not None:
+                pad_world = _world_tuple(frame, pad_entry["local"])
                 pad_info = {
-                    "ref": egg_pad_ref,
-                    "block": egg_pad_def.to_dict(),
-                    "local": list(egg_pad_local),
-                    "world": list(_world_tuple(frame, egg_pad_local)),
-                    "at_source": "declared" if egg_pad_at is not None else "player_station_foot",
+                    "ref": pad_entry["ref"],
+                    "block": pad_def.to_dict(),
+                    "local": list(pad_entry["local"]),
+                    "world": list(pad_world),
+                    "at_source": "declared" if pad_entry["at"] is not None else "player_station_foot",
                     "replaces_floor": {"ref": spec.materials.floor, "block": floor_def.to_dict()},
-                    "spawn_egg_placeable": bool(egg_pad_def.spawn_egg_placeable),
-                    "blastproof": bool(egg_pad_def.blastproof),
-                    "fireproof": bool(egg_pad_def.fireproof),
+                    "spawn_egg_placeable": bool(pad_def.spawn_egg_placeable),
+                    "blastproof": bool(pad_def.blastproof),
+                    "fireproof": bool(pad_def.fireproof),
                 }
             effective_placeable = bool(floor_def.spawn_egg_placeable) or bool(
-                egg_pad_def is not None and egg_pad_def.spawn_egg_placeable
+                pad_def is not None and pad_def.spawn_egg_placeable
             )
-            if egg_pad_local is not None:
-                spawn_target = _world_tuple(frame, egg_pad_local)
+            if pad_entry is not None:
+                spawn_target = pad_world
                 spawn_target_source = "spawn_egg_pad"
             else:
                 spawn_target = _world_tuple(frame, (final_station[0], final_station[1] - 1, final_station[2]))
                 spawn_target_source = "player_station_foot"
-            action_plan.update({
+            ap.update({
                 "status": "planned",
                 "floor_spawn_egg_placeable": effective_placeable,
                 "base_floor_spawn_egg_placeable": bool(floor_def.spawn_egg_placeable),
@@ -1084,8 +1108,30 @@ def plan_env(
                 "spawn_egg_target_world": list(spawn_target),
                 "spawn_egg_target_source": spawn_target_source,
             })
+        elif step.type == "none":
+            ap.update({"status": "noop"})
+        elif step.type == "wait":
+            ap.update({"status": "planned", "sleep": float(step.wait)})
+        elif step.type == "expect_log":
+            ap.update({"status": "planned", "patterns": list(step.expect_log)})
+        elif step.type == "shot":
+            ap.update({"status": "planned", "tag": step.shot})
+        elif step.type == "ui_click":
+            ap.update({"status": "planned", "selector": step.target})
+        elif step.type == "use_item":
+            ap.update({"status": "planned"})
         else:
-            action_plan.update({"status": "noop"})
+            ap.update({"status": "planned"})
+        step_plans.append(ap)
+    if spec.actions is not None:
+        action_plan: dict[str, Any] | None = None
+        actions_plan: list[dict[str, Any]] | None = step_plans
+    elif spec.action is not None:
+        action_plan = step_plans[0]
+        actions_plan = None
+    else:
+        action_plan = None
+        actions_plan = None
 
     player_pose = {
         "yaw": spec.player.yaw,
@@ -1124,11 +1170,9 @@ def plan_env(
         warnings=warnings,
         experimental=experimental,
     )
-    # 把动作计划挂到 state_plan? 单独属性更清晰；plan 对象没有 action 字段，放 state_plan["action"] = action_plan
-    if action_plan is not None:
-        plan.state_plan["action"] = action_plan
-    else:
-        plan.state_plan["action"] = None
+    # 把动作计划挂到 state_plan；旧 action 保留单步结构，新 actions 用列表
+    plan.state_plan["action"] = action_plan
+    plan.state_plan["actions"] = actions_plan
     return plan
 
 

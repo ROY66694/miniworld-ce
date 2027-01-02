@@ -1410,13 +1410,24 @@ class EnvRuntime:
     # ------------------------------------------------------------------ #
     # 动作层执行
     # ------------------------------------------------------------------ #
+    def _action_plans_for(self, rec: dict[str, Any], spec_obj: EnvSpec) -> list[dict[str, Any]]:
+        state_plan = rec.get("state_plan") or {}
+        if isinstance(state_plan.get("actions"), list):
+            return copy.deepcopy(state_plan["actions"])
+        if state_plan.get("action") is not None:
+            return [copy.deepcopy(state_plan["action"])]
+        if spec_obj.actions is not None:
+            return [a.to_dict() for a in spec_obj.actions]
+        if spec_obj.action is not None:
+            return [spec_obj.action.to_dict()]
+        return []
+
     def _action_context(self, rec: dict[str, Any], spec_obj: EnvSpec) -> dict[str, Any]:
-        action_plan = copy.deepcopy((rec.get("state_plan") or {}).get("action"))
-        if action_plan is None and spec_obj.action is not None:
-            action_plan = spec_obj.action.to_dict()
+        action_plans = self._action_plans_for(rec, spec_obj)
         return {
             "instance_id": rec.get("id"),
-            "action": action_plan,
+            "action": copy.deepcopy(action_plans[0]) if action_plans else None,
+            "actions": action_plans,
             "spec": spec_obj.to_dict(),
             "objects": copy.deepcopy(rec.get("objects") or []),
             "player": copy.deepcopy(rec.get("player") or {}),
@@ -1425,33 +1436,127 @@ class EnvRuntime:
         }
 
     async def _execute_action(self, rec: dict[str, Any], spec_obj: EnvSpec) -> dict[str, Any]:
-        """执行声明动作；动作失败只记结果不抛异常，也不自动结束环境。"""
-        if spec_obj.action is None or spec_obj.action.type == "none":
+        """按顺序执行动作流水线；任一步失败即停，只记结果不抛异常、不自动结束环境。"""
+        plans = self._action_plans_for(rec, spec_obj)
+        executable = [p for p in plans if isinstance(p, dict) and p.get("type") != "none"]
+        if not executable:
             return {"executed": False, "status": "noop", "ok": True, "type": "none"}
         if self.action_executor is None:
-            return {
+            out = {
                 "executed": False, "status": "not_executed", "ok": False,
-                "type": spec_obj.action.type, "error_kind": "action_executor_unavailable",
+                "type": executable[0].get("type"), "error_kind": "action_executor_unavailable",
                 "error": "未注入动作执行器，动作未执行",
                 "hint": "真实游戏会话下由 modgen env new/act 自动注入执行器；离线/假运行时只验证规划",
             }
-        ctx = self._action_context(rec, spec_obj)
-        try:
-            res = await self.action_executor(ctx)
-        except Exception as exc:
-            res = {
-                "ok": False, "type": spec_obj.action.type, "stage": "action",
-                "error_kind": "action_failed",
-                "error": f"动作执行异常: {type(exc).__name__}: {str(exc)[:300]}",
-                "hint": "检查游戏是否处于试玩/准星捕获态与 mwrc 连接",
-            }
-        if not isinstance(res, dict):
-            res = {"ok": bool(res), "raw": res}
-        res = dict(res)
-        res.setdefault("type", spec_obj.action.type)
-        res["executed"] = bool(res.get("executed", True))
-        res["ok"] = bool(res.get("ok"))
-        return res
+            if len(executable) > 1 or len(plans) > 1:
+                out["pipeline"] = True
+                out["total_steps"] = len(plans)
+            return out
+
+        base_ctx = self._action_context(rec, spec_obj)
+        steps_out: list[dict[str, Any]] = []
+        all_warnings: list[str] = []
+        all_spawned: list[int] = []
+        completed = 0
+        executed_any = False
+        failing: dict[str, Any] | None = None
+        failing_idx: int | None = None
+        is_pipeline = len(executable) > 1 or len(plans) > 1
+
+        for i, plan in enumerate(plans):
+            typ = plan.get("type")
+            if typ == "none":
+                step_res: dict[str, Any] = {
+                    "executed": False, "ok": True, "status": "noop", "type": "none",
+                }
+            else:
+                ctx = dict(base_ctx)
+                ctx["action"] = copy.deepcopy(plan)
+                ctx["actions"] = copy.deepcopy(plans)
+                ctx["action_index"] = i + 1
+                ctx["action_total"] = len(plans)
+                ctx["pipeline"] = is_pipeline
+                try:
+                    res = await self.action_executor(ctx)
+                except Exception as exc:
+                    res = {
+                        "ok": False, "type": typ, "stage": "action",
+                        "error_kind": "action_failed",
+                        "error": f"动作执行异常: {type(exc).__name__}: {str(exc)[:300]}",
+                        "hint": "检查游戏是否处于试玩/准星捕获态与 mwrc 连接",
+                    }
+                if not isinstance(res, dict):
+                    res = {"ok": bool(res), "raw": res}
+                step_res = dict(res)
+                step_res.setdefault("type", typ)
+                step_res["executed"] = bool(step_res.get("executed", True))
+                step_res["ok"] = bool(step_res.get("ok"))
+                executed_any = executed_any or step_res["executed"]
+            step_res["index"] = i + 1
+            steps_out.append(step_res)
+
+            for w in step_res.get("warnings") or []:
+                if w not in all_warnings:
+                    all_warnings.append(w)
+            for x in step_res.get("spawned_objids") or []:
+                try:
+                    n = int(x)
+                except Exception:
+                    continue
+                if n not in all_spawned:
+                    all_spawned.append(n)
+
+            if typ != "none":
+                if step_res.get("executed") and step_res.get("ok"):
+                    completed += 1
+                if not step_res.get("ok"):
+                    failing = step_res
+                    failing_idx = i + 1
+                    break
+
+        total = len(plans)
+        if failing is not None:
+            out = dict(failing)
+            out["executed"] = bool(executed_any)
+            out["ok"] = False
+            out["steps"] = steps_out
+            out["total_steps"] = total
+            out["completed_steps"] = completed
+            out["failed_step_index"] = failing_idx
+            out["failed_step"] = copy.deepcopy(failing)
+            out["pipeline"] = is_pipeline
+            if all_spawned:
+                out["spawned_objids"] = all_spawned
+            if all_warnings:
+                out["warnings"] = all_warnings
+            return out
+
+        if len(plans) == 1:
+            out = dict(steps_out[0])
+            out["executed"] = bool(out.get("executed", True))
+            out["ok"] = True
+            out["total_steps"] = 1
+            out["completed_steps"] = 1
+            if all_spawned:
+                out["spawned_objids"] = all_spawned
+            if all_warnings and not out.get("warnings"):
+                out["warnings"] = all_warnings
+            return out
+
+        out = {
+            "executed": bool(executed_any),
+            "ok": True,
+            "type": "pipeline",
+            "pipeline": True,
+            "steps": steps_out,
+            "total_steps": total,
+            "completed_steps": completed,
+        }
+        if all_spawned:
+            out["spawned_objids"] = all_spawned
+        if all_warnings:
+            out["warnings"] = all_warnings
+        return out
 
     async def run_action(self, ref: Any = None) -> dict[str, Any]:
         """在 active 环境上单独重跑声明动作（不重建方块、不改变生命周期）。"""

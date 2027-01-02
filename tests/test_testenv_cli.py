@@ -295,6 +295,92 @@ class TestEnvParserWiring(unittest.TestCase):
                 else:
                     sys.modules[k] = v
 
+    def test_ui_click_match_ranking_prefers_real_button(self):
+        """ui_click 按文本匹配时，不能被带聚合文本的对话框父容器抢走第一候选。"""
+        mcp = types.ModuleType("mcp")
+        mcp.ClientSession = object
+        client = types.ModuleType("mcp.client")
+        sh = types.ModuleType("mcp.client.streamable_http")
+        sh.streamablehttp_client = object
+        saved = {k: sys.modules.get(k) for k in ("mcp", "mcp.client", "mcp.client.streamable_http")}
+        sys.modules["mcp"] = mcp
+        sys.modules["mcp.client"] = client
+        sys.modules["mcp.client.streamable_http"] = sh
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("modgen_under_test_ui_score", MODGEN_DIR / "modgen.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            parent = {
+                "ref": "1", "path": "0/4/0/0/0", "cls": "miniui.GComponent", "text": "看看商品",
+                "visible": True, "touchable": True, "children": 6,
+                "click_ref": "1", "click_path": "0/4/0/0/0",
+                "click_target": {"ref": "1", "path": "0/4/0/0/0", "cls": "miniui.GComponent"},
+            }
+            button = {
+                "ref": "2", "path": "0/4/0/0/0/4", "cls": "miniui.GButton", "text": "看看商品",
+                "visible": True, "touchable": True, "children": 2,
+                "click_ref": "2", "click_path": "0/4/0/0/0/4",
+                "click_target": {"ref": "2", "path": "0/4/0/0/0/4", "cls": "miniui.GButton"},
+            }
+            label = {
+                "ref": "3", "path": "0/4/0/0/0/4/0", "cls": "miniui.GBasicTextField", "text": "看看商品",
+                "visible": True, "touchable": True, "children": 0,
+                "click_ref": "2", "click_path": "0/4/0/0/0/4",
+                "click_target": {"ref": "2", "path": "0/4/0/0/0/4", "cls": "miniui.GButton"},
+            }
+            ranked = sorted([parent, label, button], key=mod._env_ui_match_score, reverse=True)
+            self.assertEqual(ranked[0]["ref"], "2")
+            self.assertEqual(mod._env_ui_pick_target(ranked[0]), {"ref": "2", "path": "0/4/0/0/0/4"})
+            # 只有父容器 + 按钮内文字节点时，文字节点也凭 click_target=GButton 胜出，并映射到按钮本身
+            ranked2 = sorted([parent, label], key=mod._env_ui_match_score, reverse=True)
+            self.assertEqual(ranked2[0]["ref"], "3")
+            self.assertEqual(mod._env_ui_pick_target(ranked2[0]), {"ref": "2", "path": "0/4/0/0/0/4"})
+            self.assertEqual(mod._env_ui_pick_target({"ref": "9", "path": "0/9", "click_ref": "8", "click_path": "0/8"}),
+                             {"ref": "8", "path": "0/8"})
+            self.assertEqual(mod._env_ui_pick_target({"ref": "9", "path": "0/9"}), {"ref": "9", "path": "0/9"})
+
+            class FakeBridge:
+                def __init__(self):
+                    self.calls = []
+
+                async def fgui(self, **kw):
+                    self.calls.append(("fgui", dict(kw)))
+                    if kw.get("action") == "find":
+                        return {"matches": [parent, button, label]}
+                    if kw.get("action") == "act":
+                        return {"success": True, "result": "ok"}
+                    return {}
+
+                async def call(self, name, args):
+                    self.calls.append((name, dict(args)))
+                    if "clear" in args:
+                        return {"entries": []}
+                    return {"entries": [{
+                        "cmp_name": "system", "cmpid": "system", "script_type": "script",
+                        "entries": [{"message": "[TEST] UI_CLICK_SIG", "level": "print"}],
+                    }]}
+
+            import asyncio
+            fb = FakeBridge()
+            act = {"type": "ui_click", "target": "text:看看商品", "wait": 0, "timeout": 0.5,
+                   "expect_log": ["UI_CLICK_SIG"]}
+            out = asyncio.run(mod._env_ui_click(fb, act))
+            self.assertTrue(out.get("ok"), out)
+            self.assertTrue(out.get("logs_cleared"))
+            self.assertEqual(out.get("click_target"), {"ref": "2", "path": "0/4/0/0/0/4"})
+            idx_clear = next(i for i, (n, a) in enumerate(fb.calls)
+                             if n == "read_debug_log" and a.get("clear"))
+            idx_act = next(i for i, (n, a) in enumerate(fb.calls)
+                           if n == "fgui" and a.get("action") == "act")
+            self.assertLess(idx_clear, idx_act)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

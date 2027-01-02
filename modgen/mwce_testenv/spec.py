@@ -19,7 +19,8 @@ from .mobs import normalize_mob_ref, resolve_mob
 
 TOP_LEVEL_KEYS = {
     "name", "inner", "enclosure", "walls", "ceiling", "materials", "protection",
-    "lighting", "moblock", "time", "weather", "player", "objects", "entities", "action", "cleanup", "experimental",
+    "lighting", "moblock", "time", "weather", "player", "objects", "entities",
+    "action", "actions", "cleanup", "experimental",
 }
 EXPERIMENTAL_TOP_KEYS = {
     "gravity", "time_freeze", "openings", "entity", "npc", "npcs",
@@ -36,7 +37,8 @@ TIME_KEYS = {"hour", "freeze"}
 PROTECTION_KEYS = {"fire", "blast"}
 ENCLOSURE_KEYS = {"walls", "ceiling"}
 MATERIAL_KEYS = {"floor", "walls", "ceiling"}
-ACTION_KEYS = {"type", "target", "button", "wait", "timeout", "expect_log", "shot", "spawn_egg_pad"}
+ACTION_KEYS = {"type", "target", "button", "wait", "timeout", "expect_log", "shot", "spawn_egg_pad", "item", "count", "confirm"}
+ACTION_TYPES = ("click", "ui_click", "spawn_egg", "use_item", "wait", "expect_log", "shot", "none")
 SPAWN_EGG_PAD_KEYS = {"block", "at"}
 ENTITY_KEYS = {"name", "mob", "id", "mob_id", "count", "at", "anchor", "confine"}
 CONFINE_KEYS = {"block", "top"}
@@ -425,7 +427,7 @@ class SpawnEggPadSpec:
     at: tuple[int, int, int] | None = None
 
     @classmethod
-    def from_any(cls, value: Any) -> "SpawnEggPadSpec | None":
+    def from_any(cls, value: Any, *, where: str = "action") -> "SpawnEggPadSpec | None":
         if value is None or value is False:
             return None
         if value is True:
@@ -435,18 +437,18 @@ class SpawnEggPadSpec:
         if not isinstance(value, dict):
             raise TestEnvError(
                 "invalid_type",
-                "action.spawn_egg_pad 必须是 true / 方块引用 / {block,at}",
+                f"{where}.spawn_egg_pad 必须是 true / 方块引用 / {{block,at}}",
                 hint='例如 "stone"、104 或 {"block":"stone","at":[1,0,1]}',
             )
-        _check_keys(value, SPAWN_EGG_PAD_KEYS, "action.spawn_egg_pad")
+        _check_keys(value, SPAWN_EGG_PAD_KEYS, f"{where}.spawn_egg_pad")
         block = normalize_block_ref(value.get("block", "stone"))
         at = None
         if value.get("at") is not None:
-            at = _as_local_tuple(value["at"], where="action.spawn_egg_pad.at")
+            at = _as_local_tuple(value["at"], where=f"{where}.spawn_egg_pad.at")
             if at[1] != 0:
                 raise TestEnvError(
                     "invalid_param",
-                    f"action.spawn_egg_pad.at 必须在地板层 y=0，收到 {list(at)}",
+                    f"{where}.spawn_egg_pad.at 必须在地板层 y=0，收到 {list(at)}",
                     hint="at 是房间本地格坐标 [x,0,z]；省略时默认替换玩家站位脚下那格地板",
                 )
         return cls(block=block, at=at)
@@ -460,7 +462,13 @@ class SpawnEggPadSpec:
 
 @dataclass
 class EnvActionSpec:
-    type: str = "click"  # click | spawn_egg | none
+    """动作步骤声明。
+
+    旧版 ``action`` 是单个步骤；新版 ``actions`` 是按顺序执行的多步流水线。
+    步骤类型：click / ui_click / spawn_egg / use_item / wait / expect_log / shot / none。
+    """
+
+    type: str = "click"
     target: str | None = None
     button: str | None = None
     wait: float = 0.8
@@ -468,55 +476,93 @@ class EnvActionSpec:
     expect_log: list[str] = field(default_factory=list)
     shot: str | None = None
     spawn_egg_pad: SpawnEggPadSpec | None = None
+    item: Any = None
+    count: int = 1
+    confirm: bool = False
 
     @classmethod
-    def from_any(cls, value: Any) -> "EnvActionSpec | None":
+    def from_any(cls, value: Any, *, where: str = "action") -> "EnvActionSpec | None":
         if value is None:
             return None
         if not isinstance(value, dict):
-            raise TestEnvError("invalid_type", "action 必须是对象")
-        _check_keys(value, ACTION_KEYS, "action")
+            raise TestEnvError("invalid_type", f"{where} 必须是对象")
+        _check_keys(value, ACTION_KEYS, where)
         typ = value.get("type", "click")
-        if typ not in ("click", "spawn_egg", "none"):
-            raise TestEnvError("unsupported_action", f"action.type 暂不支持: {typ!r}", hint="v0 支持 click | spawn_egg | none")
+        if typ not in ACTION_TYPES:
+            raise TestEnvError(
+                "unsupported_action",
+                f"{where}.type 暂不支持: {typ!r}",
+                hint="支持: " + " | ".join(ACTION_TYPES),
+            )
         target = value.get("target")
-        if typ == "click" and (not isinstance(target, str) or not target.strip()):
-            raise TestEnvError("missing_field", "action.type=click 必须给 target（对象名）")
-        if target is not None and not isinstance(target, str):
-            raise TestEnvError("invalid_type", "action.target 必须是对象名字符串")
+        if target is not None:
+            if not isinstance(target, str) or not target.strip():
+                raise TestEnvError("invalid_param", f"{where}.target 必须是非空字符串")
+            target = target.strip()
+        if typ in ("click", "ui_click") and not target:
+            hint = "对象名（click）" if typ == "click" else "UI 选择器（name:xxx / text:xxx / cls:xxx / id:xxx / path:xxx，默认按节点名）"
+            raise TestEnvError("missing_field", f"{where}.type={typ} 必须给 target（{hint}）")
         button = value.get("button")
         if button is not None and button not in ("left", "right"):
-            raise TestEnvError("invalid_param", f"action.button 非法: {button!r}", hint="left | right")
-        wait = value.get("wait", 0.8)
+            raise TestEnvError("invalid_param", f"{where}.button 非法: {button!r}", hint="left | right")
+        default_wait = 0.5 if typ == "wait" else 0.8
+        wait = value.get("wait", default_wait)
         timeout = value.get("timeout", 8.0)
         if not _is_num(wait) or float(wait) < 0:
-            raise TestEnvError("invalid_param", "action.wait 必须是非负数字")
+            raise TestEnvError("invalid_param", f"{where}.wait 必须是非负数字")
         if not _is_num(timeout) or float(timeout) <= 0:
-            raise TestEnvError("invalid_param", "action.timeout 必须是正数")
+            raise TestEnvError("invalid_param", f"{where}.timeout 必须是正数")
         expect_log = value.get("expect_log", [])
         if isinstance(expect_log, str):
             expect_log = [expect_log]
-        if not isinstance(expect_log, list) or any(not isinstance(x, str) for x in expect_log):
-            raise TestEnvError("invalid_type", "action.expect_log 必须是字符串数组")
+        if not isinstance(expect_log, list) or any(not isinstance(x, str) or not x.strip() for x in expect_log):
+            raise TestEnvError("invalid_type", f"{where}.expect_log 必须是非空字符串数组")
+        if typ == "expect_log" and not expect_log:
+            raise TestEnvError("missing_field", f"{where}.type=expect_log 必须给 expect_log（字符串或字符串数组）")
         shot = value.get("shot")
-        if shot is not None and not isinstance(shot, str):
-            raise TestEnvError("invalid_type", "action.shot 必须是字符串标签")
-        pad = SpawnEggPadSpec.from_any(value.get("spawn_egg_pad"))
+        if shot is not None and (not isinstance(shot, str) or not shot.strip()):
+            raise TestEnvError("invalid_type", f"{where}.shot 必须是非空字符串标签")
+        if typ == "shot" and not shot:
+            raise TestEnvError("missing_field", f"{where}.type=shot 必须给 shot（截图标签）")
+        pad = SpawnEggPadSpec.from_any(value.get("spawn_egg_pad"), where=f"{where}.spawn_egg_pad")
         if pad is not None and typ != "spawn_egg":
             raise TestEnvError(
                 "invalid_param",
-                "action.spawn_egg_pad 只能用于 action.type=spawn_egg",
-                hint="把 action.type 设为 spawn_egg，或去掉 spawn_egg_pad",
+                f"{where}.spawn_egg_pad 只能用于 spawn_egg",
+                hint=f"把 {where}.type 设为 spawn_egg，或去掉 spawn_egg_pad",
             )
+        item = value.get("item")
+        if item is not None:
+            if isinstance(item, bool) or not isinstance(item, (int, str)):
+                raise TestEnvError("invalid_type", f"{where}.item 必须是物品 id 数字或名称字符串")
+            if isinstance(item, str):
+                item = item.strip()
+                if not item:
+                    raise TestEnvError("invalid_param", f"{where}.item 不能为空字符串")
+            if typ != "use_item":
+                raise TestEnvError("invalid_param", f"{where}.item 只能用于 use_item")
+        count = value.get("count", 1)
+        if not _is_int(count) or not (1 <= count <= 64):
+            raise TestEnvError("invalid_param", f"{where}.count 必须是 1..64 整数，收到 {count!r}")
+        if "count" in value and typ != "use_item":
+            raise TestEnvError("invalid_param", f"{where}.count 只能用于 use_item")
+        confirm = value.get("confirm", False)
+        if not isinstance(confirm, bool):
+            raise TestEnvError("invalid_type", f"{where}.confirm 必须是布尔值")
+        if confirm and typ != "ui_click":
+            raise TestEnvError("invalid_param", f"{where}.confirm 只能用于 ui_click")
         return cls(
             type=typ,
-            target=target.strip() if isinstance(target, str) else None,
+            target=target,
             button=button,
             wait=float(wait),
             timeout=float(timeout),
             expect_log=list(expect_log),
-            shot=shot,
+            shot=shot.strip() if isinstance(shot, str) else None,
             spawn_egg_pad=pad,
+            item=item,
+            count=int(count),
+            confirm=bool(confirm),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -531,6 +577,12 @@ class EnvActionSpec:
         }
         if self.spawn_egg_pad is not None:
             out["spawn_egg_pad"] = self.spawn_egg_pad.to_dict()
+        if self.item is not None:
+            out["item"] = self.item
+        if self.type == "use_item" or self.count != 1:
+            out["count"] = self.count
+        if self.confirm:
+            out["confirm"] = True
         return out
 
 
@@ -663,8 +715,16 @@ class EnvSpec:
     objects: list[ObjectSpec] = field(default_factory=list)
     entities: list[EntitySpec] = field(default_factory=list)
     action: EnvActionSpec | None = None
+    actions: list[EnvActionSpec] | None = None
     cleanup: str = "all"  # all | keep
     experimental: dict[str, Any] = field(default_factory=dict)
+
+    def effective_actions(self) -> list[EnvActionSpec]:
+        if self.actions is not None:
+            return list(self.actions)
+        if self.action is not None:
+            return [self.action]
+        return []
 
     @classmethod
     def from_dict(cls, data: Any) -> "EnvSpec":
@@ -723,7 +783,30 @@ class EnvSpec:
                 hint="生物名与对象名不要重名，避免引用歧义",
                 detail={"names": overlap_names},
             )
-        action = EnvActionSpec.from_any(data.get("action"))
+        raw_action = data.get("action")
+        raw_actions = data.get("actions")
+        action: EnvActionSpec | None = None
+        actions: list[EnvActionSpec] | None = None
+        if raw_action is not None and raw_actions is not None:
+            raise TestEnvError(
+                "conflict",
+                "action 与 actions 只能二选一",
+                hint="单步用 action；多步流水线用 actions:[{...},{...}]",
+            )
+        if raw_actions is not None:
+            if not isinstance(raw_actions, list):
+                raise TestEnvError("invalid_type", "actions 必须是数组")
+            if not (1 <= len(raw_actions) <= 64):
+                raise TestEnvError("invalid_param", f"actions 长度必须在 1..64，收到 {len(raw_actions)}")
+            actions = []
+            for i, item in enumerate(raw_actions):
+                if not isinstance(item, dict):
+                    raise TestEnvError("invalid_type", f"actions[{i}] 必须是对象")
+                step = EnvActionSpec.from_any(item, where=f"actions[{i}]")
+                assert step is not None
+                actions.append(step)
+        else:
+            action = EnvActionSpec.from_any(raw_action, where="action")
         cleanup = data.get("cleanup", "all")
         if cleanup not in ("all", "keep"):
             raise TestEnvError("invalid_param", f"cleanup 非法: {cleanup!r}", hint="all（默认结束时清空外包盒）| keep（保留并登记快照）")
@@ -750,6 +833,7 @@ class EnvSpec:
             objects=objects,
             entities=entities,
             action=action,
+            actions=actions,
             cleanup=cleanup,
             experimental=exp,
         )
@@ -771,6 +855,8 @@ class EnvSpec:
             "action": self.action.to_dict() if self.action else None,
             "cleanup": self.cleanup,
         }
+        if self.actions is not None:
+            out["actions"] = [a.to_dict() for a in self.actions]
         if self.experimental:
             out["experimental"] = dict(self.experimental)
         return out
@@ -792,16 +878,22 @@ class EnvSpec:
 
     def validate(self, resolver: BlockResolver | None = None) -> ValidationReport:
         rep = ValidationReport()
-        # 对象名 / 动作目标
+        # 对象名 / 动作目标（兼容单 action 与 actions 流水线）
         obj_names = {o.name: o for o in self.objects}
-        if self.action and self.action.type == "click":
-            if self.action.target not in obj_names:
-                rep.errors.append({
-                    "kind": "unknown_object",
-                    "field": "action.target",
-                    "message": f"action.target 指向不存在的对象: {self.action.target!r}",
-                    "hint": f"可用对象: {', '.join(sorted(obj_names)) or '(none)'}",
-                })
+        step_entries: list[tuple[str, EnvActionSpec]] = []
+        if self.actions is not None:
+            step_entries = [(f"actions[{i}]", a) for i, a in enumerate(self.actions)]
+        elif self.action is not None:
+            step_entries = [("action", self.action)]
+        for prefix, step in step_entries:
+            if step.type == "click":
+                if step.target not in obj_names:
+                    rep.errors.append({
+                        "kind": "unknown_object",
+                        "field": f"{prefix}.target",
+                        "message": f"{prefix}.target 指向不存在的对象: {step.target!r}",
+                        "hint": f"可用对象: {', '.join(sorted(obj_names)) or '(none)'}",
+                    })
         # 自定义站位点名不能覆盖内置锚点
         builtin = {"center", "corner:x0_z0", "corner:x0_zmax", "corner:xmax_z0", "corner:xmax_zmax"}
         for pn in self.player.points:
@@ -846,9 +938,10 @@ class EnvSpec:
                 rep.warnings.append(
                     f"生物 {ent.name} 未声明 at：默认优先用预设点 center；若被玩家/对象占用会自动选最近可用格并记录 at_source"
                 )
-        # 基岩不能放生物蛋；可用 action.spawn_egg_pad 只替换地板其中一格
-        floor_ref = self.materials.floor
-        if self.action and self.action.type == "spawn_egg":
+        # 基岩不能放生物蛋；可用 <step>.spawn_egg_pad 只替换地板其中一格
+        spawn_steps = [(prefix, step) for prefix, step in step_entries if step.type == "spawn_egg"]
+        if spawn_steps:
+            floor_ref = self.materials.floor
             is_bedrock = floor_ref == "bedrock"
             floor_def = None
             if resolver is not None:
@@ -862,46 +955,52 @@ class EnvSpec:
                         "message": exc.message,
                         "hint": exc.hint,
                     })
-            pad_spec = self.action.spawn_egg_pad
-            if pad_spec is not None:
-                pad_ref = pad_spec.block
-                pad_def = None
-                if pad_ref == "bedrock" or pad_ref == "air" or pad_ref == 0:
-                    rep.errors.append({
-                        "kind": "spawn_egg_pad_not_placeable",
-                        "field": "action.spawn_egg_pad",
-                        "message": f"生物蛋垫块材质 {pad_ref!r} 不能放置生物蛋",
-                        "hint": "换成 stone 或其它可放生物蛋的方块（基岩默认视为不可放生物蛋）",
-                    })
-                elif resolver is not None:
-                    try:
-                        pad_def = resolver.resolve(pad_ref)
-                    except TestEnvError as exc:
+            bedrock_without_pad = None
+            for prefix, action_spec in spawn_steps:
+                pad_spec = action_spec.spawn_egg_pad
+                if pad_spec is not None:
+                    pad_ref = pad_spec.block
+                    pad_def = None
+                    pad_field = f"{prefix}.spawn_egg_pad"
+                    if pad_ref == "bedrock" or pad_ref == "air" or pad_ref == 0:
                         rep.errors.append({
-                            "kind": exc.kind,
-                            "field": "action.spawn_egg_pad",
-                            "message": exc.message,
-                            "hint": exc.hint,
+                            "kind": "spawn_egg_pad_not_placeable",
+                            "field": pad_field,
+                            "message": f"生物蛋垫块材质 {pad_ref!r} 不能放置生物蛋",
+                            "hint": "换成 stone 或其它可放生物蛋的方块（基岩默认视为不可放生物蛋）",
                         })
-                    else:
-                        if pad_def.id == 0 or not pad_def.spawn_egg_placeable:
+                    elif resolver is not None:
+                        try:
+                            pad_def = resolver.resolve(pad_ref)
+                        except TestEnvError as exc:
                             rep.errors.append({
-                                "kind": "spawn_egg_pad_not_placeable",
-                                "field": "action.spawn_egg_pad",
-                                "message": f"生物蛋垫块材质 {pad_ref!r} (id={pad_def.id}) 不能放置生物蛋",
-                                "hint": "换成 stone 或其它可放生物蛋的方块（基岩默认视为不可放生物蛋）",
+                                "kind": exc.kind,
+                                "field": pad_field,
+                                "message": exc.message,
+                                "hint": exc.hint,
                             })
-                        elif self.protection.blast and not pad_def.blastproof:
-                            rep.warnings.append(
-                                f"spawn_egg_pad 材质 {pad_ref!r} 未在材质档案中标记为抗爆；"
-                                "如垫块也需抗爆，请改用同时满足抗爆且可放生物蛋的材质"
-                            )
-            elif is_bedrock:
+                        else:
+                            if pad_def.id == 0 or not pad_def.spawn_egg_placeable:
+                                rep.errors.append({
+                                    "kind": "spawn_egg_pad_not_placeable",
+                                    "field": pad_field,
+                                    "message": f"生物蛋垫块材质 {pad_ref!r} (id={pad_def.id}) 不能放置生物蛋",
+                                    "hint": "换成 stone 或其它可放生物蛋的方块（基岩默认视为不可放生物蛋）",
+                                })
+                            elif self.protection.blast and not pad_def.blastproof:
+                                rep.warnings.append(
+                                    f"{pad_field} 材质 {pad_ref!r} 未在材质档案中标记为抗爆；"
+                                    "如垫块也需抗爆，请改用同时满足抗爆且可放生物蛋的材质"
+                                )
+                elif is_bedrock and bedrock_without_pad is None:
+                    bedrock_without_pad = prefix
+            if bedrock_without_pad is not None:
                 rep.errors.append({
                     "kind": "bedrock_cannot_hold_spawn_egg",
                     "field": "materials.floor",
                     "message": "测试动作涉及放置生物蛋，但地板材质是基岩（基岩上默认不能放生物蛋）",
-                    "hint": "声明 action.spawn_egg_pad（如 \"stone\"）只把地板其中一格替换成可放生物蛋的方块，其余外壳仍保持基岩防爆；或把 materials.floor 改为 stone",
+                    "hint": f"声明 {bedrock_without_pad}.spawn_egg_pad（如 \"stone\"）只把地板其中一格替换成可放生物蛋的方块，"
+                            "其余外壳仍保持基岩防爆；或把 materials.floor 改为 stone",
                 })
         # 未实现字段提示
         feats = self.experimental_features()

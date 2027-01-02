@@ -1019,6 +1019,162 @@ class ActionExecutionTests(RuntimeTestBase):
         self.assertEqual(rec2["runtime"]["action_missing_objids"], [777])
 
 
+class ActionPipelineTests(RuntimeTestBase):
+    def _runtime_with(self, handler):
+        calls = []
+
+        async def executor(ctx):
+            calls.append(ctx)
+            return handler(ctx)
+
+        rt = EnvRuntime(
+            world=self.world, backend=self.backend, store=self.store,
+            world_id="w1", action_executor=executor,
+        )
+        return rt, calls
+
+    def test_actions_pipeline_runs_in_order_and_aggregates(self):
+        def handler(ctx):
+            act = ctx["action"]
+            typ = act["type"]
+            if typ == "click":
+                return {"ok": True, "clicked": True, "warnings": ["click warn"]}
+            if typ == "wait":
+                return {"ok": True, "waited": act["wait"]}
+            if typ == "spawn_egg":
+                return {"ok": True, "clicked": True, "spawned_objids": [101, 102]}
+            if typ == "shot":
+                return {"ok": True, "shot": {"path": "snap.png"}}
+            return {"ok": False}
+
+        rt, calls = self._runtime_with(handler)
+        spec = {
+            "name": "pipeOk", "inner": [4, 3, 4],
+            "objects": [{"name": "btn", "parts": [{"offset": [0, 1, 0], "block": "stone"}],
+                         "click_target": 0}],
+            "actions": [
+                {"type": "click", "target": "btn", "wait": 0.2},
+                {"type": "wait", "wait": 0.5},
+                {"type": "spawn_egg"},
+                {"type": "shot", "shot": "pipeline_after"},
+            ],
+        }
+        res = asyncio.run(rt.new(spec, origin=[10, 150, 20]))
+        act = res["action"]
+        self.assertTrue(act["ok"])
+        self.assertTrue(act["executed"])
+        self.assertEqual(act["type"], "pipeline")
+        self.assertTrue(act["pipeline"])
+        self.assertEqual(act["total_steps"], 4)
+        self.assertEqual(act["completed_steps"], 4)
+        self.assertEqual([s["type"] for s in act["steps"]], ["click", "wait", "spawn_egg", "shot"])
+        self.assertEqual([s["index"] for s in act["steps"]], [1, 2, 3, 4])
+        self.assertEqual(act["spawned_objids"], [101, 102])
+        self.assertEqual(act["warnings"], ["click warn"])
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(c["pipeline"] for c in calls))
+        self.assertEqual([c["action_index"] for c in calls], [1, 2, 3, 4])
+        self.assertTrue(all(c["action_total"] == 4 for c in calls))
+        self.assertEqual(calls[0]["action"]["click_world"], res["instance"]["objects"][0]["click_world"])
+        rec = self.store.get_instance("pipeOk@v1")
+        self.assertEqual(rec["state"], "active")
+        self.assertEqual(rec["runtime"]["action"]["type"], "pipeline")
+        self.assertEqual(rec["runtime"]["action_spawned_objids"], [101, 102])
+        end = asyncio.run(rt.end("pipeOk@v1"))
+        self.assertTrue(end["cleared"])
+        self.assertEqual(self.backend.despawned, [101, 102])
+
+    def test_actions_pipeline_stops_on_failure_and_keeps_active(self):
+        def handler(ctx):
+            typ = ctx["action"]["type"]
+            if typ == "click":
+                return {"ok": True, "clicked": True}
+            if typ == "wait":
+                return {
+                    "ok": False, "stage": "wait", "error_kind": "action_wait_failed",
+                    "error": "wait boom", "hint": "retry", "diagnostics": {"why": "fake"},
+                }
+            if typ == "shot":
+                return {"ok": True, "shot": {"path": "should_not_run.png"}}
+            return {"ok": True}
+
+        rt, calls = self._runtime_with(handler)
+        spec = {
+            "name": "pipeFail", "inner": [3, 3, 3],
+            "objects": [{"name": "btn", "parts": [{"offset": [0, 1, 0], "block": "stone"}],
+                         "click_target": 0}],
+            "actions": [
+                {"type": "click", "target": "btn"},
+                {"type": "wait", "wait": 0.1},
+                {"type": "shot", "shot": "never"},
+            ],
+        }
+        res = asyncio.run(rt.new(spec, origin=[10, 150, 20]))
+        act = res["action"]
+        self.assertTrue(act["executed"])
+        self.assertFalse(act["ok"])
+        self.assertTrue(act["pipeline"])
+        self.assertEqual(act["failed_step_index"], 2)
+        self.assertEqual(act["failed_step"]["type"], "wait")
+        self.assertEqual(act["failed_step"]["index"], 2)
+        self.assertEqual(act["stage"], "wait")
+        self.assertEqual(act["error_kind"], "action_wait_failed")
+        self.assertEqual(act["error"], "wait boom")
+        self.assertEqual(act["hint"], "retry")
+        self.assertEqual(act["diagnostics"], {"why": "fake"})
+        self.assertEqual(act["total_steps"], 3)
+        self.assertEqual(act["completed_steps"], 1)
+        self.assertEqual([s["type"] for s in act["steps"]], ["click", "wait"])
+        self.assertEqual(len(calls), 2)  # shot 不应被调用
+        rec = self.store.get_instance("pipeFail@v1")
+        self.assertEqual(rec["state"], "active")
+        self.assertFalse(rec["runtime"]["action"]["ok"])
+        self.assertEqual(rec["runtime"]["action"]["failed_step_index"], 2)
+
+        def handler2(ctx):
+            typ = ctx["action"]["type"]
+            if typ == "wait":
+                return {"ok": True, "waited": 0.1}
+            if typ == "shot":
+                return {"ok": True, "shot": {"path": "ok.png"}}
+            return {"ok": True, "clicked": True}
+
+        rt2, calls2 = self._runtime_with(handler2)
+        rt2.store = self.store
+        rerun = asyncio.run(rt2.run_action("pipeFail@v1"))
+        self.assertTrue(rerun["ok"])
+        self.assertEqual(len(calls2), 3)
+        self.assertTrue(rerun["action"]["ok"])
+        self.assertEqual(rerun["action"]["completed_steps"], 3)
+        rec2 = self.store.get_instance("pipeFail@v1")
+        self.assertEqual(rec2["state"], "active")
+        self.assertTrue(rec2["runtime"]["last_action"]["result"]["ok"])
+
+    def test_actions_pipeline_skips_none_without_calling_executor(self):
+        def handler(ctx):
+            return {"ok": True, "type": ctx["action"]["type"]}
+
+        rt, calls = self._runtime_with(handler)
+        spec = {
+            "name": "pipeNone", "inner": [3, 3, 3],
+            "objects": [{"name": "btn", "parts": [{"offset": [0, 1, 0], "block": "stone"}],
+                         "click_target": 0}],
+            "actions": [
+                {"type": "click", "target": "btn"},
+                {"type": "none"},
+                {"type": "wait", "wait": 0.1},
+            ],
+        }
+        res = asyncio.run(rt.new(spec, origin=[10, 150, 20]))
+        act = res["action"]
+        self.assertTrue(act["ok"])
+        self.assertEqual(act["total_steps"], 3)
+        self.assertEqual(act["completed_steps"], 2)
+        self.assertEqual([s["type"] for s in act["steps"]], ["click", "none", "wait"])
+        self.assertFalse(act["steps"][1]["executed"])
+        self.assertEqual([c["action_index"] for c in calls], [1, 3])
+
+
 class CliRuntimeTests(RuntimeTestBase):
     def setUp(self):
         super().setUp()
@@ -1117,6 +1273,53 @@ class CliRuntimeTests(RuntimeTestBase):
         self.assertEqual(out2["action"], "env.act")
         self.assertTrue(out2["data"]["action"]["ok"])
         self.assertEqual(len(calls), 2)
+
+
+    def test_cli_action_pipeline_failure_detail_and_act_rerun(self):
+        spec = {
+            "name": "cliPipe", "inner": [3, 3, 3],
+            "objects": [{"name": "btn", "parts": [{"offset": [0, 1, 0], "block": "stone"}],
+                         "click_target": 0}],
+            "actions": [
+                {"type": "click", "target": "btn"},
+                {"type": "expect_log", "expect_log": ["OPENED"]},
+            ],
+        }
+        self.spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+        calls = []
+
+        async def executor(ctx):
+            calls.append(ctx)
+            if ctx["action"]["type"] == "expect_log":
+                return {
+                    "ok": False, "stage": "expect-log", "error_kind": "action_expect_log",
+                    "error": "没找到 OPENED", "hint": "看日志",
+                }
+            return {"ok": True, "clicked": True}
+
+        rt = EnvRuntime(world=self.world, backend=self.backend, store=self.store,
+                        world_id="w1", action_executor=executor)
+        out = cmd_env(self._ns(env_cmd="new", origin=[10, 150, 20]), store=self.store, runtime=rt)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"]["kind"], "action_expect_log")
+        self.assertEqual(out["error"]["stage"], "action")
+        detail_action = out["error"]["detail"]["action"]
+        self.assertEqual(detail_action["failed_step_index"], 2)
+        self.assertEqual(detail_action["failed_step"]["type"], "expect_log")
+        self.assertEqual(detail_action["completed_steps"], 1)
+        self.assertEqual(self.store.get_instance("cliPipe@v1")["state"], "active")
+        calls.clear()
+
+        async def executor_ok(ctx):
+            calls.append(ctx)
+            return {"ok": True, "type": ctx["action"]["type"]}
+
+        rt.action_executor = executor_ok
+        out2 = cmd_env(self._ns(env_cmd="act", ref="cliPipe@v1"), store=self.store, runtime=rt)
+        self.assertTrue(out2["ok"], out2)
+        self.assertEqual(out2["action"], "env.act")
+        self.assertEqual(out2["data"]["action"]["total_steps"], 2)
+        self.assertEqual([c["action_index"] for c in calls], [1, 2])
 
 
 if __name__ == "__main__":

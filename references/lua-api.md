@@ -290,6 +290,7 @@ return Script
 
 > 补充（2027-01-02，v1.11.0）：`Area:GetAllCreaturesInAreaRange({x=..,y=..,z=..},{x=..,y=..,z=..})` 真机可用，返回该闭区间内生物 objid table（之前扫描归档未收录 `Area` 命名空间）；`World:DespawnActor(objid)` 可移除这些生物。`Area` 查询用于测试环境 `spawn_egg` 动作前后差集检测与清理登记。
 > 补充（2027-01-02，v1.11.1）：`Actor:IsExist(objid)` 可回读生物是否存活（用于 `env use` 判断是否需要补建声明生物）；`Area:GetAllCreaturesInAreaRange` + `World:DespawnActor` 同时用于 `env end`/`env delete` 清场前的外包盒生物全量清扫与复核（包含未登记的残留生物）。
+> 补充（2027-01-02，v1.12.0）：`Backpack:AddItem(u, itemid, count)` 可向玩家快捷栏发测试物品（真机 `Backpack:AddItem(u, 13400, 1)` 返回 `1`，快捷栏首格出现嘟嘟鸟蛋并手持），配合屏幕中心右键可触发使用道具，用于测试环境 `use_item` 动作；`ui_click` 走 `fgui act op=click` 的 `InputProcessor:simulateClick`（不需真实鼠标/捕获态）触发 UI 节点点击，真实 GButton 会优先于带聚合文本的父容器被选中。
 
 ## 9. 全量 UGC API 沙箱扫描
 

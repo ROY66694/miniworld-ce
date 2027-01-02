@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.11.1 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.12.0 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.11.1.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.12.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -70,6 +70,14 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 - **v1.1 P0-2**：`start.ps1` 发现 11460 被占时会打印占用者（pid / 进程名 / 路径）并比对是否属于本安装目录；若不是（旧版或别处的 mwrc）→ **默认自动结束它并用本目录的 mwrc 重启**（`-KeepForeign` 可禁用）。换安装目录/升级后旧 mwrc 残留占端口 → 注入后 `minigameapp` 闪退的坑由此避免。
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
+
+> **v1.12.0 新增（2027-01-02 测试环境动作层扩展：actions[] 多步流水线）**
+> - 环境声明支持 `actions: [...]`（1..64 步，与单步 `action` 互斥；旧 `action` 兼容保留）。步骤类型：`click` / `ui_click` / `spawn_egg` / `use_item` / `wait` / `expect_log` / `shot` / `none`；字段：`target`、`button`、`wait`、`timeout`、`expect_log`（字符串或字符串数组）、`shot`（截图标签）、`spawn_egg_pad`、`item`、`count`（1..64）、`confirm`。`click`/`ui_click` 必填 `target`，`expect_log` 步骤必填 `expect_log`，`shot` 步骤必填 `shot`；`item`/`count` 仅 `use_item`，`confirm` 仅 `ui_click`，`spawn_egg_pad` 仅 `spawn_egg`。
+> - 流水线语义：按顺序逐步执行，任一步失败立即停（后续步骤不执行），环境保持 active；返回 `steps` / `total_steps` / `completed_steps` / `failed_step_index` / `failed_step` / `pipeline`；CLI 失败信封 `error.kind` 取失败步 `error_kind`、`stage:"action"`，`error.detail.action` 含同样诊断；环境仍 active，可 `modgen env act [环境ID]` 重跑。单步/旧 `action` 保持旧结果形状；`type:"none"` 跳过执行器。每个 `spawn_egg` 步骤可独立解析 `spawn_egg_pad`，同一地板格不同材质报 `conflict`，相同材质共用。
+> - `ui_click`：`target` 选择器默认按节点名，支持 `name:` / `text:` / `cls:` / `id:` / `path:`（含 `/` 或 `path:` 走 fgui snapshot）；优先真实 GButton/可点击目标（避免选中带聚合文本的父容器），走 `fgui act op=click`（simulateClick，不占真实鼠标）；受保护节点需 `confirm:true`；失败 `action_ui_not_found` / `action_ui_click_failed` / `action_ui_confirm_required`。声明 `expect_log` 时点击前清调试日志缓冲。
+> - `use_item`：`item` 可给 itemdef 数字 id（如 13400 嘟嘟鸟蛋）或名称字符串，`count` 1..64；有 `item` 时先 UGC `Backpack:AddItem` 放入快捷栏，再在屏幕中心右键使用当前手持物（默认 right）；不校验手持/触发结果，建议配 `expect_log` 断言；声明 `expect_log` 时点击前清日志缓冲。
+> - `wait` 独立等待 `wait` 秒（默认 0.5）；`expect_log` 独立轮询当前调试日志缓冲（不预先清空，默认 timeout 8s）；`shot` 独立走 `mwctl snap`；`ui_click`/`use_item` 可内嵌 `wait`/`expect_log`/`shot`。
+> - 真机已验证（`modgen_test`）：`wait → shot → expect_log` 三步流水线；`use_item` 发蛋+右键生成 1 只生物并 `env end` 连同生物清理；`ui_click` 命中真实 GButton；失败流水线第 2 步失败即停、第 3 步未执行、保留 active、错误信封含 `failed_step_index=2`/`failed_step`。离线 `test_testenv*.py` 129 项、全量 **264 项通过**。
 
 > **v1.11.1 修复/增强（2027-01-02 测试环境生物生命周期收口）**
 > - `env use` 现在会同步声明生物（`entities`）：用 `Actor:IsExist` 回读 objid，缺失的按原数量/坐标补生成并更新 `runtime.entities`（返回 `entities.status=rebuilt|verified`）；动作层 `spawn_egg` 生成的生物存活则保留，丢失则 warning 并提示 `env act` 重跑（`runtime.action_missing_objids`）。
@@ -292,15 +300,16 @@ testenv [--size 5] [--alt 150] [--block auto|grass|brown|数字id] [--time H] [-
                                         --restore：按备份恢复 刷怪锁(若曾锁)/玩家坐标/时间/天气；--dry-run 只输出每条要发的聊天指令
 env validate|plan|new <spec.json | -> [--origin X Y Z] [--dry-run] [--bedrock-id N]
 env validate|plan|new --preset <预设名> [--overrides '<JSON>']     v1.10.0：积木式测试环境；--preset 为短命令
-env act [环境ID]                                                   v1.11.0：在 active 环境上重跑声明动作（click/spawn_egg）
+env act [环境ID]                                                   v1.12.0：在 active 环境上重跑声明动作流水线（actions[] / 旧 action）
 env end [环境ID] [--keep] | delete <环境ID> | use <环境ID> | list | show <环境ID>
 env save-preset <环境ID> <预设名> [--include a,b | --exclude a,b]
 env preset list | show <名> | save <名> <spec.json> [--include a,b | --exclude a,b] | delete <名> | instantiate <名> [--overrides '<JSON>']
                                         env 环境声明含 inner / enclosure / materials / protection / lighting / moblock / time / weather /
-                                        player / objects / entities / action / cleanup；new 保持 active，end 默认回原位+还原+清场，
+                                        player / objects / entities / action / actions / cleanup；new 保持 active，end 默认回原位+还原+清场，
                                         end --keep 存不可变快照，delete 强制清场删记录（含 kept）。new --preset 可直接套预设生成。
-                                        new 会自动执行声明的 action（click/spawn_egg + wait/expect_log/shot）；动作失败返回失败信封但环境保持 active，
-                                        可用 env act 重跑；spawn_egg 生成的新生物会登记进实例并在 end/delete 时自动清理。
+                                        v1.12.0：actions[] 多步流水线支持 click/ui_click/spawn_egg/use_item/wait/expect_log/shot/none；
+                                        任一步失败即停并保留 active，错误信封带 failed_step_index/failed_step/steps；单步/旧 action 兼容。
+                                        new 会自动执行声明的动作；可用 env act 重跑；spawn_egg 生成的新生物会登记进实例并在 end/delete 时自动清理。
                                         v1.11.1：env use 回读并补建缺失的 entities 生物（spawn_egg 生物存活保留，缺失提示 env act）；
                                         env end（非 keep）/delete 清场前先清外包盒全部生物（含未登记），残留则失败保留方块供重试。
 workbench list | show <preset> | up <preset> | run <preset> | down
