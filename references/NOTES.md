@@ -2293,7 +2293,7 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 
 ---
 
-## ㊵ 1.13.x UI 界面脚本数据绑定打通 + `ui_click` 回调端到端真机验收（2027-01-02）
+## ㊵ 1.14.0 UI 界面脚本数据绑定打通 + `ui_click` 回调端到端真机验收（2027-01-02）
 
 1. **背景**：v1.12.0 的 `ui_click` 只验证了点击真实 GButton，未验证「点击 → 界面 ScriptDev Lua 回调」；历史创建界面脚本只能点 UI 编辑器顶栏「脚本」按钮（P0 红线，会拉起 VisualCode 卡死 `minigameapp`）。MCP `create_component(component_scope="ui")` 建的 ScriptDev 不绑定 UI 工程，`--open-ui` 不 boot。
 2. **官方数据绑定路径（解密源码 + 运行时确认）**：
@@ -2321,5 +2321,6 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
    - 进入试玩后 `modgen state` 的 `isEditorMode` 变为 false；用 `ensure_editor(b)` 点 `m2_EditorBackBtn` 可返回编辑器（约 1 次 click）。
    - `modgen run --open-ui` 试玩时，之前绑定过且 `bound_to_scene=true` 的其它 UI 脚本也可能同时 OnStart（验收 A 的旧工程脚本与验收 B 新脚本同秒打印 ONSTART），不影响断言，但用 `--expect_log` 时要用脚本独有标记。
    - 验收后临时 UI 工程已删，但 UI 脚本资源条目需另行 `modgen delete --uiid <scriptId>`；`ui delete` 不会自动删 ScriptDev 组件。
-7. **未验证/下一步**：`use_item` 对墙无消耗/无生成但返回 ok=true 的行为仍按既有口径不校验；experimental 字段、长时/性能测试、ui_click `confirm:true` 受保护节点场景未在本轮复测。
+7. **版本与交付**：版本升 **1.14.0**（`installer\build.ps1`/`installer\mwce.iss`/`tools\runlog.py`/`tools\vdesk_viewer.ps1`/`modgen\testmod.lua`/`modgen\test_params.lua`/`SKILL.md`/`README.md` 同步，测试断言改 1.14.0）；重建安装包 `dist\MWCE-Setup-1.14.0.exe`：3,428,268 字节（约 3.27 MB），SHA256 `66A3B6C7791730964E0600AD640BF66C67889570034D1276ED78DE81202F99B2`，ProductVersion/FileVersion=1.14.0。
+8. **未验证/下一步**：`use_item` 对墙无消耗/无生成但返回 ok=true 的行为仍按既有口径不校验；experimental 字段、长时/性能测试、ui_click `confirm:true` 受保护节点场景未在本轮复测。
 

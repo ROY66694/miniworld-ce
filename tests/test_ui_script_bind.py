@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """UI 界面脚本数据绑定命令行单测（离线，不连游戏）。
 
-覆盖 v1.13.x 新增：
+覆盖 v1.14.0 新增：
 - UIObjectMgr 场景树节点实际绑定的 ScriptDev 读取（_parse_ui_bound_map / _find_ui_script_component）
 - `ui-script create` / `ui-script bind` 的解析、幂等复用与静态检查拦截
 - `ui list` 展示实际绑定关系

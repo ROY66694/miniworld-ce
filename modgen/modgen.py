@@ -4952,7 +4952,7 @@ local ok, err = pcall(function() mgr:SaveCurMap() end)
 return "OK\t" .. tostring(ok) .. "\t" .. tostring(err)
 """
 
-# v1.13.x：UI 工程 → 界面 ScriptDev 的官方数据绑定（不点 UI 编辑器顶栏「脚本」按钮）
+# v1.14.0：UI 工程 → 界面 ScriptDev 的官方数据绑定（不点 UI 编辑器顶栏「脚本」按钮）
 # 绑定关系存在 UIObjectMgr._uiProjects[uiid] 这个场景树节点上：CreateComponent(scriptId) 后
 # OnSaveEditData(uiid) + pUIProject:Save() 落盘；试玩打开该 UI 时会自动启动组件、派发 UIButtonClick。
 UI_SCRIPT_BOUND_MAP_LUA = r"""

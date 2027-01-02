@@ -1,4 +1,4 @@
--- modgen/testmod.lua — MWCE 1.13.0 「mwtest」测试模组（调试控制台）
+-- modgen/testmod.lua — MWCE 1.14.0 「mwtest」测试模组（调试控制台）
 -- 作用：在试玩态给 AI/工具一条「聊天框 → 测试模组 → 调试日志」的双向通道，
 --       并提供常用测试环境命令（时间/天气/刷怪锁/空降平台/放方块/填方块/查询/参数覆盖/状态回读）。
 --
@@ -328,7 +328,7 @@ function Script:OnStart()
   local g = World:GetBiomeGroup(math.floor(x), math.floor(z))
   logline("[MWTEST] BOOT uin=" .. tostring(u) .. " pos=" .. tostring(x) .. "," .. tostring(y) .. "," .. tostring(z)
     .. " hours=" .. tostring(World:GetHours()) .. " daytime=" .. tostring(World:IsDaytime())
-    .. " biomegroup=" .. tostring(g) .. " version=1.13.0")
+    .. " biomegroup=" .. tostring(g) .. " version=1.14.0")
   local evs = {
     "PlayerClickBlock", "PlayerUseItem", "BlockPlaceBy",
     "UIButtonClick", "UIButtonTouchBegin", "UIButtonTouchEnd", "UIBtnClick", "UIButtonLongPress", "UIGridClick",
