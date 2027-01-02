@@ -420,7 +420,7 @@ def plan_env(
         raise TestEnvError(
             "unsupported_feature",
             f"v0 规划器尚未实现这些 experimental 字段: {', '.join(blocking)}",
-            hint="去掉这些字段；光照 fixed/auto、时间/天气/刷怪锁会进入 state_plan 待运行时处理",
+            hint="去掉这些字段；光照 fixed/auto、时间/天气/刷怪锁会进入 state_plan 由运行时执行",
             detail={"features": blocking},
         )
 
@@ -673,14 +673,34 @@ def plan_env(
         clear_ops.append(BlockOp("clear", "clear", local, _world_tuple(frame, local), air_def()))
 
     # 12) 状态计划（运行时动作再执行；光照/时间/天气/刷怪锁）
+    light_mode = spec.lighting.mode
+    light_level = spec.lighting.level
+    if light_mode == "off":
+        light_target = None
+        light_plan: dict[str, Any] = {
+            "mode": light_mode,
+            "level": light_level,
+            "status": "noop",
+            "target_level": None,
+            "note": "故意制造黑暗环境；不补光",
+        }
+    else:
+        light_target = int(light_level) if light_level is not None else (12 if light_mode == "auto" else None)
+        ox, oy, oz = int(frame.origin.x), int(frame.origin.y), int(frame.origin.z)
+        light_plan = {
+            "mode": light_mode,
+            "level": light_level,
+            "status": "planned",
+            "target_level": light_target,
+            "room_world": {
+                "min": [ox, oy + 1, oz],
+                "max": [ox + frame.inner.x - 1, oy + frame.inner.y, oz + frame.inner.z - 1],
+            },
+            "note": "房间实际亮度：World:GetLightByPos / SetLightByPos 已真机验证（0..15，点光源按距离衰减）；运行时逐格补光并延迟回读",
+        }
     state_plan: dict[str, Any] = {
         "moblock": {"enabled": bool(spec.moblock), "status": "planned", "note": "默认开启锁刷怪；测刷怪时显式 false"},
-        "lighting": {
-            "mode": spec.lighting.mode,
-            "level": spec.lighting.level,
-            "status": "noop" if spec.lighting.mode == "off" else "experimental",
-            "note": "房间实际亮度；依赖真机验证 World:SetLightByPos 或发光方块",
-        },
+        "lighting": light_plan,
         "time": {
             "hour": spec.time.hour,
             "freeze": spec.time.freeze,

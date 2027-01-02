@@ -59,7 +59,7 @@ class TestEnvCliTests(unittest.TestCase):
         self.assertEqual(out["action"], "env.validate")
         self.assertIsNone(out["error"])
         self.assertTrue(out["data"]["valid"])
-        self.assertTrue(out["data"]["report"]["warnings"])
+        self.assertEqual(out["data"]["report"]["warnings"], [])
         self.assertEqual(out["data"]["normalized"]["inner"], {"x": 3, "y": 3, "z": 3})
         # 非法 JSON 文件
         bad = self.root / "bad.json"

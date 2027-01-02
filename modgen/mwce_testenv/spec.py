@@ -205,8 +205,8 @@ class LightingSpec:
 
     @property
     def experimental(self) -> bool:
-        # 房间实际亮度需要 World:SetLightByPos 或发光方块；尚未真机验证，先标 experimental
-        return self.mode in ("fixed", "auto")
+        # World:GetLightByPos / SetLightByPos 已真机验证（点光源 0..15，按距离衰减）
+        return False
 
 
 @dataclass
@@ -606,8 +606,6 @@ class EnvSpec:
         if self.player.experimental:
             for k in sorted(self.player.experimental):
                 feats.append(f"player.{k}")
-        if self.lighting.mode in ("fixed", "auto"):
-            feats.append(f"lighting.{self.lighting.mode}")
         for o in self.objects:
             for k in sorted(o.experimental):
                 feats.append(f"object:{o.name}.{k}")
@@ -668,10 +666,6 @@ class EnvSpec:
             rep.warnings.append(f"声明了 experimental 字段但 v0 尚未实现: {', '.join(sorted(self.experimental))}")
         if self.player.experimental:
             rep.warnings.append(f"声明了 player experimental 字段但 v0 尚未实现: {', '.join(sorted(self.player.experimental))}")
-        if self.lighting.mode == "fixed":
-            rep.warnings.append("lighting.mode=fixed 依赖房间光照写入（World:SetLightByPos / 发光方块），真机 API 尚未验证")
-        elif self.lighting.mode == "auto":
-            rep.warnings.append("lighting.mode=auto 的自动补光策略尚未真机验证；默认 moblock=true 会先兜底锁刷怪")
         for o in self.objects:
             if o.experimental:
                 rep.warnings.append(f"对象 {o.name} 声明了 experimental 字段: {', '.join(sorted(o.experimental))}")

@@ -48,8 +48,8 @@ class SpecParsingTests(unittest.TestCase):
         self.assertEqual(spec.objects, [])
         rep = spec.validate()
         self.assertTrue(rep.ok)
-        self.assertTrue(rep.warnings)  # lighting.auto 未真机验证
-        self.assertIn("lighting.auto", rep.experimental)
+        self.assertFalse(rep.warnings)
+        self.assertNotIn("lighting.auto", rep.experimental)
 
     def test_inner_validation(self):
         with self.assertRaises(TestEnvError) as cm:
@@ -288,7 +288,9 @@ class PlannerBasicTests(unittest.TestCase):
         self.assertEqual(plan.stations_world["corner:xmax_zmax"], [12, 151, 22])
         # 状态计划
         self.assertTrue(plan.state_plan["moblock"]["enabled"])
-        self.assertEqual(plan.state_plan["lighting"]["status"], "experimental")
+        self.assertEqual(plan.state_plan["lighting"]["status"], "planned")
+        self.assertEqual(plan.state_plan["lighting"]["target_level"], 12)
+        self.assertEqual(plan.state_plan["lighting"]["room_world"], {"min": [10, 151, 20], "max": [12, 153, 22]})
         self.assertEqual(plan.state_plan["time"]["status"], "keep")
         self.assertEqual(plan.state_plan["weather"]["status"], "keep")
         d = plan.to_dict()

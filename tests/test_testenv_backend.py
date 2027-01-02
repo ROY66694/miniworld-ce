@@ -132,6 +132,12 @@ class BaselineStateTests(unittest.TestCase):
             return "OK|g=3|old=2|ok=true|now=3"
         if name.endswith("lock_mobs"):
             return "OK|ok=true|groups=2|zeroed=5"
+        if name.endswith("apply_lighting_1") or name.endswith("apply_lighting_2"):
+            return "OK|set=27|already=0|failed=0|total=27"
+        if name.endswith("verify_lighting_1") or name.endswith("verify_lighting_2"):
+            return "OK|n=27|min=12|max=12"
+        if name.endswith("restore_lighting"):
+            return "OK|restored=0|failed=0|none=true"
         if name.endswith("restore_time"):
             return "OK"
         if name.endswith("restore_weather"):
@@ -177,7 +183,7 @@ class BaselineStateTests(unittest.TestCase):
         # 玩家位置失败 + 时间/天气/刷怪读取失败都有 warning
         self.assertGreaterEqual(len(baseline["warnings"]), 4)
 
-    def test_apply_state_applies_and_marks_experimental_lighting(self):
+    def test_apply_state_applies_lighting_and_verifies(self):
         be, session = _backend(self._responder)
         spec = EnvSpec.from_dict({
             "name": "envA", "inner": [3, 3, 3],
@@ -186,8 +192,9 @@ class BaselineStateTests(unittest.TestCase):
             "moblock": True,
             "lighting": {"mode": "auto"},
         })
-        res = asyncio.run(be.apply_state({}, spec))
-        self.assertEqual(res["status"], "partial")
+        state_plan = {"lighting": {"room_world": {"min": [10, 151, 20], "max": [12, 153, 22]}}}
+        res = asyncio.run(be.apply_state(state_plan, spec))
+        self.assertEqual(res["status"], "applied")
         items = res["items"]
         self.assertEqual(items["time.hour"]["status"], "applied")
         self.assertEqual(items["time.hour"]["now"], 12)
@@ -197,16 +204,35 @@ class BaselineStateTests(unittest.TestCase):
         self.assertEqual(items["weather"]["now"], 3)
         self.assertEqual(items["moblock"]["status"], "applied")
         self.assertEqual(items["moblock"]["zeroed"], 5)
-        self.assertEqual(items["lighting"]["status"], "experimental_not_applied")
+        self.assertEqual(items["lighting"]["status"], "applied")
+        self.assertEqual(items["lighting"]["target_level"], 12)
+        self.assertEqual(items["lighting"]["cells"], 27)
+        self.assertEqual(items["lighting"]["readback"]["min"], 12)
+        self.assertEqual(items["lighting"]["readback"]["verified"], True)
         self.assertTrue(any("SetTimeVanishingSpeed(0)" in w for w in res["warnings"]))
-        self.assertTrue(any("光照" in w for w in res["warnings"]))
+        self.assertFalse(any("光照" in w for w in res["warnings"]))
         names = [c[0] for c in session.lua.calls]
         self.assertEqual(names, [
             "mwce_env_set_time", "mwce_env_freeze_time", "mwce_env_set_weather", "mwce_env_lock_mobs",
+            "mwce_env_apply_lighting_1", "mwce_env_verify_lighting_1",
         ])
         lock_code = dict(session.lua.calls)["mwce_env_lock_mobs"]
         self.assertIn("it.weight = 0", lock_code)
         self.assertIn("SetWorldCreateMobRule(cur)", lock_code)
+        light_code = dict(session.lua.calls)["mwce_env_apply_lighting_1"]
+        self.assertIn("_G.__MWCE_ENV_LIGHT_BACKUP", light_code)
+        self.assertIn("SetLightByPos(x,y,z,12)", light_code)
+        light_verify = dict(session.lua.calls)["mwce_env_verify_lighting_1"]
+        self.assertIn("GetLightByPos(x,y,z)", light_verify)
+
+    def test_apply_state_lighting_missing_room_world(self):
+        be, _ = _backend(self._responder)
+        spec = EnvSpec.from_dict({"name": "envL", "inner": [3, 3, 3], "moblock": False, "lighting": {"mode": "auto"}})
+        res = asyncio.run(be.apply_state({}, spec))
+        self.assertEqual(res["items"]["lighting"]["status"], "failed")
+        self.assertEqual(res["items"]["lighting"]["reason"], "missing_room_world")
+        self.assertEqual(res["status"], "not_applied")
+        self.assertTrue(any("房间光照未应用" in w for w in res["warnings"]))
 
     def test_apply_state_noop_cases_and_moblock_no_backup(self):
         be, session = _backend(lambda name, code: "ERR:no_backup" if name.endswith("lock_mobs") else "OK")
@@ -248,10 +274,11 @@ class BaselineStateTests(unittest.TestCase):
         self.assertEqual(res["items"]["weather"]["status"], "applied")
         self.assertEqual(res["items"]["moblock"]["status"], "applied")
         self.assertEqual(res["items"]["time.freeze"]["status"], "applied_best_effort")
+        self.assertEqual(res["items"]["lighting"]["status"], "skipped")
         names = [c[0] for c in session.lua.calls]
         self.assertEqual(names, [
             "mwce_env_restore_time", "mwce_env_restore_weather",
-            "mwce_env_restore_mobs", "mwce_env_restore_time_speed",
+            "mwce_env_restore_mobs", "mwce_env_restore_time_speed", "mwce_env_restore_lighting",
         ])
         self.assertTrue(any("默认值未验证" in w for w in res["warnings"]))
 

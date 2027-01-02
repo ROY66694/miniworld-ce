@@ -4,12 +4,13 @@ v0 后端只承诺已经真机验证过的能力：
 - 方块读写走 base WorldChannel（LuaWorldChannel 的 setBlockAll + 回读）；
 - 玩家位置读取与传送走 UGC `Player:GetHostUin` / `Actor:GetPosition` / `Actor:SetPosition`；
 - 时间 `World:GetHours/SetHours`、天气 `GetBiomeGroup/GetGroupWeather/SetGroupWeather`、
-  刷怪锁 `GetWorldCreateMobRule/SetWorldCreateMobRule`（备份表暂存在同会话 Lua `_G`）。
-未验证或需鼠标闭环的项（房间光照、yaw/pitch/look_at）不会伪造成功，会在返回值里明确标
-`experimental_not_applied` / `pending_real_game` 并带 warning。
+  刷怪锁 `GetWorldCreateMobRule/SetWorldCreateMobRule`、房间光照 `GetLightByPos/SetLightByPos`
+  （光照备份与刷怪/时间备份同样暂存在同会话 Lua `_G`，结束/删除时还原）；
+仍需鼠标闭环的项（yaw/pitch/look_at）不会伪造成功，会在返回值里明确标 `pending_real_game` 并带 warning。
 """
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from typing import Any
@@ -411,17 +412,134 @@ class GameSessionBackend:
         else:
             items["moblock"] = {"status": "noop", "enabled": False, "note": "moblock=false 不主动锁刷怪"}
 
-        # 房间光照：真机未验证，不静默假装生效
+        # 房间光照：World:GetLightByPos / SetLightByPos 已真机验证（0..15 点光源，按距离衰减）
         lighting = getattr(spec, "lighting", None)
         lmode = getattr(lighting, "mode", "auto") if lighting is not None else "auto"
         llevel = getattr(lighting, "level", None) if lighting is not None else None
         if lmode == "off":
             items["lighting"] = {"status": "noop", "mode": "off", "note": "故意制造黑暗环境；不补光"}
         else:
-            problem = True
-            items["lighting"] = {"status": "experimental_not_applied", "mode": lmode, "level": llevel,
-                                 "note": "World:SetLightByPos 数值范围/刷怪影响未真机验证，v0 未写入房间亮度"}
-            warnings.append(f"lighting.mode={lmode} 未应用：房间光照接口尚未真机验证；默认 moblock=true 仅先兜底锁刷怪")
+            lplan = state_plan.get("lighting") if isinstance(state_plan, dict) else None
+            room = lplan.get("room_world") if isinstance(lplan, dict) else None
+            room_min = room.get("min") if isinstance(room, dict) else None
+            room_max = room.get("max") if isinstance(room, dict) else None
+            target = int(llevel) if llevel is not None else (12 if lmode == "auto" else None)
+            if (
+                target is None
+                or not isinstance(room_min, (list, tuple)) or len(room_min) < 3
+                or not isinstance(room_max, (list, tuple)) or len(room_max) < 3
+            ):
+                problem = True
+                items["lighting"] = {
+                    "status": "failed", "mode": lmode, "level": llevel, "reason": "missing_room_world",
+                    "note": "state_plan.lighting.room_world 缺失，无法定位房间内部",
+                }
+                warnings.append("房间光照未应用：state_plan 缺少房间内部坐标")
+            else:
+                try:
+                    x0, y0, z0 = (int(room_min[0]), int(room_min[1]), int(room_min[2]))
+                    x1, y1, z1 = (int(room_max[0]), int(room_max[1]), int(room_max[2]))
+                    target = max(0, min(15, int(target)))
+                    fixed = lmode == "fixed"
+                    apply_code = (
+                        "local w = World\n"
+                        "if not w then return 'ERR:no_world' end\n"
+                        "local bak = _G.__MWCE_ENV_LIGHT_BACKUP\n"
+                        "if type(bak) ~= 'table' then bak = {}; _G.__MWCE_ENV_LIGHT_BACKUP = bak end\n"
+                        "local function ck(x,y,z) return tostring(x)..','..tostring(y)..','..tostring(z) end\n"
+                        "local setn, already, failed = 0, 0, 0\n"
+                        f"for y={y0},{y1} do for z={z0},{z1} do for x={x0},{x1} do\n"
+                        "  local okG, cur = pcall(function() return w:GetLightByPos(x,y,z) end)\n"
+                        "  local curN = (okG and type(cur) == 'number') and cur or -1\n"
+                        f"  local need = ({'true' if fixed else 'false'}) or (not okG) or (curN < {target})\n"
+                        "  if need then\n"
+                        "    local k = ck(x,y,z)\n"
+                        "    if bak[k] == nil then bak[k] = {x, y, z, curN >= 0 and curN or 0} end\n"
+                        f"    local okS, r = pcall(function() return w:SetLightByPos(x,y,z,{target}) end)\n"
+                        "    if okS and r ~= false then setn = setn + 1 else failed = failed + 1 end\n"
+                        "  else\n"
+                        "    already = already + 1\n"
+                        "  end\n"
+                        "end end end\n"
+                        "return 'OK|set='..setn..'|already='..already..'|failed='..failed..'|total='..(setn+already+failed)\n"
+                    )
+                    verify_code = (
+                        "local w = World\n"
+                        "if not w then return 'ERR:no_world' end\n"
+                        "local n, minv, maxv = 0, nil, nil\n"
+                        f"for y={y0},{y1} do for z={z0},{z1} do for x={x0},{x1} do\n"
+                        "  local ok, cur = pcall(function() return w:GetLightByPos(x,y,z) end)\n"
+                        "  if ok and type(cur) == 'number' then\n"
+                        "    n = n + 1\n"
+                        "    if minv == nil or cur < minv then minv = cur end\n"
+                        "    if maxv == nil or cur > maxv then maxv = cur end\n"
+                        "  end\n"
+                        "end end end\n"
+                        "return 'OK|n='..n..'|min='..tostring(minv)..'|max='..tostring(maxv)\n"
+                    )
+                    setn = already = failed = 0
+                    total = 0
+                    verified = False
+                    minv = maxv = None
+                    n_read = 0
+                    attempts = 0
+                    last_err = ""
+                    for attempt in range(2):
+                        attempts = attempt + 1
+                        text = await self._ugc(apply_code, f"apply_lighting_{attempt + 1}")
+                        if not text.startswith("OK|"):
+                            last_err = f"apply_lighting 返回异常: {text[:160]}"
+                            failed = max(failed, 1)
+                            break
+                        kv = _parse_kv(text[3:])
+                        setn = int(_to_num(kv.get("set")) or 0)
+                        already = int(_to_num(kv.get("already")) or 0)
+                        failed = int(_to_num(kv.get("failed")) or 0)
+                        total = int(_to_num(kv.get("total")) or (setn + already + failed))
+                        if failed > 0:
+                            last_err = f"有 {failed} 格 SetLightByPos 失败"
+                            break
+                        await asyncio.sleep(0.8)
+                        vtext = await self._ugc(verify_code, f"verify_lighting_{attempt + 1}")
+                        if not vtext.startswith("OK|"):
+                            last_err = f"verify_lighting 返回异常: {vtext[:160]}"
+                            continue
+                        vkv = _parse_kv(vtext[3:])
+                        n_read = int(_to_num(vkv.get("n")) or 0)
+                        minv = _to_num(vkv.get("min"))
+                        maxv = _to_num(vkv.get("max"))
+                        if n_read <= 0 or minv is None or maxv is None:
+                            last_err = f"回读光照无有效数据（n={n_read}）"
+                            continue
+                        if target == 0:
+                            verified = maxv <= 0
+                        else:
+                            verified = minv >= target
+                        if verified:
+                            break
+                        last_err = f"回读亮度未达标（min={minv}, max={maxv}, target={target}）"
+                    if failed == 0 and verified:
+                        items["lighting"] = {
+                            "status": "applied", "mode": lmode, "level": llevel, "target_level": target,
+                            "cells": total, "set": setn, "already": already, "failed": failed,
+                            "attempts": attempts,
+                            "readback": {"n": n_read, "min": minv, "max": maxv, "verified": True},
+                        }
+                        applied_any = True
+                    else:
+                        problem = True
+                        items["lighting"] = {
+                            "status": "failed", "mode": lmode, "level": llevel, "target_level": target,
+                            "cells": total, "set": setn, "already": already, "failed": failed,
+                            "attempts": attempts,
+                            "readback": {"n": n_read, "min": minv, "max": maxv, "verified": False},
+                            "detail": last_err[:200],
+                        }
+                        warnings.append(f"房间光照未达标: {last_err or '未知错误'}")
+                except TestEnvError as exc:
+                    problem = True
+                    warnings.append(exc.message)
+                    items["lighting"] = {"status": "failed", "mode": lmode, "detail": exc.message}
 
         if not items:
             status = "noop"
@@ -557,6 +675,45 @@ class GameSessionBackend:
                 warnings.append(exc.message)
         else:
             items["time.freeze"] = {"status": "skipped", "note": "本次未冻结时间"}
+
+        # 房间光照备份还原
+        code = (
+            "local w = World\n"
+            "if not w then return 'ERR:no_world' end\n"
+            "local bak = _G.__MWCE_ENV_LIGHT_BACKUP\n"
+            "if type(bak) ~= 'table' then return 'OK|restored=0|failed=0|none=true' end\n"
+            "local restored, failed = 0, 0\n"
+            "for _, info in pairs(bak) do\n"
+            "  local ok, r = pcall(function() return w:SetLightByPos(info[1], info[2], info[3], info[4]) end)\n"
+            "  if ok and r ~= false then restored = restored + 1 else failed = failed + 1 end\n"
+            "end\n"
+            "_G.__MWCE_ENV_LIGHT_BACKUP = nil\n"
+            "return 'OK|restored='..restored..'|failed='..failed..'|none=false'\n"
+        )
+        try:
+            text = await self._ugc(code, "restore_lighting")
+            if text.startswith("OK|"):
+                kv = _parse_kv(text[3:])
+                restored = int(_to_num(kv.get("restored")) or 0)
+                failed = int(_to_num(kv.get("failed")) or 0)
+                none = str(kv.get("none")).strip().lower() == "true"
+                if none:
+                    items["lighting"] = {"status": "skipped", "restored": 0, "note": "没有需要还原的房间光照备份"}
+                elif failed > 0:
+                    problem = True
+                    items["lighting"] = {"status": "failed", "restored": restored, "failed": failed}
+                    warnings.append(f"还原房间光照有 {failed} 格失败")
+                else:
+                    items["lighting"] = {"status": "applied", "restored": restored}
+                    applied_any = True
+            else:
+                problem = True
+                items["lighting"] = {"status": "failed", "detail": text[:200]}
+                warnings.append(f"还原房间光照失败: {text[:160]}")
+        except TestEnvError as exc:
+            problem = True
+            items["lighting"] = {"status": "failed", "detail": exc.message}
+            warnings.append(exc.message)
 
         status = "applied" if applied_any and not problem else ("partial" if applied_any else "noop")
         if problem and not applied_any:
