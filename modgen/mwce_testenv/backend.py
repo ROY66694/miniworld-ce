@@ -280,6 +280,93 @@ class GameSessionBackend:
                 failed += 1
         return {"ok": failed == 0, "items": items, "warnings": [f"{failed} 个生物未能确认移除"] if failed else []}
 
+    async def list_creatures_in_area(self, outer_world: Any) -> dict[str, Any]:
+        """查询环境外包盒范围内的全部生物 objid（Area:GetAllCreaturesInAreaRange）。"""
+        box = outer_world or {}
+        mn = box.get("min") if isinstance(box, dict) else None
+        mx = box.get("max") if isinstance(box, dict) else None
+        if not (
+            isinstance(mn, (list, tuple)) and len(mn) == 3
+            and isinstance(mx, (list, tuple)) and len(mx) == 3
+        ):
+            raise TestEnvError("invalid_param", f"外包盒范围非法: {outer_world!r}")
+        code = (
+            "local ok, ids = pcall(function() return Area:GetAllCreaturesInAreaRange("
+            + f"{{x={int(mn[0])},y={int(mn[1])},z={int(mn[2])}}},"
+            + f"{{x={int(mx[0])},y={int(mx[1])},z={int(mx[2])}}}" + ") end)\n"
+            "if not ok then return 'ERR:area_query_failed:' .. tostring(ids) end\n"
+            "local out = {}\n"
+            "for _, id in ipairs(ids or {}) do table.insert(out, tostring(id)) end\n"
+            "return 'OK|' .. table.concat(out, ',')\n"
+        )
+        text = await self._ugc(code, "list_creatures_in_area")
+        if not text.startswith("OK|"):
+            raise TestEnvError(
+                "area_creature_query_failed",
+                f"查询环境外包盒生物失败: {text[:240] or '空返回'}",
+                hint="确认游戏处于试玩态且 UGC Area 接口可用；不会因此跳过已登记生物清理",
+                detail={"outer_world": box, "detail": text[:240]},
+            )
+        body = text[3:].strip()
+        objids: list[int] = []
+        for part in body.split(",") if body else []:
+            part = part.strip()
+            n = _to_num(part)
+            if n is None:
+                continue
+            oid = int(n)
+            if oid not in objids:
+                objids.append(oid)
+        return {"ok": True, "objids": objids, "raw": text[:300]}
+
+    async def creature_status(self, objids: list[Any]) -> dict[str, Any]:
+        """回读指定 objid 是否仍存在（Actor:IsExist），供 env use 判断是否需要补生成。"""
+        ids: list[int] = []
+        for x in objids or []:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in ids:
+                ids.append(n)
+        if not ids:
+            return {"ok": True, "items": [], "alive_ids": [], "absent_ids": [], "warnings": []}
+        id_list = ",".join(str(i) for i in ids)
+        code = (
+            f"local ids = {{{id_list}}}\n"
+            "local parts = {}\n"
+            "for _, id in ipairs(ids) do\n"
+            "  local oka, ex = pcall(function() return Actor:IsExist(id) end)\n"
+            "  local alive = (oka and ex == true)\n"
+            "  parts[#parts+1] = tostring(id)..':'..(alive and 'alive' or 'absent')\n"
+            "end\n"
+            "return 'OK|' .. table.concat(parts, '|')\n"
+        )
+        text = await self._ugc(code, "creature_status")
+        if not text.startswith("OK|"):
+            raise TestEnvError(
+                "creature_status_failed",
+                f"查询生物存活状态失败: {text[:240] or '空返回'}",
+                hint="确认游戏仍在线；可稍后重试 env use",
+                detail={"objids": ids, "detail": text[:240]},
+            )
+        items: list[dict[str, Any]] = []
+        alive_ids: list[int] = []
+        absent_ids: list[int] = []
+        body = text[3:].strip()
+        for part in body.split("|") if body else []:
+            if ":" not in part:
+                continue
+            oid_s, status = part.split(":", 1)
+            oid_n = _to_num(oid_s)
+            if oid_n is None:
+                continue
+            oid = int(oid_n)
+            alive = status.strip().lower() == "alive"
+            items.append({"objid": oid, "alive": alive, "status": "alive" if alive else "absent"})
+            (alive_ids if alive else absent_ids).append(oid)
+        return {"ok": True, "items": items, "alive_ids": alive_ids, "absent_ids": absent_ids, "warnings": []}
+
     async def capture_baseline(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         warnings: list[str] = []
         baseline: dict[str, Any] = {

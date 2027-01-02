@@ -157,6 +157,45 @@ class BasicBackendTests(unittest.TestCase):
             asyncio.run(be3.despawn_creatures([9001]))
         self.assertEqual(cm.exception.kind, "entity_cleanup_failed")
 
+    def test_list_creatures_in_area_ok_and_failure(self):
+        be, session = _backend(lambda name, code: "OK|9001,9002,9001")
+        res = asyncio.run(be.list_creatures_in_area({"min": [10, 150, 20], "max": [12, 153, 22]}))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["objids"], [9001, 9002])
+        self.assertEqual(session.lua.calls[-1][0], "mwce_env_list_creatures_in_area")
+        code = session.lua.calls[-1][1]
+        self.assertIn("Area:GetAllCreaturesInAreaRange", code)
+        self.assertIn("{x=10,y=150,z=20}", code)
+        self.assertIn("{x=12,y=153,z=22}", code)
+
+        be2, _ = _backend(lambda name, code: "ERR:area_query_failed:down")
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(be2.list_creatures_in_area({"min": [0, 0, 0], "max": [1, 1, 1]}))
+        self.assertEqual(cm.exception.kind, "area_creature_query_failed")
+
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(be.list_creatures_in_area({"min": [0, 0], "max": [1, 1, 1]}))
+        self.assertEqual(cm.exception.kind, "invalid_param")
+
+    def test_creature_status_ok_and_failure(self):
+        be, session = _backend(lambda name, code: "OK|9001:alive|9002:absent")
+        res = asyncio.run(be.creature_status([9001, 9002, 9001]))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["alive_ids"], [9001])
+        self.assertEqual(res["absent_ids"], [9002])
+        self.assertEqual([i["alive"] for i in res["items"]], [True, False])
+        self.assertEqual(session.lua.calls[-1][0], "mwce_env_creature_status")
+        self.assertIn("Actor:IsExist(id)", session.lua.calls[-1][1])
+
+        be2, _ = _backend(lambda name, code: "ERR:ugc_down")
+        with self.assertRaises(TestEnvError) as cm:
+            asyncio.run(be2.creature_status([9001]))
+        self.assertEqual(cm.exception.kind, "creature_status_failed")
+
+        res3 = asyncio.run(be.creature_status([]))
+        self.assertTrue(res3["ok"])
+        self.assertEqual(res3["items"], [])
+
 
 class BaselineStateTests(unittest.TestCase):
     def _responder(self, name, code):

@@ -289,6 +289,7 @@ return Script
 ---
 
 > 补充（2027-01-02，v1.11.0）：`Area:GetAllCreaturesInAreaRange({x=..,y=..,z=..},{x=..,y=..,z=..})` 真机可用，返回该闭区间内生物 objid table（之前扫描归档未收录 `Area` 命名空间）；`World:DespawnActor(objid)` 可移除这些生物。`Area` 查询用于测试环境 `spawn_egg` 动作前后差集检测与清理登记。
+> 补充（2027-01-02，v1.11.1）：`Actor:IsExist(objid)` 可回读生物是否存活（用于 `env use` 判断是否需要补建声明生物）；`Area:GetAllCreaturesInAreaRange` + `World:DespawnActor` 同时用于 `env end`/`env delete` 清场前的外包盒生物全量清扫与复核（包含未登记的残留生物）。
 
 ## 9. 全量 UGC API 沙箱扫描
 

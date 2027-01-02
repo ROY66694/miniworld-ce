@@ -2222,6 +2222,21 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 
 ---
 
+## ㊲ 1.11.1 测试环境生物生命周期收口（2027-01-02）
+
+1. **`env use` 同步声明生物**：`backend.py` 新增 `list_creatures_in_area(outer_world)`（UGC `mwce_env_list_creatures_in_area`，调用 `Area:GetAllCreaturesInAreaRange`）与 `creature_status(objids)`（UGC `mwce_env_creature_status`，调用 `Actor:IsExist`）。`runtime.py` 新增 `_query_area_creatures`、`_creature_alive_map`、`_sync_record_entities_for_use`；`use()` 在 `_repair_record` 后调用。缺失的 `entities` 按原 `mob_id`/数量/坐标补生成并更新 item `objids`/`positions`/`rebuilt`；重建抛 `use_entity_rebuild_failed`（会回滚已新生成 objid），kept 快照失败时尝试 `freeze_instance` 回退 kept，active 环境失败保持 active 并上抛。动作层 `spawn_egg` 生物存活保留，缺失返还 `missing_action_objids` + warning，并把 `runtime.action_spawned_objids` 收敛为仍存活列表。
+2. **清场前全外包盒清生物**：`_despawn_record_entities` 收集 `runtime.entities.spawned_objids`、`entities.items[].objids`、`runtime.action_spawned_objids`、`runtime.action.spawned_objids`，再扫外包盒取补集 `discovered_objids`，合并后 `despawn_creatures`，随后二次扫描外包盒并补杀残留；仍有残留或 despawn 失败抛 `entity_cleanup_failed`，`env end` 非 keep / `env delete` 在 `_apply_clear_ops` 前失败并保留方块供重试。返回含 `status/requested/items/warnings/tracked_objids/discovered_objids/area_scan`。`env end --keep` 不走清理保留生物；后端扫描失败/不支持时退化为按 tracked objid 清理并追加 warning。
+3. **真机暴露并修复的 `confine` 缺陷**：
+   - 顶玻璃原来放在实体格 `y+1`（生物头部所在格），真机 `嘟嘟鸟`（3400）生成后当场消失；改为 `y+2`（头顶之上，planner `_plan_entity_at`）。`inner` 高度不足时 `y+2` 超出外包盒会按原校验报 `entity_placement_failed`。
+   - 生成坐标原来直接用实体格整数角点 `[x,y,z]`，在 1×1 玻璃围笼/贴墙格中碰撞体积压进相邻实心块同样当场消失；改为 `_creature_spawn_pos` 取方块中心 `(x+0.5,y,z+0.5)`，`_spawn_entities` 与 `env use` 重建共用。真机修复后围笼内生物 2 秒后仍 `Actor:IsExist=true`、`Area` 扫描可见。
+4. **真机验收（`modgen_test`，owid=83491291913127，vdesk/game session 2）**：
+   - 环境 `mobUseReal2@v1`（无围笼，嘟嘟鸟 `at=center`）：`env new` 生成 `objid=4296494966`；`env end --keep` 后 `Actor:IsExist=true`、`area=1`；`env use` 返回 `entities.status=verified, rebuilt=0` 不重复生成；UGC `DespawnActor(4296494966)` 后在 active 上 `env use` 返回 `status=already_active, entities.status=rebuilt, new_objids=[4296494992]`；随后手动生成未登记额外生物 `4296494993`，`env end` 返回 `entity_cleanup={status:"applied", requested:2, tracked_objids:[4296494992], discovered_objids:[4296494993], area_scan:{before:{count:2}, after:{count:0}}}`，UGC 复查 `area=0`、地板/玻璃全 0、玩家回原位 `[212.5,72,800.5]`。
+   - 环境 `mobUseReal@v1`（围笼，嘟嘟鸟）：修复后顶玻璃在 `[236,153,800]`（头部格 `[236,152,800]` 空气），生成 `objid=4296495071` 位于 `[236.5,151,800.5]`，2 秒后存活；`end --keep` 后存活；强制 `DespawnActor(4296495071)` 后 `env use` 重建 `4296495097` 并稳定存活；`env delete` 清扫并 `area=0`、方块全 0。
+   - 修复前真机曾分别观察到 `confine=true` 生物在 `env new` 后立即 `Actor:IsExist=false`/`area=0`；10 秒内定位为顶玻璃+整数角点碰撞。
+5. **测试/文档/版本**：`tests/test_testenv_backend.py` 新增 `list_creatures_in_area` / `creature_status`；`tests/test_testenv_runtime.py` 扩展 `FakeBackend`（`creatures`/`extra_creatures`/`fail_area_scan`）并新增 use 重建/存活保留/失败回滚/active 补建、delete/end 外包盒清扫、清扫失败保留方块、动作生物保留/缺失 warning 等用例；`tests/test_testenv_core.py` 补围笼顶玻璃位置断言；全量 `discover` **257 项通过**。`SKILL.md`/`README.md`/`NOTES.md`/`lua-api.md` 更新；`installer`、`tools/runlog.py`、`tools/vdesk_viewer.ps1`、`testmod.lua`、`test_params.lua` 升 1.11.1；`dist\MWCE-Setup-1.11.1.exe` 构建并静默覆盖安装。
+
+---
+
 ## ㊱ 1.11.0 测试环境动作层接通（2027-01-02）
 
 1. **动作层执行器**：`modgen/modgen.py` 新增 `_env_action_executor(ctx)`，复用 `world click-block` 的 `cmd_world_click_block`；`planner.plan_env` 为 `spawn_egg` 新增 `spawn_egg_target_world`（有 `spawn_egg_pad` 取垫块世界坐标，否则玩家站位脚下地板格的**世界**坐标）与 `spawn_egg_target_source`（`spawn_egg_pad` / `player_station_foot`），修掉了无垫块时误用局部坐标 `[1,0,1]` 的坑。`click` 用 `action.click_world`、按钮取声明值（默认走 vdesk 自动右键）；`spawn_egg` 用上列目标世界坐标、默认右键；`wait` / `expect_log` / `shot` 复用 click-block 的现有链路。

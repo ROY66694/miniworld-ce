@@ -31,6 +31,13 @@ def _time_text(ts: float | None = None) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts if ts is not None else time.time()))
 
 
+def _creature_spawn_pos(world: Any) -> list[float | int]:
+    """实体坐标是方块最小角；生成时取方块中心 (x+0.5, y, z+0.5)，避免贴墙/围笼时碰撞体积压进相邻方块。"""
+    vals = list(world)[:3]
+    x, y, z = vals[0], vals[1], vals[2]
+    return [round(float(x) + 0.5, 4), y, round(float(z) + 0.5, 4)]
+
+
 def _box_from_record(rec: dict[str, Any]) -> tuple[tuple[int, int, int], tuple[int, int, int]] | None:
     ow = rec.get("outer_world")
     if isinstance(ow, dict) and isinstance(ow.get("min"), (list, tuple)) and isinstance(ow.get("max"), (list, tuple)):
@@ -609,7 +616,7 @@ class EnvRuntime:
                 "alive": [],
             }
             try:
-                res = await be.spawn_creature(list(ent.world), int(ent.mob_id), int(ent.count))
+                res = await be.spawn_creature(_creature_spawn_pos(ent.world), int(ent.mob_id), int(ent.count))
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, TestEnvError) else {"error": str(exc)[:240]}
                 item["status"] = "failed"
@@ -662,47 +669,163 @@ class EnvRuntime:
             )
         return record, doc
 
-    async def _despawn_record_entities(self, record: dict[str, Any], *, raise_on_fail: bool = True) -> dict[str, Any]:
-        """移除本环境记录里生成的生物；没有生成记录时直接 noop。"""
+    async def _query_area_creatures(self, record: dict[str, Any], warnings: list[str] | None = None) -> tuple[list[int] | None, dict[str, Any]]:
+        """查询环境外包盒当前全部生物 objid；不支持或失败时返回 None + 说明。"""
+        be = self.backend
+        if be is None or not hasattr(be, "list_creatures_in_area"):
+            return None, {"supported": False, "ok": False, "count": None}
+        try:
+            res = await be.list_creatures_in_area(copy.deepcopy(record.get("outer_world") or {}))
+        except TestEnvError as exc:
+            if warnings is not None:
+                warnings.append(f"环境外包盒生物扫描失败（仅按登记 objid 清理）: {exc.message}")
+            return None, {"supported": True, "ok": False, "count": None, "error": exc.to_dict()}
+        except Exception as exc:
+            if warnings is not None:
+                warnings.append(f"环境外包盒生物扫描异常（仅按登记 objid 清理）: {type(exc).__name__}: {str(exc)[:200]}")
+            return None, {"supported": True, "ok": False, "count": None, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        if not isinstance(res, dict) or not res.get("ok"):
+            if warnings is not None:
+                warnings.append("环境外包盒生物扫描未返回有效结果（仅按登记 objid 清理）")
+            return None, {"supported": True, "ok": False, "count": None}
+        ids: list[int] = []
+        for x in res.get("objids") or []:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in ids:
+                ids.append(n)
+        return ids, {"supported": True, "ok": True, "count": len(ids)}
+
+    async def _despawn_record_entities(
+        self,
+        record: dict[str, Any],
+        *,
+        raise_on_fail: bool = True,
+        sweep_area: bool = True,
+    ) -> dict[str, Any]:
+        """移除本环境生成的生物；默认先扫外包盒补漏，再统一 despawn 并复核残留。
+
+        - tracked_objids：runtime 里登记的 entities / 动作层 objid（即使跑出外包盒也会按 id 移除）
+        - discovered_objids：外包盒扫描发现但未登记的“漏网”生物（手动放置、生成记录丢失等）
+        - 只有全部确认移除后才会继续清方块，避免生物留在高空随平台消失后掉落
+        """
         runtime = dict(record.get("runtime") or {})
         edoc = runtime.get("entities") if isinstance(runtime.get("entities"), dict) else {}
-        objids: list[int] = []
-        for x in edoc.get("spawned_objids") or []:
-            try:
-                n = int(x)
-            except Exception:
-                continue
-            if n not in objids:
-                objids.append(n)
+        tracked_ids: list[int] = []
+
+        def _add_tracked(vals: Any) -> None:
+            for x in vals or []:
+                try:
+                    n = int(x)
+                except Exception:
+                    continue
+                if n not in tracked_ids:
+                    tracked_ids.append(n)
+
+        _add_tracked(edoc.get("spawned_objids"))
+        for item in edoc.get("items") or []:
+            if isinstance(item, dict):
+                _add_tracked(item.get("objids"))
         # 动作层（spawn_egg）在环境内生成的生物也归本实例清理
-        action_ids = list(runtime.get("action_spawned_objids") or [])
+        _add_tracked(runtime.get("action_spawned_objids"))
         act_doc = runtime.get("action") if isinstance(runtime.get("action"), dict) else {}
-        action_ids.extend(act_doc.get("spawned_objids") or [])
-        for x in action_ids:
-            try:
-                n = int(x)
-            except Exception:
-                continue
-            if n not in objids:
-                objids.append(n)
+        _add_tracked(act_doc.get("spawned_objids"))
+
+        warnings: list[str] = []
+        area_ids: list[int] | None = None
+        scan_before: dict[str, Any] = {"supported": False, "ok": False, "count": None}
+        if sweep_area:
+            area_ids, scan_before = await self._query_area_creatures(record, warnings)
+        objids = list(tracked_ids)
+        discovered: list[int] = []
+        for oid in area_ids or []:
+            if oid not in objids:
+                objids.append(oid)
+                discovered.append(oid)
         if not objids:
-            return {"status": "noop", "requested": 0, "items": [], "warnings": []}
+            return {
+                "status": "noop",
+                "requested": 0,
+                "items": [],
+                "warnings": warnings,
+                "tracked_objids": tracked_ids,
+                "discovered_objids": [],
+                "area_scan": {"before": scan_before, "after": None},
+            }
+
         be = self._require_backend()
+        items_by_id: dict[int, dict[str, Any]] = {}
+
+        def _merge_items(items: Any) -> None:
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    oid = int(item.get("objid"))
+                except Exception:
+                    continue
+                items_by_id[oid] = dict(item)
+
+        attempted: list[int] = list(objids)
+        attempt_ok = True
         if not hasattr(be, "despawn_creatures"):
-            res = {"ok": False, "items": [], "warnings": ["当前后端不支持 despawn_creatures"]}
+            attempt_ok = False
+            warnings.append("当前后端不支持 despawn_creatures")
         else:
             try:
                 res = await be.despawn_creatures(objids)
+                attempt_ok = bool((res or {}).get("ok"))
+                _merge_items((res or {}).get("items"))
+                warnings.extend((res or {}).get("warnings") or [])
             except TestEnvError as exc:
-                res = {"ok": False, "items": [], "warnings": [exc.message], "detail": exc.detail}
+                attempt_ok = False
+                warnings.append(exc.message)
             except Exception as exc:
-                res = {"ok": False, "items": [], "warnings": [f"移除生物异常: {type(exc).__name__}: {str(exc)[:200]}"]}
-        ok = bool((res or {}).get("ok"))
+                attempt_ok = False
+                warnings.append(f"移除生物异常: {type(exc).__name__}: {str(exc)[:200]}")
+
+        remaining: list[int] | None = None
+        scan_after: dict[str, Any] | None = None
+        # 若扫描可用，despawn 后再复核一次外包盒；有漏网则补杀一轮，仍残留则判失败不继续清方块
+        if sweep_area and scan_before.get("supported") and scan_before.get("ok") and hasattr(be, "despawn_creatures"):
+            remaining, scan_after = await self._query_area_creatures(record, warnings)
+            if remaining:
+                for oid in remaining:
+                    if oid not in attempted:
+                        attempted.append(oid)
+                try:
+                    res2 = await be.despawn_creatures(list(remaining))
+                    if not bool((res2 or {}).get("ok")):
+                        attempt_ok = False
+                    _merge_items((res2 or {}).get("items"))
+                    warnings.extend((res2 or {}).get("warnings") or [])
+                except TestEnvError as exc:
+                    attempt_ok = False
+                    warnings.append(exc.message)
+                except Exception as exc:
+                    attempt_ok = False
+                    warnings.append(f"补杀残留生物异常: {type(exc).__name__}: {str(exc)[:200]}")
+                remaining2, scan_after2 = await self._query_area_creatures(record, warnings)
+                if remaining2 is not None:
+                    remaining = remaining2
+                if scan_after2 is not None:
+                    scan_after = scan_after2
+                if remaining:
+                    attempt_ok = False
+                    warnings.append(f"清场前仍检测到环境外包盒内生物未移除: {remaining}")
+
+        items = list(items_by_id.values())
+        ok = bool(attempt_ok) and not remaining
         out = {
             "status": "applied" if ok else "failed",
-            "requested": len(objids),
-            "items": list((res or {}).get("items") or []),
-            "warnings": list((res or {}).get("warnings") or []),
+            "requested": len(attempted),
+            "items": items,
+            "warnings": warnings,
+            "tracked_objids": tracked_ids,
+            "discovered_objids": discovered,
+            "area_scan": {"before": scan_before, "after": scan_after},
         }
         edoc = dict(edoc or {})
         edoc["cleanup"] = out
@@ -717,10 +840,256 @@ class EnvRuntime:
             raise TestEnvError(
                 "entity_cleanup_failed",
                 f"移除测试环境生成的生物失败（{out['requested']} 个中未全部确认移除）",
-                hint="确认游戏在线并重试 env end / env delete；失败时环境保持 active 以便重试",
+                hint="确认游戏在线并重试 env end / env delete；失败时环境保持 active/kept 且不清方块，避免残留生物随平台消失后掉落",
                 detail={"entity_cleanup": out, "instance": record.get("id")},
             )
         return out
+
+    async def _creature_alive_map(self, record: dict[str, Any], objids: list[int], warnings: list[str]) -> tuple[dict[int, bool] | None, dict[str, Any]]:
+        """回读 tracked objid 是否存活；优先 Debug Actor:IsExist，退路是外包盒范围查询。"""
+        ids: list[int] = []
+        for x in objids:
+            if x not in ids:
+                ids.append(x)
+        if not ids:
+            return {}, {"supported": True, "method": "none", "checked": 0}
+        be = self.backend
+        if be is not None and hasattr(be, "creature_status"):
+            try:
+                res = await be.creature_status(ids)
+                if isinstance(res, dict) and res.get("ok"):
+                    alive_map: dict[int, bool] = {}
+                    for item in res.get("items") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            oid = int(item.get("objid"))
+                        except Exception:
+                            continue
+                        alive_map[oid] = bool(item.get("alive"))
+                    for oid in ids:
+                        alive_map.setdefault(oid, False)
+                    return alive_map, {"supported": True, "method": "creature_status", "checked": len(ids)}
+            except TestEnvError as exc:
+                warnings.append(f"生物存活回读失败，尝试外包盒范围复核: {exc.message}")
+            except Exception as exc:
+                warnings.append(f"生物存活回读异常，尝试外包盒范围复核: {type(exc).__name__}: {str(exc)[:160]}")
+        area_ids, scan = await self._query_area_creatures(record, warnings)
+        if area_ids is not None:
+            area_set = set(area_ids)
+            return {oid: (oid in area_set) for oid in ids}, {
+                "supported": True, "method": "area_scan", "checked": len(ids), "area_count": len(area_ids),
+            }
+        return None, {"supported": False, "method": "", "checked": 0, "scan": scan}
+
+    async def _sync_record_entities_for_use(self, record: dict[str, Any]) -> dict[str, Any]:
+        """env use 时补重建环境声明的生物；动作层生成的生物若还活着则保留，缺失则提示重跑动作。"""
+        warnings: list[str] = []
+        runtime = dict(record.get("runtime") or {})
+        edoc = runtime.get("entities") if isinstance(runtime.get("entities"), dict) else {}
+        plan_ents = [dict(e) for e in (record.get("entities") or []) if isinstance(e, dict)]
+        items = [dict(i) for i in (edoc.get("items") or []) if isinstance(i, dict)]
+        item_by_name = {str(i.get("name")): i for i in items if i.get("name") is not None}
+        action_ids: list[int] = []
+        for x in runtime.get("action_spawned_objids") or []:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in action_ids:
+                action_ids.append(n)
+        act_doc = runtime.get("action") if isinstance(runtime.get("action"), dict) else {}
+        for x in act_doc.get("spawned_objids") or []:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in action_ids:
+                action_ids.append(n)
+
+        tracked_entity_ids: list[int] = []
+        for item in items:
+            for x in item.get("objids") or []:
+                try:
+                    n = int(x)
+                except Exception:
+                    continue
+                if n not in tracked_entity_ids:
+                    tracked_entity_ids.append(n)
+        for x in edoc.get("spawned_objids") or []:
+            try:
+                n = int(x)
+            except Exception:
+                continue
+            if n not in tracked_entity_ids:
+                tracked_entity_ids.append(n)
+
+        if not plan_ents and not tracked_entity_ids and not action_ids:
+            return {"status": "noop", "rebuilt": 0, "checked": 0, "warnings": []}
+
+        all_ids = tracked_entity_ids + [x for x in action_ids if x not in tracked_entity_ids]
+        alive_map, check_info = await self._creature_alive_map(record, all_ids, warnings)
+        if alive_map is None:
+            warnings.append("当前后端无法回读生物存活状态，已跳过 env use 生物重建（避免重复生成）")
+            return {"status": "skipped", "rebuilt": 0, "checked": 0, "warnings": warnings, "check": check_info}
+
+        be = self.backend
+        rebuilt_items: list[dict[str, Any]] = []
+        new_ids_all: list[int] = []
+        try:
+            for ent in plan_ents:
+                name = str(ent.get("name"))
+                item = dict(item_by_name.get(name) or {})
+                item.setdefault("name", name)
+                item.setdefault("mob", ent.get("mob"))
+                item["mob_id"] = int(item.get("mob_id", ent.get("mob_id")))
+                expected = int(item.get("count", ent.get("count", 1)) or 1)
+                item["count"] = expected
+                item.setdefault("requested_world", list(ent.get("world") or []))
+                item.setdefault("status", "spawned")
+                item.setdefault("positions", [])
+                item.setdefault("alive", [])
+                old_ids: list[int] = []
+                for x in item.get("objids") or []:
+                    try:
+                        n = int(x)
+                    except Exception:
+                        continue
+                    if n not in old_ids:
+                        old_ids.append(n)
+                alive_ids = [oid for oid in old_ids if alive_map.get(oid)]
+                missing = max(0, expected - len(alive_ids))
+                if missing > 0:
+                    if be is None or not hasattr(be, "spawn_creature"):
+                        raise TestEnvError(
+                            "backend_unsupported",
+                            "当前后端不支持 spawn_creature，无法在 env use 时重建生物",
+                            hint="更新运行时后端后重试",
+                        )
+                    world = item.get("requested_world") or ent.get("world")
+                    if not (isinstance(world, (list, tuple)) and len(world) >= 3):
+                        raise TestEnvError(
+                            "use_entity_rebuild_failed",
+                            f"生物 {name} 缺少可用的世界坐标，无法重建",
+                            hint="检查快照 entities 数据是否完整",
+                            detail={"entity": name, "requested_world": world},
+                        )
+                    spawn_pos = _creature_spawn_pos(world)
+                    try:
+                        res = await be.spawn_creature(spawn_pos, int(item["mob_id"]), int(missing))
+                    except TestEnvError as exc:
+                        raise TestEnvError(
+                            "use_entity_rebuild_failed",
+                            f"重建生物 {name} 失败: {exc.message}",
+                            hint="确认游戏处于试玩态、生物 id 与坐标合法后重试 env use",
+                            detail={"entity": name, "mob_id": item["mob_id"], "missing": missing, "error": exc.to_dict()},
+                        ) from exc
+                    except Exception as exc:
+                        raise TestEnvError(
+                            "use_entity_rebuild_failed",
+                            f"重建生物 {name} 异常: {type(exc).__name__}: {str(exc)[:200]}",
+                            detail={"entity": name, "mob_id": item["mob_id"], "missing": missing},
+                        ) from exc
+                    new_ids = [int(x) for x in (res or {}).get("objids") or []]
+                    if not (isinstance(res, dict) and res.get("ok") and new_ids):
+                        raise TestEnvError(
+                            "use_entity_rebuild_failed",
+                            f"重建生物 {name} 失败: {(res or {}).get('raw') or 'SpawnCreature 未返回 objid'}",
+                            hint="确认游戏处于试玩态、生物 id 与坐标合法后重试 env use",
+                            detail={"entity": name, "mob_id": item["mob_id"], "world": list(world)[:3], "missing": missing},
+                        )
+                    new_ids_all.extend(new_ids)
+                    item["objids"] = alive_ids + new_ids
+                    item["status"] = "spawned"
+                    item["positions"] = list((res or {}).get("positions") or [])
+                    item["alive"] = list((res or {}).get("alive") or [])
+                    item["rebuilt"] = {"missing": missing, "new_objids": new_ids, "at": time.time()}
+                    rebuilt_items.append({
+                        "name": name, "mob_id": int(item["mob_id"]), "missing": missing,
+                        "new_objids": new_ids, "world": list(world)[:3], "spawn_pos": spawn_pos,
+                    })
+                else:
+                    item["objids"] = alive_ids
+                    if alive_ids:
+                        item["status"] = "spawned"
+                item_by_name[name] = item
+        except Exception as exc:
+            # 已经生成的新生物若后续失败，先移除，避免半成品留在高空
+            if new_ids_all and be is not None and hasattr(be, "despawn_creatures"):
+                try:
+                    await be.despawn_creatures(new_ids_all)
+                except Exception as cleanup_exc:
+                    warnings.append(f"重建失败后的生物回滚异常: {type(cleanup_exc).__name__}: {str(cleanup_exc)[:160]}")
+            if isinstance(exc, TestEnvError):
+                raise
+            raise TestEnvError("use_entity_rebuild_failed", f"env use 重建生物失败: {type(exc).__name__}: {str(exc)[:200]}") from exc
+
+        # 回填 items（只保留计划内和原记录里出现过的顺序，新补的按计划顺序）
+        ordered_items: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for ent in plan_ents:
+            name = str(ent.get("name"))
+            if name in item_by_name and name not in seen_names:
+                ordered_items.append(item_by_name[name])
+                seen_names.add(name)
+        for item in items:
+            name = str(item.get("name"))
+            if name in item_by_name and name not in seen_names:
+                ordered_items.append(item_by_name[name])
+                seen_names.add(name)
+        for name, item in item_by_name.items():
+            if name not in seen_names:
+                ordered_items.append(item)
+                seen_names.add(name)
+
+        # 汇总当前仍归本实例管理的 entities objid
+        final_entity_ids: list[int] = []
+        for item in ordered_items:
+            for x in item.get("objids") or []:
+                try:
+                    n = int(x)
+                except Exception:
+                    continue
+                if n not in final_entity_ids:
+                    final_entity_ids.append(n)
+
+        # 动作层生成的生物：活着就继续保留；缺失的无法凭 objid 推断生物种类，提示用 env act 重跑
+        alive_action_ids = [oid for oid in action_ids if alive_map.get(oid)]
+        missing_action_ids = [oid for oid in action_ids if not alive_map.get(oid)]
+        if missing_action_ids:
+            warnings.append(
+                f"动作生成的生物有 {len(missing_action_ids)} 只已不存在（objid={missing_action_ids}）；"
+                "无法仅凭 objid 还原生物种类，准备好手持物/条件后可运行 modgen env act 重新生成"
+            )
+        if action_ids:
+            runtime["action_spawned_objids"] = alive_action_ids
+            runtime["action_missing_objids"] = missing_action_ids
+
+        edoc = dict(edoc or {})
+        edoc["items"] = ordered_items
+        edoc["spawned_objids"] = final_entity_ids
+        if ordered_items:
+            edoc["status"] = "applied" if all(i.get("status") == "spawned" for i in ordered_items) else edoc.get("status", "partial")
+        sync_status = "rebuilt" if rebuilt_items else "verified"
+        edoc["last_sync"] = {
+            "at": time.time(), "at_text": _time_text(), "status": sync_status,
+            "rebuilt": rebuilt_items, "checked_objids": len(all_ids),
+            "check": check_info, "warnings": list(warnings),
+        }
+        if "warnings" in edoc:
+            edoc["warnings"] = list(edoc.get("warnings") or []) + [w for w in warnings if w not in (edoc.get("warnings") or [])]
+        runtime["entities"] = edoc
+        record["runtime"] = runtime
+        return {
+            "status": sync_status,
+            "rebuilt": len(rebuilt_items),
+            "rebuilt_items": rebuilt_items,
+            "checked": len(all_ids),
+            "kept_action_objids": alive_action_ids,
+            "missing_action_objids": missing_action_ids,
+            "check": check_info,
+            "warnings": warnings,
+        }
 
     async def _apply_state(self, state_plan: dict[str, Any], spec: EnvSpec) -> dict[str, Any]:
         be = self._require_backend()
@@ -1365,6 +1734,8 @@ class EnvRuntime:
             rec = self.store.reactivate_instance(rec["id"])
         try:
             repair_res = await self._repair_record(rec)
+            entity_sync_res = await self._sync_record_entities_for_use(rec)
+            warnings += list(entity_sync_res.get("warnings") or [])
             station_world = (rec.get("player") or {}).get("station_world")
             tele_res = None
             if station_world is not None:
@@ -1395,6 +1766,7 @@ class EnvRuntime:
                 "at_text": _time_text(),
                 "from_state": "kept" if was_kept else "active",
                 "repair": repair_res,
+                "entities": entity_sync_res,
                 "teleport": tele_res,
                 "state": state_res,
                 "pose": pose_res,
@@ -1419,6 +1791,7 @@ class EnvRuntime:
             "named_targets": named_targets,
             "stations_world": rec.get("stations_world") or {},
             "repair": repair_res,
+            "entities": entity_sync_res,
             "teleport": tele_res,
             "state": state_res,
             "pose": pose_res,

@@ -742,7 +742,9 @@ def plan_env(
                 ((x, y - 1, z), "bottom"),
             ]
             if ent_spec.confine.top:
-                faces.append(((x, y + 1, z), "top"))
+                # 生物脚在 y，身体占 y 与 y+1 两格：顶玻璃必须放在头顶之上 y+2，
+                # 放 y+1 会占掉头部空间把生物挤死（真机实测嘟嘟鸟当场消失）。
+                faces.append(((x, y + 2, z), "top"))
             else:
                 sealed = False
             for loc, face in faces:

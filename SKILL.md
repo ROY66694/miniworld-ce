@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.11.0 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.11.1 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.11.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.11.1.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -71,6 +71,12 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
 
+> **v1.11.1 修复/增强（2027-01-02 测试环境生物生命周期收口）**
+> - `env use` 现在会同步声明生物（`entities`）：用 `Actor:IsExist` 回读 objid，缺失的按原数量/坐标补生成并更新 `runtime.entities`（返回 `entities.status=rebuilt|verified`）；动作层 `spawn_egg` 生成的生物存活则保留，丢失则 warning 并提示 `env act` 重跑（`runtime.action_missing_objids`）。
+> - `env end`（非 keep）/`env delete` 清场前先按已登记 objid + `Area:GetAllCreaturesInAreaRange` 外包盒补集清生物，清完复核外包盒；仍有残留则抛 `entity_cleanup_failed` 并保留方块供重试，避免漏网生物随高空平台消失坠落。
+> - 修复 `entities.confine` 两个真机问题：顶玻璃从生物头部格改为头顶上方 `y+2`；生成坐标取方块中心 `(x+0.5,y,z+0.5)`，避免围笼/贴墙时碰撞体积压进相邻方块导致生物当场消失。
+> - 真机已验证（`modgen_test`）`env use` 补生物、存活不重复生成、`env end --keep` 保留生物、`env end/delete` 清扫外包盒未登记生物并清块；离线单测 **257 项通过**。
+>
 > **v1.11.0 新增（2027-01-02 测试环境动作层接通：click / spawn_egg 真机执行）**
 > - `env new <spec.json>` 声明的 `action` 现在真实执行；新增 `modgen env act [环境ID]` 在 active 环境上单独重跑动作。`click` 按规划出的 `click_world` 走 `world click-block`（按钮/等待/日志断言/截图均可串）；`spawn_egg` 右键玩家脚下地板或 `spawn_egg_pad` 垫块（默认右键）。
 > - `spawn_egg` 点击前后用 `Area:GetAllCreaturesInAreaRange` 对比外包盒范围内生物：成功把新生物 objid 写入动作结果与实例 `runtime.action_spawned_objids`，`env end/delete` 一并 `World:DespawnActor` 清理；若右键后没检测到新生物（空手/落点不对/等待不足）返回 `action_spawn_egg_no_creature` 失败信封（`stage:"action"`），环境保持 active，换好手持物后可用 `env act` 重跑。
@@ -81,7 +87,7 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 > - **`modgen env`**：`validate` / `plan` / `new` / `end` / `delete` / `use` / `save-preset` / `preset list|save|show|delete|instantiate` / `list` / `show`；环境声明 JSON 支持 `inner`、`enclosure`、`materials`、`protection`、`lighting`、`moblock`、`time`、`weather`、`player`、`objects`、`entities`、`action`、`cleanup`。
 > - `env new <spec.json>` 建壳/落对象/生成生物/传送玩家/应用状态后保持 active；`env new --preset <预设名> [--overrides '<JSON>']` 短命令直接套预设（`validate`/`plan` 也支持 `--preset`）；`env preset instantiate` 的输出信封可自动解包喂给 `env new/validate/plan`。`env new --dry-run` 离线看计划。
 > - 光照 `lighting.mode=auto|fixed`（`fixed` 按 `level` 控制）、方块批量读写、防爆壳 `action.spawn_egg_pad`、生物生成 `entities`（`mob`/`count`/`at`/`confine`，`confine:true` 默认四周+头顶透明玻璃块）均已落地；`env end` 回原位、还原状态并清空外包盒（`--keep` 保留快照）；`env delete` 强制清场删记录（含 kept 快照）；`env use` 原地补修方块并重新应用状态/站位。
-> - 真机已验证：`env new/end/end --keep/use/delete/list/show/save-preset/preset list|show|instantiate`、`lighting auto/fixed` 还原、生物生成 `World:SpawnCreature` 与 `env end` 时 `DespawnActor`、透明玻璃笼 id=632、`env new --preset`。动作层执行（`action.click/spawn_egg/wait/expect_log/shot`）在 v1.11.0 接通；`env use` 只补方块不重建生物。
+> - 真机已验证：`env new/end/end --keep/use/delete/list/show/save-preset/preset list|show|instantiate`、`lighting auto/fixed` 还原、生物生成 `World:SpawnCreature` 与 `env end` 时 `DespawnActor`、透明玻璃笼 id=632、`env new --preset`。动作层执行（`action.click/spawn_egg/wait/expect_log/shot`）在 v1.11.0 接通；v1.11.1 起 `env use` 会重建缺失生物。
 >
 > **v1.9.2 真机修复（2027-01-01 首次真实游戏 `modgen_test` 世界部署 `mwtest` + `tp_probe` 实测暴露的 5 类缺陷）**
 > - **P0 `workbench run` 崩溃**：`cmd_workbench` 的 `click_args` 只带 `coordinates`，而 `cmd_world_click_block` 只读 `coords/target` → `TypeError` 被顶层包成 `ExceptionGroup/internal_error`；现 `click-block` 依次兼容 `coords/coordinates/target`，`click_args` 三字段都填。`tests` 增加 `coordinates` 命名空间回归。
@@ -295,6 +301,8 @@ env preset list | show <名> | save <名> <spec.json> [--include a,b | --exclude
                                         end --keep 存不可变快照，delete 强制清场删记录（含 kept）。new --preset 可直接套预设生成。
                                         new 会自动执行声明的 action（click/spawn_egg + wait/expect_log/shot）；动作失败返回失败信封但环境保持 active，
                                         可用 env act 重跑；spawn_egg 生成的新生物会登记进实例并在 end/delete 时自动清理。
+                                        v1.11.1：env use 回读并补建缺失的 entities 生物（spawn_egg 生物存活保留，缺失提示 env act）；
+                                        env end（非 keep）/delete 清场前先清外包盒全部生物（含未登记），残留则失败保留方块供重试。
 workbench list | show <preset> | up <preset> | run <preset> | down
         [--param K=V ...] [--test-param KEY=VALUE ...] [--timeout 8] [--dry-run] [--keep]
         [--expect-log SUBSTR ...] [--button left|right] [--safe] [--allow-vdesk-left] [--shot [TAG]]

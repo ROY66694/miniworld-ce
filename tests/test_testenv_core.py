@@ -756,6 +756,11 @@ class EntityAndMobTests(unittest.TestCase):
         self.assertTrue(ent.sealed)
         self.assertEqual(ent.confine_block.id, 632)
         self.assertEqual(len(ent.cage_cells), 6)
+        top_cell = next(c for c in ent.cage_cells if c["face"] == "top")
+        # 顶玻璃在头顶之上（y+2），不能占掉生物头部所在的 y+1 格
+        self.assertEqual(top_cell["local"], [0, 3, 0])
+        self.assertEqual(top_cell["world"], [10, 153, 20])
+        self.assertFalse(any(c["local"] == [0, 2, 0] for c in ent.cage_cells))
         placed = [c for c in ent.cage_cells if c["action"] == "placed"]
         reused = [c for c in ent.cage_cells if c["action"] == "reused"]
         self.assertEqual(len(placed), 3)
