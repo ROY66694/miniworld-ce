@@ -37,7 +37,7 @@ TIME_KEYS = {"hour", "freeze"}
 PROTECTION_KEYS = {"fire", "blast"}
 ENCLOSURE_KEYS = {"walls", "ceiling"}
 MATERIAL_KEYS = {"floor", "walls", "ceiling"}
-ACTION_KEYS = {"type", "target", "button", "wait", "timeout", "expect_log", "shot", "spawn_egg_pad", "item", "count", "confirm"}
+ACTION_KEYS = {"type", "target", "button", "wait", "timeout", "expect_log", "shot", "spawn_egg_pad", "item", "count", "confirm", "verify"}
 ACTION_TYPES = ("click", "ui_click", "spawn_egg", "use_item", "wait", "expect_log", "shot", "none")
 SPAWN_EGG_PAD_KEYS = {"block", "at"}
 ENTITY_KEYS = {"name", "mob", "id", "mob_id", "count", "at", "anchor", "confine"}
@@ -479,6 +479,7 @@ class EnvActionSpec:
     item: Any = None
     count: int = 1
     confirm: bool = False
+    verify: bool = True
 
     @classmethod
     def from_any(cls, value: Any, *, where: str = "action") -> "EnvActionSpec | None":
@@ -551,6 +552,11 @@ class EnvActionSpec:
             raise TestEnvError("invalid_type", f"{where}.confirm 必须是布尔值")
         if confirm and typ != "ui_click":
             raise TestEnvError("invalid_param", f"{where}.confirm 只能用于 ui_click")
+        verify = value.get("verify", True)
+        if not isinstance(verify, bool):
+            raise TestEnvError("invalid_type", f"{where}.verify 必须是布尔值")
+        if "verify" in value and typ != "use_item":
+            raise TestEnvError("invalid_param", f"{where}.verify 只能用于 use_item")
         return cls(
             type=typ,
             target=target,
@@ -563,6 +569,7 @@ class EnvActionSpec:
             item=item,
             count=int(count),
             confirm=bool(confirm),
+            verify=bool(verify),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -583,6 +590,8 @@ class EnvActionSpec:
             out["count"] = self.count
         if self.confirm:
             out["confirm"] = True
+        if self.type == "use_item":
+            out["verify"] = self.verify
         return out
 
 

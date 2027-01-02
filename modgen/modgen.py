@@ -7886,6 +7886,61 @@ async def _env_area_creature_ids(b, outer_world):
         return None
 
 
+async def _env_item_count(b, item):
+    """读取玩家背包中指定道具的总数量（供 use_item 消耗校验）。"""
+    code = (
+        "local P = Player\n"
+        "if not P then return 'CNT ok=false err=no_player' end\n"
+        "local u = P:GetHostUin()\n"
+        "if u == nil then return 'CNT ok=false err=no_host_uin' end\n"
+        "local ok, num = pcall(function() return Backpack:GetItemNum(u, %s, false) end)\n"
+        "if not ok then return 'CNT ok=false err=' .. tostring(num) end\n"
+        "return 'CNT ok=true num=' .. tostring(num)\n"
+    ) % lua_lit(item)
+    try:
+        r = await b.ugc(code, name="env_use_item_count")
+    except Exception as exc:
+        return None, "%s: %s" % (type(exc).__name__, str(exc)[:200])
+    returns = (r or {}).get("returns") or []
+    detail = str(returns[0]) if returns else ""
+    if detail.startswith("CNT ok=true"):
+        m = re.search(r"num=(\d+)", detail)
+        if m:
+            return int(m.group(1)), None
+        return None, "无法解析物品数量返回: %s" % detail[:200]
+    return None, detail[:200] or "物品数量查询返回为空"
+
+
+async def _env_shortcut_place_item(b, item, count):
+    """AddItem 未实际入包时的兜底：找快捷栏空格直接 SetGridItem 放入测试物品。"""
+    code = (
+        "local P = Player\n"
+        "if not P then return 'PLACE ok=false err=no_player' end\n"
+        "local u = P:GetHostUin()\n"
+        "if u == nil then return 'PLACE ok=false err=no_host_uin' end\n"
+        "local base = (BackpackBeginIndex and BackpackBeginIndex.Shortcut) or 1000\n"
+        "for i = 0, 7 do\n"
+        "  local slot = base + i\n"
+        "  local ok, id = pcall(function() return Backpack:GetGridItemID(u, slot) end)\n"
+        "  if ok and (id == 0 or id == nil) then\n"
+        "    local ok2, ret = pcall(function() return Backpack:SetGridItem(u, slot, %s, %s) end)\n"
+        "    return 'PLACE ok=' .. tostring(ok2) .. ' ret=' .. tostring(ret) .. ' slot=' .. tostring(slot)\n"
+        "  end\n"
+        "end\n"
+        "return 'PLACE ok=false err=no_empty_shortcut_slot'\n"
+    ) % (lua_lit(item), lua_lit(count))
+    try:
+        r = await b.ugc(code, name="env_use_item_place")
+    except Exception as exc:
+        return None, "%s: %s" % (type(exc).__name__, str(exc)[:200])
+    returns = (r or {}).get("returns") or []
+    detail = str(returns[0]) if returns else ""
+    if detail.startswith("PLACE") and " ok=true" in detail and " ret=true" in detail:
+        m = re.search(r"slot=(\d+)", detail)
+        return (int(m.group(1)) if m else None), None
+    return None, detail[:240] or "SetGridItem 兜底返回为空"
+
+
 async def _env_debug_log_snapshot(b, limit=500):
     try:
         lg = await b.call("read_debug_log", {"limit": limit})
@@ -8121,11 +8176,16 @@ async def _env_ui_click(b, action):
     return out
 
 
-async def _env_use_item(b, action):
+async def _env_use_item(b, action, outer_world=None):
     item = action.get("item")
     count = int(action.get("count") or 1)
-    out = {"ok": False, "type": "use_item", "item": item, "count": count}
+    verify = bool(action.get("verify", True))
+    out = {"ok": False, "type": "use_item", "item": item, "count": count, "verify": verify}
+    baseline_count = None
+    before_count = None
     if item is not None:
+        baseline_count, _base_err = await _env_item_count(b, item)
+        out["item_count_baseline"] = baseline_count
         code = (
             'local P = Player\n'
             'if not P then return "ERR: Player nil" end\n'
@@ -8146,7 +8206,9 @@ async def _env_use_item(b, action):
         returns = (rr or {}).get("returns") or []
         detail = str(returns[0]) if returns else ""
         out["give_detail"] = detail[:300]
-        if "ERR" in detail or "ok=false" in detail.lower():
+        ret_m = re.search(r"ret=(-?\d+)", detail)
+        ret_val = int(ret_m.group(1)) if ret_m else None
+        if "ERR" in detail or "ok=false" in detail.lower() or (ret_val is not None and ret_val <= 0):
             out.update({
                 "stage": "give", "error_kind": "action_use_item_give_failed",
                 "error": "Backpack:AddItem 失败: %s" % detail[:240],
@@ -8154,7 +8216,41 @@ async def _env_use_item(b, action):
             })
             return out
         out["gave_item"] = {"item": item, "count": count}
+        if ret_val is not None:
+            out["gave_item"]["added"] = ret_val
         await asyncio.sleep(0.4)
+        before_count, count_err = await _env_item_count(b, item)
+        out["item_count_before"] = before_count
+        if count_err:
+            out["item_count_error"] = count_err
+        if (baseline_count is not None and before_count is not None
+                and before_count <= baseline_count):
+            # 当前游戏版本 AddItem 偶发返回成功但未真正入包；尝试写入快捷栏空格兜底
+            slot, place_err = await _env_shortcut_place_item(b, item, count)
+            if slot is not None:
+                out["give_fallback"] = {"mode": "set_grid_item", "slot": slot}
+                await asyncio.sleep(0.4)
+                before_count2, count_err3 = await _env_item_count(b, item)
+                out["item_count_before"] = before_count2
+                if count_err3 and not out.get("item_count_error"):
+                    out["item_count_error"] = count_err3
+                before_count = before_count2
+            else:
+                out["give_fallback_error"] = place_err
+        if (baseline_count is not None and before_count is not None
+                and before_count <= baseline_count):
+            out.update({
+                "stage": "give", "error_kind": "action_use_item_give_failed",
+                "error": "背包物品数量没有增加（当前 %d → %d）" % (
+                    baseline_count, before_count),
+                "hint": "快捷栏可能已满或该物品无法加入；先腾出快捷栏空格，或检查 item id",
+            })
+            return out
+    else:
+        out["item_count_before"] = None
+        out["item_count_error"] = "未声明 item，跳过物品数量对比"
+    before_ids = await _env_area_creature_ids(b, outer_world)
+    out["area_creatures_before"] = None if before_ids is None else len(before_ids)
     expects = list(action.get("expect_log") or [])
     if expects:
         cleared, cerr = await _env_clear_debug_logs(b)
@@ -8178,8 +8274,60 @@ async def _env_use_item(b, action):
         })
         return out
     await _env_after_input(b, action, out)
-    if out.get("ok") or "stage" not in out:
-        out["ok"] = True
+    pre_failed = bool(out.get("error_kind"))
+    # 使用后快照：对比消耗与新生成生物；spawned_objids 同时交给运行时登记清理
+    if item is not None:
+        after_count, count_err2 = await _env_item_count(b, item)
+        out["item_count_after"] = after_count
+        if count_err2 and not out.get("item_count_error"):
+            out["item_count_error"] = count_err2
+        if before_count is not None and after_count is not None:
+            out["consumed"] = max(0, before_count - after_count)
+        else:
+            out["consumed"] = None
+    else:
+        out["item_count_after"] = None
+        out["consumed"] = None
+    after_ids = await _env_area_creature_ids(b, outer_world)
+    out["area_creatures_after"] = None if after_ids is None else len(after_ids)
+    if before_ids is not None and after_ids is not None:
+        before_set = set(before_ids)
+        new_ids = [oid for oid in after_ids if oid not in before_set]
+        out["spawned"] = len(new_ids)
+        out["spawned_objids"] = new_ids
+    else:
+        if before_ids is None or after_ids is None:
+            out["spawned"] = None
+        out["spawned_objids"] = []
+    consumed = out.get("consumed")
+    spawned = out.get("spawned")
+    if (consumed is not None and consumed > 0) or (spawned is not None and spawned > 0):
+        out["verified"] = True
+    elif consumed is not None or spawned is not None:
+        out["verified"] = False
+    else:
+        out["verified"] = None
+    if pre_failed:
+        out["ok"] = False
+        return out
+    if verify and out.get("verified") is not True:
+        if out.get("verified") is False:
+            out.update({
+                "stage": "verify",
+                "error_kind": "action_use_item_no_effect",
+                "error": "右键使用已完成，但既没有消耗物品也没有检测到新生成的生物",
+                "hint": ("确认准星对准可放置/可使用目标、item/count 正确且 wait 足够；"
+                         "若只想验证日志或自定义效果，给该步骤加 \"verify\": false"),
+            })
+        else:
+            out.update({
+                "stage": "verify",
+                "error_kind": "action_use_item_unverifiable",
+                "error": "右键使用已完成，但无法读取物品数量或环境内生物快照，不能确认是否产生效果",
+                "hint": "确认 item 可查询、环境外包盒有效且 UGC 可用；或给该步骤加 \"verify\": false 跳过校验",
+            })
+        return out
+    out["ok"] = True
     return out
 
 
@@ -8320,7 +8468,7 @@ async def _env_action_executor(ctx):
                     if out.get("ok"):
                         await _env_after_input(b, action, out)
                 elif typ == "use_item":
-                    out = await _env_use_item(b, action)
+                    out = await _env_use_item(b, action, outer_world=ctx.get("outer_world"))
                 elif typ == "expect_log":
                     out = await _env_expect_log(b, action)
                 else:

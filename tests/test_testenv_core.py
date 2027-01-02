@@ -185,11 +185,20 @@ class SpecParsingTests(unittest.TestCase):
         self.assertEqual(spec.actions[1].wait, 0.5)
         self.assertEqual(spec.actions[2].timeout, 2.5)
         self.assertEqual(spec.actions[4].item, 13400)
+        self.assertTrue(spec.actions[4].verify)
         d = spec.to_dict()
         self.assertIn("actions", d)
         self.assertIsNone(d["action"])
+        self.assertTrue(d["actions"][4]["verify"])
         self.assertEqual(len(EnvSpec.from_dict(d).actions), 6)
         self.assertTrue(spec.validate().ok)
+        no_verify = EnvSpec.from_dict({
+            "inner": [3, 3, 3],
+            "action": {"type": "use_item", "item": 13400, "verify": False},
+        })
+        self.assertFalse(no_verify.action.verify)
+        self.assertFalse(no_verify.to_dict()["action"]["verify"])
+        self.assertTrue(no_verify.validate().ok)
 
         with self.assertRaises(TestEnvError) as cm:
             EnvSpec.from_dict({"inner": [3, 3, 3], "action": {"type": "wait"},
@@ -204,6 +213,8 @@ class SpecParsingTests(unittest.TestCase):
             ({"inner": [3, 3, 3], "actions": [{"type": "shot"}]}, "missing_field"),
             ({"inner": [3, 3, 3], "actions": [{"type": "use_item", "item": True}]}, "invalid_type"),
             ({"inner": [3, 3, 3], "actions": [{"type": "use_item", "count": 0}]}, "invalid_param"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "use_item", "verify": "yes"}]}, "invalid_type"),
+            ({"inner": [3, 3, 3], "actions": [{"type": "wait", "verify": False}]}, "invalid_param"),
             ({"inner": [3, 3, 3], "actions": [{"type": "wait", "item": 1}]}, "invalid_param"),
             ({"inner": [3, 3, 3], "actions": [{"type": "click", "target": "b", "confirm": True}]}, "invalid_param"),
             ({"inner": [3, 3, 3], "actions": [{"type": "dance"}]}, "unsupported_action"),
