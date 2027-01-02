@@ -16,6 +16,7 @@ from typing import Any
 from mwce_base.result import exception_result, fail_result, ok_result
 
 from .blocks import DefaultBlockResolver
+from .builtin_presets import builtin_presets
 from .errors import TestEnvError
 from .planner import plan_env
 from .runtime import EnvRuntime
@@ -84,7 +85,7 @@ def _spec_from_args(args: Any, st: EnvStore, resolver: DefaultBlockResolver) -> 
         raise TestEnvError("invalid_args", "spec_file 与 --preset 只能二选一", hint="直接用 modgen env new --preset <预设名> 即可")
     if preset:
         overrides = _parse_overrides(raw_ov)
-        return st.instantiate_preset(preset, overrides, resolver=resolver)
+        return st.instantiate_preset(preset, overrides, include_builtin=builtin_presets(), resolver=resolver)
     if raw_ov not in (None, ""):
         raise TestEnvError("invalid_args", "--overrides 只能与 --preset 一起使用")
     if not spec_file:
@@ -267,13 +268,13 @@ async def cmd_env_async(
             psub = getattr(args, "env_preset_cmd", None) or ""
             action = f"env.preset.{psub}"
             if psub == "list":
-                data = {"presets": st.list_presets(), "store_root": str(st.root)}
+                data = {"presets": st.list_presets(include_builtin=builtin_presets()), "store_root": str(st.root)}
             elif psub == "save":
                 spec = _read_spec_file(args.spec_file)
                 rec = st.save_preset(args.name, spec, include=getattr(args, "include", None), exclude=getattr(args, "exclude", None))
                 data = {"preset": rec, "store_root": str(st.root)}
             elif psub == "show":
-                rec = st.get_preset(args.name)
+                rec = st.get_preset(args.name, include_builtin=builtin_presets())
                 if rec is None:
                     return fail_result(
                         action, "preset_not_found", f"找不到预设: {args.name!r}",
@@ -287,7 +288,7 @@ async def cmd_env_async(
             elif psub == "instantiate":
                 overrides = _parse_overrides(getattr(args, "overrides", None))
                 resolver = _resolver(getattr(args, "bedrock_id", None))
-                spec = st.instantiate_preset(args.name, overrides, resolver=resolver)
+                spec = st.instantiate_preset(args.name, overrides, include_builtin=builtin_presets(), resolver=resolver)
                 data = {"spec": spec.to_dict()}
                 origin = getattr(args, "origin", None)
                 if origin:

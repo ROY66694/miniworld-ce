@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.12.0 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.13.0 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.12.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.13.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -71,6 +71,11 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
 
+> **v1.13.0 新增（2027-01-02 测试环境内置预设 + 边界矩阵验收）**
+> - `modgen env preset list/show/instantiate`、`env validate/plan/new --preset` 现在自动包含 4 套内置预设（随包分发，不写入用户 `presets.json`）：`empty_room`（5×4×5 石房，自动补光 12、锁刷怪）、`click_block`（3×3×3 石房 + 命名 `target_block` 自动点击）、`mob_cage`（5×4×5 石房 + 鸡 `chick` 玻璃限制笼 + 玩家角落看向鸡）、`action_pipeline`（3×3×3 石房 + `wait → click → wait → shot` 四步流水线）。内置预设每次返回深拷贝，`save-preset`/`PRESET_FIELDS` 已补 `actions` 字段可保留流水线；同名用户预设优先展示/实例化，内置预设不可删除，删掉同名用户预设后内置重新可见。
+> - 短命令：`modgen env new --preset empty_room` / `--preset mob_cage` 等；`preset list` 每项透传 `title/description`，`source:"builtin"` 可区分来源。
+> - 真机已验证（`modgen_test`）：4 套内置预设 `env new --preset → env end` 全套闭环；边界用例 `count=3` 同格围笼、`confine.top=false` 敞顶、悬空实体自动补玻璃底、未写 `at` 自动中心锚点、`at`+`confine:false` 多只自由生成、生物与限制笼重叠时结构化失败 `entity_placement_failed` 且无残留；`use_item` 对可放置地面消耗 1 蛋并生成生物，`env end` 扫描并清理。离线 `test_testenv*.py` **132 项**、全量 **267 项通过**。
+>
 > **v1.12.0 新增（2027-01-02 测试环境动作层扩展：actions[] 多步流水线）**
 > - 环境声明支持 `actions: [...]`（1..64 步，与单步 `action` 互斥；旧 `action` 兼容保留）。步骤类型：`click` / `ui_click` / `spawn_egg` / `use_item` / `wait` / `expect_log` / `shot` / `none`；字段：`target`、`button`、`wait`、`timeout`、`expect_log`（字符串或字符串数组）、`shot`（截图标签）、`spawn_egg_pad`、`item`、`count`（1..64）、`confirm`。`click`/`ui_click` 必填 `target`，`expect_log` 步骤必填 `expect_log`，`shot` 步骤必填 `shot`；`item`/`count` 仅 `use_item`，`confirm` 仅 `ui_click`，`spawn_egg_pad` 仅 `spawn_egg`。
 > - 流水线语义：按顺序逐步执行，任一步失败立即停（后续步骤不执行），环境保持 active；返回 `steps` / `total_steps` / `completed_steps` / `failed_step_index` / `failed_step` / `pipeline`；CLI 失败信封 `error.kind` 取失败步 `error_kind`、`stage:"action"`，`error.detail.action` 含同样诊断；环境仍 active，可 `modgen env act [环境ID]` 重跑。单步/旧 `action` 保持旧结果形状；`type:"none"` 跳过执行器。每个 `spawn_egg` 步骤可独立解析 `spawn_egg_pad`，同一地板格不同材质报 `conflict`，相同材质共用。
@@ -304,6 +309,7 @@ env act [环境ID]                                                   v1.12.0：�
 env end [环境ID] [--keep] | delete <环境ID> | use <环境ID> | list | show <环境ID>
 env save-preset <环境ID> <预设名> [--include a,b | --exclude a,b]
 env preset list | show <名> | save <名> <spec.json> [--include a,b | --exclude a,b] | delete <名> | instantiate <名> [--overrides '<JSON>']
+                                        v1.13.0：内置 empty_room / click_block / mob_cage / action_pipeline 自动可见；同名用户预设优先，内置不可删除。
                                         env 环境声明含 inner / enclosure / materials / protection / lighting / moblock / time / weather /
                                         player / objects / entities / action / actions / cleanup；new 保持 active，end 默认回原位+还原+清场，
                                         end --keep 存不可变快照，delete 强制清场删记录（含 kept）。new --preset 可直接套预设生成。

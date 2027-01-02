@@ -25,7 +25,7 @@ from .version import INSTANCE_SCHEMA, PRESET_SCHEMA, STORE_SCHEMA, TESTENV_VERSI
 
 PRESET_FIELDS = (
     "name", "inner", "enclosure", "materials", "protection", "lighting",
-    "moblock", "time", "weather", "player", "objects", "entities", "action", "cleanup", "experimental",
+    "moblock", "time", "weather", "player", "objects", "entities", "action", "actions", "cleanup", "experimental",
 )
 
 
@@ -350,18 +350,27 @@ class EnvStore:
                 "source": "user",
                 "updated_at": rec.get("updated_at"),
             }
+            if rec.get("title"):
+                item["title"] = rec.get("title")
+            if rec.get("description"):
+                item["description"] = rec.get("description")
             out.append(item)
         for name, rec in sorted((include_builtin or {}).items()):
             if name in doc["presets"]:
                 continue  # 同名用户预设优先展示；内置另用 source 区分保存
-            out.append({
+            item = {
                 "name": name,
                 "revision": rec.get("revision", 1),
                 "saved_fields": list(rec.get("saved_fields") or []),
                 "unspecified": list(rec.get("unspecified") or []),
                 "source": "builtin",
                 "updated_at": rec.get("updated_at"),
-            })
+            }
+            if rec.get("title"):
+                item["title"] = rec.get("title")
+            if rec.get("description"):
+                item["description"] = rec.get("description")
+            out.append(item)
         return out
 
     def save_preset(

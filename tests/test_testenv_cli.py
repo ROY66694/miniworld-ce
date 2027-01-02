@@ -132,7 +132,10 @@ class TestEnvCliTests(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(out["data"]["preset"]["saved_fields"], ["inner", "objects", "action"])
         out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="list"), store=self.store)
-        self.assertEqual([p["name"] for p in out["data"]["presets"]], ["click_base"])
+        by_name = {p["name"]: p for p in out["data"]["presets"]}
+        self.assertIn("click_base", by_name)
+        self.assertEqual(by_name["click_base"]["source"], "user")
+        self.assertEqual(by_name["empty_room"]["source"], "builtin")
         out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="show", name="click_base"), store=self.store)
         self.assertEqual(out["data"]["preset"]["spec"]["inner"], {"x": 3, "y": 3, "z": 3})
         out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="show", name="nope"), store=self.store)
@@ -208,6 +211,61 @@ class TestEnvCliTests(unittest.TestCase):
         out8 = cmd_env(_ns(env_cmd="validate", spec_file=str(self.spec_path), preset=None,
                            overrides='{"inner":[3,3,3]}', bedrock_id=None), store=self.store)
         self.assertEqual(out8["error"]["kind"], "invalid_args")
+
+    def test_builtin_presets_cli_flow_and_user_override(self):
+        names = {"empty_room", "click_block", "mob_cage", "action_pipeline"}
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="list"), store=self.store)
+        self.assertTrue(out["ok"], out)
+        items = {p["name"]: p for p in out["data"]["presets"]}
+        for name in names:
+            self.assertIn(name, items)
+            self.assertEqual(items[name]["source"], "builtin")
+            self.assertTrue(items[name].get("title"))
+            self.assertTrue(items[name].get("description"))
+        # show 内置预设：action_pipeline 含 actions 且 saved_fields 包含 actions
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="show", name="action_pipeline"), store=self.store)
+        self.assertTrue(out["ok"], out)
+        rec = out["data"]["preset"]
+        self.assertEqual(rec["source"], "builtin")
+        self.assertIn("actions", rec["saved_fields"])
+        self.assertEqual(len(rec["spec"]["actions"]), 4)
+        # instantiate 内置预设 + 覆盖 inner
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="instantiate", name="click_block",
+                          overrides='{"inner":[4,3,4]}', origin=[0, 80, 0], bedrock_id=None), store=self.store)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["data"]["spec"]["inner"], {"x": 4, "y": 3, "z": 4})
+        self.assertIn("plan", out["data"])
+        # validate / plan / new --dry-run 走内置预设短命令
+        out = cmd_env(_ns(env_cmd="validate", spec_file=None, preset="mob_cage", overrides=None, bedrock_id=None), store=self.store)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["data"]["normalized"]["entities"][0]["mob"], "鸡")
+        out = cmd_env(_ns(env_cmd="plan", spec_file=None, preset="action_pipeline", overrides=None,
+                          origin=[10, 150, 20], no_ops=False, bedrock_id=None), store=self.store)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(len(out["data"]["plan"]["state_plan"]["actions"]), 4)
+        out = cmd_env(_ns(env_cmd="new", spec_file=None, preset="empty_room", overrides=None,
+                          dry_run=True, origin=[10, 150, 20], alt=150, name=None,
+                          owid=None, world_id=None, keep=False, bedrock_id=None), store=self.store)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["data"]["plan"]["summary"]["inner"], {"x": 5, "y": 4, "z": 5})
+        # 内置不可删除
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="delete", name="empty_room"), store=self.store)
+        self.assertTrue(out["ok"])
+        self.assertFalse(out["data"]["deleted"])
+        # 同名用户预设覆盖内置展示；删除用户预设后内置恢复可见
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="save", name="click_block",
+                          spec_file=str(self.spec_path), include="inner", exclude=None), store=self.store)
+        self.assertTrue(out["ok"], out)
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="list"), store=self.store)
+        matches = [p for p in out["data"]["presets"] if p["name"] == "click_block"]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["source"], "user")
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="show", name="click_block"), store=self.store)
+        self.assertEqual(out["data"]["preset"]["source"], "user")
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="delete", name="click_block"), store=self.store)
+        self.assertTrue(out["data"]["deleted"])
+        out = cmd_env(_ns(env_cmd="preset", env_preset_cmd="show", name="click_block"), store=self.store)
+        self.assertEqual(out["data"]["preset"]["source"], "builtin")
 
     def test_instance_list_show(self):
         rec = self.store.create_instance(BASE_SPEC, [10, 150, 20], world_id="w1")

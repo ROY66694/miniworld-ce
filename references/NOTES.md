@@ -2279,4 +2279,16 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 6. **文档/版本/测试**：`SKILL.md` 增 `modgen env` 速查与 v1.10.0 说明，`README.md` 增 1.10.0 章节，`testmod.lua`/`test_params.lua`/`runlog.py`/`vdesk_viewer.ps1`/`installer` 默认版本升 1.10.0；离线单测 **238 项通过**。
 7. **发布**：`dist\MWCE-Setup-1.10.0.exe` 构建并静默覆盖安装；验收记录同步到 `ROY66694/docs` 的 `notes/2027-01-02-*.md` 与 `releases/v1.10.0-*.md`。
 
+---
+
+## ㊴ 1.13.0 测试环境内置预设与边界矩阵验收（2027-01-02）
+
+1. **内置预设**：新增 `modgen/mwce_testenv/builtin_presets.py`，提供 `empty_room` / `click_block` / `mob_cage` / `action_pipeline` 四套稀疏模板（`source="builtin"`、`title`、`description`、`saved_fields`/`unspecified`/`spec`），每次 `builtin_presets()` 返回深拷贝，不写入用户 `presets.json`。`click_block` 生成命名 `target_block` 并自动 `action.click`；`mob_cage` 生成鸡 `chick`（`at=[2,1,2]`、`confine:true`）并让玩家站在角落 `look_at:"chick"`；`action_pipeline` 跑 `wait 0.3 → click → wait 0.2 → shot action_pipeline` 四步。
+2. **store/CLI 接入**：`PRESET_FIELDS` 补 `actions`（`save-preset` 与内置模板可保留多步流水线）；`list_presets` 透传 `title/description`；`cli.py` 在 `_spec_from_args`、`preset list/show/instantiate` 传 `include_builtin=builtin_presets()`；`modgen.py` 的 `env validate/plan/new --preset` 与 `preset list` help 覆盖内置名。同名用户预设优先展示/实例化，内置不可删，删除同名用户预设后内置重新可见。
+3. **离线测试**：新增 `tests/test_testenv_builtin_presets.py`，更新 `tests/test_testenv_cli.py`（列表含内置、用户覆盖、不可删、删除后恢复）；`test_testenv*.py` **132 项**、全量 `discover` **267 项通过**（约 24.1s）。
+4. **真机内置预设（`modgen_test`，owid=83491291913127）**：`empty_room`（origin `236,150,800`、5×4×5、build 194/194、lighting 12、end 清 194/294）；`click_block`（3×3×3、build 99/99、目标 `[236,151,800]` 方块 104、click 命中 3 轮）；`action_pipeline`（3×3×3、4/4 步成功，截图 `modgen/logs/snaps/20270102_152136_action_pipeline.png`）；`mob_cage`（5×4×5、鸡 objid `4296497410` 位于 `[238.5,151,802.5]`、四壁/顶玻璃 632、底石 104、end 清 199/294 并 despawn）。
+5. **边界矩阵真机**：`b_count3` 同格 `count=3` 限制笼生成 3 只均存活、`env use` 校验 `checked=3, rebuilt=0`、end 全 despawn；`b_top_open` `confine.top=false` 顶部保持空气并给未封顶 warning；`b_bottom_air` 实体悬空 `[2,2,2]` 自动补玻璃底（`entity_cage=6`）；`b_no_at_confine` 未写 `at/anchor` 自动落中心 `[2,1,2]`；`b_at_noconfine_multi_free` `at=[3,1,3], count=2, confine:false` 不建笼、生成 2 只并全清理；`b_conflict_cage_entity` 生物落点与限制笼重叠返回 `entity_placement_failed`（`stage=new`），无方块残留、`env list` 无新增。
+6. **`use_item` 真机复核**：`b_use_item` 给 2 个嘟嘟鸟蛋（itemdef 13400）后右键；准星对墙时 `ok=true/clicked=true` 但不消耗不生成（既有口径：不校验手持/触发结果）；瞄准地面后重跑，蛋数 4→5、生成 1 只生物，`env end` 由 `discovered_objids` 清扫（area 1→0）。真机过程中一次角色死亡界面（原因未查明，`player_returned=true`）由 UI「继续尝试」免费复活后恢复；随后复跑 `empty_room` 建/清场后 100 血、`state=play`，未复现。
+7. **未验证/后续**：`ui_click` 绑定 ScriptDev 的 Lua 回调端到端仍未实测（当前世界 `ui_script_count=0`）；后续路线为 experimental 字段、长时/性能测试等。
+
 

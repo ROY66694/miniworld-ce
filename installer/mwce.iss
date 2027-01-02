@@ -6,7 +6,7 @@
 ;   - 真正的环境配置逻辑在 install_config.ps1（安装后执行），卸载清理在 uninstall_cleanup.ps1（卸载前弹窗勾选）
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.12.0"
+  #define MyAppVersion "1.13.0"
 #endif
 #define MyAppName "MWCE"
 #define MyAppPublisher "ROY66694"
