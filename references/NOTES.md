@@ -2291,4 +2291,35 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 6. **`use_item` 真机复核**：`b_use_item` 给 2 个嘟嘟鸟蛋（itemdef 13400）后右键；准星对墙时 `ok=true/clicked=true` 但不消耗不生成（既有口径：不校验手持/触发结果）；瞄准地面后重跑，蛋数 4→5、生成 1 只生物，`env end` 由 `discovered_objids` 清扫（area 1→0）。真机过程中一次角色死亡界面（原因未查明，`player_returned=true`）由 UI「继续尝试」免费复活后恢复；随后复跑 `empty_room` 建/清场后 100 血、`state=play`，未复现。
 7. **未验证/后续**：`ui_click` 绑定 ScriptDev 的 Lua 回调端到端仍未实测（当前世界 `ui_script_count=0`）；后续路线为 experimental 字段、长时/性能测试等。
 
+---
+
+## ㊵ 1.13.x UI 界面脚本数据绑定打通 + `ui_click` 回调端到端真机验收（2027-01-02）
+
+1. **背景**：v1.12.0 的 `ui_click` 只验证了点击真实 GButton，未验证「点击 → 界面 ScriptDev Lua 回调」；历史创建界面脚本只能点 UI 编辑器顶栏「脚本」按钮（P0 红线，会拉起 VisualCode 卡死 `minigameapp`）。MCP `create_component(component_scope="ui")` 建的 ScriptDev 不绑定 UI 工程，`--open-ui` 不 boot。
+2. **官方数据绑定路径（解密源码 + 运行时确认）**：
+   - 组件资源：`GetInst("UGCCommon"):CreateTriggerScriptID()` → `UGCGetInst("ComponentsMgr"):AddMapScriptInfo(sid, ComponentSourceType.ScriptDev, {ObjType.UI}, displayName)` → `CreateScriptDefalutFile(sid, {ObjType.UI}, displayName)`；`ObjType.UI` 的默认模板是 `TemplateUI`（`GetScriptDefalutCode({ObjType.UI})` 约 2.8KB）。`UGCGetInst("UGCCommon")` 为 nil（要 `GetInst`），`UGCGetInst("UIProjectLibMgr")` 为 nil。
+   - 场景树绑定：`UGCGetInst("UIObjectMgr")._uiProjects[uiid]` 是 UI 工程对应的场景树节点（table，非 userdata）。`node:SerializeTo(t, SceneTreeDefine.SerializeType.NormalSerialize)` 能看到 `components` 列表（原有 `UIProjectSet` + ScriptDev）；`node:CreateComponent(sid)` 直接把 ScriptDev 挂进该节点，`uo:SetUICmpRef(sid, uiid, true)` 维护 cmpRef。
+   - 落盘：`uo:OnSaveEditData(uiid)` + `uo:OnSaveEditData()` + 当前打开模型 `GetInst("UIEditorModelManager"):getCurOpenModel().data.pUIProject:Save()`；观察 `customui\userdefault\<uiid>\project.proj`（1857→1858 B）与 `ugc\scene\prefabs\ui\<uiid>.uprefab`（941 B）同步更新；`uo:ReadData(uid).treeData.components` 回读包含 sid。`ui-script create` 返回 `save:"tree=true,scene=true,proj=true"`。
+   - 必须先用 `ui_project open_editor` 打开工程（`_uiProjects[uiid]` 才在内存里）。
+3. **新增 CLI（`modgen/modgen.py`）**：
+   - `ui-script create --uiid <U> [--display-name N] [--file x.lua] [--force]`：打开编辑器 → 绑定 Lua 检查已有 c* 组件（默认复用返回 `existing:true`，`--force` 才新建）→ 新建/绑定/落盘 → 可选 `component_code save check:true`。`--file` 有静态检查 error 会在打开编辑器前直接拦截。
+   - `ui-script bind --uiid <U> --script-id c... [--file x.lua]`：已有 ScriptDev 绑定到 UI 工程。
+   - `ui list`：新增 `bound_script_components` / `ui_script_components[].bound_uiids`，`script_components` 优先实际绑定再补 id 前缀。
+   - `ui-script get/save --uiid <U>`：先查实际绑定（`matched_by:"bound"`），不再依赖 id 前缀/源码含 uiid。
+   - 离线测试：新增 `tests/test_ui_script_bind.py` 10 项（bound map 解析、bound 优先、前缀回退、create 成功/幂等/写文件/静态拦截、bind 缺参/传 sid、ui list 绑定展示）；全量 `discover` **277 tests OK**（约 28.7s）。
+4. **真机验收 A（手工数据路径，`modgen_test` owid=83491291913127）**：
+   - 用此前已落盘的临时 UI 工程 `mwce_uicallback_tmp`（uiid `7726115059860757415-9305`，重启进世界后 `modgen ui list` 自动重新索引并 `modgen ui open` 成功）做绑定；新建 ScriptDev `c77261199002889000079306`（`MWCE界面回调`），`CreateComponent` 后 `SerializeTo` 看到 components=[UIProjectSet, c7726...79306]；`ui list` 显示 `script_components=[c7726...]`、`bound_uiids=[7726...-9305]`。回调代码 `OnStart` print `[MWCEUICB] ONSTART` + `AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick, "7726115059860757415-9305_4")`；`modgen run --script testmod.lua --name mwtest --keep-playing --open-ui <uiid> --timeout 12 --log-tag MWTEST` 日志出 `[MWCEUICB] ONSTART` 与 `REG ok=true err=nil`；`fgui` 点「确认」后日志出 `[MWCEUICB] HIT CoustomUI=7726...-9305 CurEventParam=table: ... btnelenemt=7726...-9305_4 eventType=UI.Button.NewClick eventobjid=1422`。说明脚本随 UI 打开自动 boot，且 `UIButtonClick` 事件确实能到达 Lua。
+5. **真机验收 B（新命令全链路，临时 UI + 回调 + testenv `ui_click`）**：
+   - `modgen ui create --name mwce_bindtest --template dialog_panel` → uiid `7726121704175164327-9308`（6 节点，button `mcp_dialog_choice_buy` id `7726121704175164327-9308_5`，text `看看商品`）。
+   - `modgen ui-script create --uiid 7726121704175164327-9308 --display-name MWCE绑定测试 --file mwce_bindtest_cb.lua` → `ok=true, component_id=c77261217814845756559310, created=true, bound=true, listed=true, save="tree=true,scene=true,proj=true", saved=true, bytes=663`；再次 create 返回 `existing=true, created=false, already_bound=true, bound_scripts=[...]`（幂等）；`bind --script-id 同` 返回 `already_bound=true`；`ui-script get --uiid` 返回 `matched_by:"bound"`。
+   - `modgen run --script testmod.lua --name mwtest --keep-playing --open-ui 7726121704175164327-9308 --timeout 12 --log-tag MWTEST` → `phase=passed`、`other_component_errors=[]`，日志见 `[MWCEB2] ONSTART` / `[MWCEB2] REG ok=true err=nil`。
+   - `modgen env new --preset empty_room --overrides '{"actions":[{"type":"ui_click","target":"name:7726121704175164327-9308_5","expect_log":["[MWCEB2] HIT"],"wait":0.3},{"type":"shot","shot":"uicb_cli_e2e"}]}'` → `ok=true, total=4511ms, steps 2/2`；`ui_click` 命中 GButton（`name_path=.../7726121704175164327-9308_5 text=看看商品`、`via=InputProcessor:simulateClick`），`matched_logs[0]={expect:"[MWCEB2] HIT", hit:true, count:1, sample:"... [MWCEB2] HIT CoustomUI=7726121704175164327-9308 ... CustomUI=7726121704175164327-9308 btnelenemt=7726121704175164327-9308_5 eventType=UI.Button.NewClick eventobjid=142264"}`；截图 `20270102_161912_uicb_cli_e2e.png`。
+   - 清场：`env delete env@v1` → `cleanup.cleared=194, verified=true, player_returned=true`（仓库版 env store 也清理）；`ui delete --uiid` 两个临时 UI 均 ok（`ui list total=0`），再 `modgen delete --uiid c77261217814845756559310` 与 `c77261199002889000079306` 删除草稿 ScriptDev，`modgen list` 只剩 `mwtest`/`tp_probe`。
+6. **踩坑 / 注意**：
+   - `UGCGetInst("UIProjectLibMgr")` 是全局 userdata 而非 `UGCGetInst`；不要对其方法循环枚举未确认参数（历史上 `GetProjectCount(0..7)` 直接把 `minigameapp.exe` 打崩）。
+   - 重启后 `modgen ui list` 初期曾 `total=0`，重新进世界后从磁盘自动重新索引；`modgen ui open` 前先确认工程在列表中。
+   - 进入试玩后 `modgen state` 的 `isEditorMode` 变为 false；用 `ensure_editor(b)` 点 `m2_EditorBackBtn` 可返回编辑器（约 1 次 click）。
+   - `modgen run --open-ui` 试玩时，之前绑定过且 `bound_to_scene=true` 的其它 UI 脚本也可能同时 OnStart（验收 A 的旧工程脚本与验收 B 新脚本同秒打印 ONSTART），不影响断言，但用 `--expect_log` 时要用脚本独有标记。
+   - 验收后临时 UI 工程已删，但 UI 脚本资源条目需另行 `modgen delete --uiid <scriptId>`；`ui delete` 不会自动删 ScriptDev 组件。
+7. **未验证/下一步**：`use_item` 对墙无消耗/无生成但返回 ok=true 的行为仍按既有口径不校验；experimental 字段、长时/性能测试、ui_click `confirm:true` 受保护节点场景未在本轮复测。
 

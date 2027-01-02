@@ -4952,6 +4952,91 @@ local ok, err = pcall(function() mgr:SaveCurMap() end)
 return "OK\t" .. tostring(ok) .. "\t" .. tostring(err)
 """
 
+# v1.13.x：UI 工程 → 界面 ScriptDev 的官方数据绑定（不点 UI 编辑器顶栏「脚本」按钮）
+# 绑定关系存在 UIObjectMgr._uiProjects[uiid] 这个场景树节点上：CreateComponent(scriptId) 后
+# OnSaveEditData(uiid) + pUIProject:Save() 落盘；试玩打开该 UI 时会自动启动组件、派发 UIButtonClick。
+UI_SCRIPT_BOUND_MAP_LUA = r"""
+local out = {}
+local uo = UGCGetInst("UIObjectMgr")
+local map = uo and uo._uiProjects
+if type(map) == "table" then
+  for uid, node in pairs(map) do
+    local ok, d = pcall(function()
+      local t = {}
+      node:SerializeTo(t, SceneTreeDefine.SerializeType.NormalSerialize)
+      return t
+    end)
+    if ok and type(d) == "table" and type(d.components) == "table" then
+      for _, c in ipairs(d.components) do
+        local name = type(c) == "table" and c.name or nil
+        if name and tostring(name):sub(1, 1) == "c" then
+          out[#out + 1] = tostring(uid) .. "\t" .. tostring(name)
+        end
+      end
+    end
+  end
+end
+return table.concat(out, "\n")
+"""
+
+UI_SCRIPT_BIND_LUA = r"""
+local uid = __UIID__
+local disp = __DISP__
+local want_sid = __SID__
+local force = __FORCE__
+local uo = UGCGetInst("UIObjectMgr")
+local node = uo and uo._uiProjects and uo._uiProjects[uid]
+if type(node) ~= "table" then return "ERR\tui_project_not_loaded\t" .. tostring(uid) end
+local existing = {}
+local okd, d = pcall(function()
+  local t = {}
+  node:SerializeTo(t, SceneTreeDefine.SerializeType.NormalSerialize)
+  return t
+end)
+if okd and type(d) == "table" and type(d.components) == "table" then
+  for _, c in ipairs(d.components) do
+    local name = type(c) == "table" and c.name or nil
+    if name and tostring(name):sub(1, 1) == "c" then existing[#existing + 1] = tostring(name) end
+  end
+end
+local sid = want_sid
+local created = false
+if (not sid or sid == "") and (not force) and #existing > 0 then
+  return "EXISTS\t" .. table.concat(existing, ",")
+end
+local cm = UGCGetInst("ComponentsMgr")
+if not sid or sid == "" then
+  sid = GetInst("UGCCommon"):CreateTriggerScriptID()
+  local selectType = {ObjType.UI}
+  local ok1, e1 = pcall(function() cm:AddMapScriptInfo(sid, ComponentSourceType.ScriptDev, selectType, disp) end)
+  if not ok1 then return "ERR\tadd_script_info\t" .. tostring(e1) .. "\t" .. tostring(sid) end
+  local ok2, e2 = pcall(function() cm:CreateScriptDefalutFile(sid, selectType, disp) end)
+  if not ok2 then return "ERR\tcreate_default_file\t" .. tostring(e2) .. "\t" .. tostring(sid) end
+  created = true
+else
+  local info = cm and cm.scriptInfo and cm.scriptInfo[sid]
+  if not info then return "ERR\tscript_not_found\t" .. tostring(sid) end
+end
+local already = false
+for _, id in ipairs(existing) do if id == sid then already = true end end
+if not already then
+  local okc, ec = pcall(function() return node:CreateComponent(sid) end)
+  if not okc then return "ERR\tcreate_component\t" .. tostring(ec) .. "\t" .. tostring(sid) end
+end
+pcall(function() uo:SetUICmpRef(sid, uid, true) end)
+local save_parts = {}
+local ok1, r1 = pcall(function() return uo:OnSaveEditData(uid) end)
+save_parts[#save_parts + 1] = "tree=" .. tostring(ok1 and r1 ~= false)
+local ok2, r2 = pcall(function() return uo:OnSaveEditData() end)
+save_parts[#save_parts + 1] = "scene=" .. tostring(ok2 and r2 ~= false)
+local okp, rp = true, nil
+local mm = GetInst("UIEditorModelManager")
+local m = mm and mm:getCurOpenModel()
+if m and m.data and m.data.pUIProject then okp, rp = pcall(function() return m.data.pUIProject:Save() end) end
+save_parts[#save_parts + 1] = "proj=" .. tostring(okp and rp ~= false)
+return "OK\t" .. tostring(sid) .. "\t" .. tostring(created) .. "\t" .. tostring(already) .. "\t" .. table.concat(save_parts, ",")
+"""
+
 # PickUpPicStatus（luascript/ugc/resource/ugcmapresourceimport.lua 实测 dump）
 IMG_STATUS_HINT = {
     "0": "成功", "1": "待命名", "2": "完成", "3": "取消/没选到文件", "4": "图片内容已存在(md5 重复)",
@@ -5011,17 +5096,45 @@ def _ui_script_candidates(comps):
     return [c for c in comps if c.get("kind") == "script" and not c.get("attached", True)]
 
 
+def _parse_ui_bound_map(txt):
+    """解析 UI_SCRIPT_BOUND_MAP_LUA 输出（每行 uid\\tscriptId）。返回 {uid: [sid, ...]}。"""
+    out = {}
+    if not isinstance(txt, str):
+        return out
+    for line in txt.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) < 2 or not parts[1].startswith("c"):
+            continue
+        out.setdefault(parts[0], [])
+        if parts[1] not in out[parts[0]]:
+            out[parts[0]].append(parts[1])
+    return out
+
+
+async def _ui_bound_map(b):
+    """读当前内存里各 UI 工程场景树节点真正绑定的界面脚本 id（best-effort）。"""
+    try:
+        return _parse_ui_bound_map(await b.lua(UI_SCRIPT_BOUND_MAP_LUA))
+    except Exception:
+        return {}
+
+
 async def _find_ui_script_component(b, comps, uiid=None, script_id=None):
     """找 UI 工程对应的「界面脚本」（ScriptDev 组件）。返回 (comp_or_None, matched_by)。
 
-    匹配顺序：--script-id 直接用 → id 前缀 c<uiid 的 uid 段> → 读候选组件源码找里面出现的 uiid 字符串
-    → 只有一个候选用它。
+    匹配顺序：--script-id 直接用 → UIObjectMgr 场景树节点实际绑定的组件（bound）
+    → id 前缀 c<uiid 的 uid 段> → 读候选组件源码找里面出现的 uiid 字符串 → 只有一个候选用它。
     """
     if script_id:
         c = next((x for x in comps if x["uiid"] == script_id), None)
         return (c or {"uiid": script_id, "display_name": "?", "kind": "script", "attached": False}), "script-id"
     if not uiid:
         return None, "no-uiid"
+    by_id = {c["uiid"]: c for c in comps}
+    bound = (await _ui_bound_map(b)).get(str(uiid)) or []
+    for sid in bound:
+        if sid in by_id and by_id[sid].get("kind") == "script" and not by_id[sid].get("attached", True):
+            return by_id[sid], "bound"
     cands = _ui_script_candidates(comps)
     base = str(uiid).split("-")[0]
     hit = [c for c in cands if base and c["uiid"].startswith("c" + base)]
@@ -5085,18 +5198,30 @@ async def cmd_ui(b, args):
         except Exception:
             comps = []
         ui_scripts = [c for c in comps if c.get("kind") == "script" and not c.get("attached", True)]
+        ui_script_ids = {c["uiid"] for c in ui_scripts}
+        bound_map = await _ui_bound_map(b)
+        bound_uiids_by_script = {}
+        for _u, _sids in bound_map.items():
+            for _sid in _sids:
+                bound_uiids_by_script.setdefault(_sid, [])
+                if _u not in bound_uiids_by_script[_sid]:
+                    bound_uiids_by_script[_sid].append(_u)
         for p in projects:
             pid = str(p.get("uiid") or p.get("uuid") or "")
             base = pid.split("-")[0]
-            p["script_components"] = [c["uiid"] for c in ui_scripts
-                                      if base and c["uiid"].startswith("c" + base)]
+            prefix = [c["uiid"] for c in ui_scripts
+                      if base and c["uiid"].startswith("c" + base)]
+            bound = [sid for sid in bound_map.get(pid, []) if sid in ui_script_ids]
+            p["script_components"] = list(dict.fromkeys(bound + prefix))
+            p["bound_script_components"] = bound
         return {"ok": True, "editor_open": r.get("editor_open"), "total": r.get("total"),
                 "projects": projects,
-                "ui_script_components": [{"uiid": c["uiid"], "display_name": c["display_name"]}
+                "ui_script_components": [{"uiid": c["uiid"], "display_name": c["display_name"],
+                                          "bound_uiids": bound_uiids_by_script.get(c["uiid"], [])}
                                          for c in ui_scripts],
                 "hint": "界面脚本 = 独立 ScriptDev 组件（不挂世界对象，世界 list 看不到）。"
-                        "projects[].script_components 是按 id 前缀配的；配不上时用 "
-                        "`ui-script get --uiid <UI工程uiid>`（会读源码里出现的 uiid 自动找）或 --script-id 指定。",
+                        "projects[].script_components 优先取场景树节点实际绑定的组件，再补 id 前缀匹配；"
+                        "配不上时用 `ui-script get --uiid <UI工程uiid>`（会读实际绑定/源码 uiid 自动找）或 --script-id 指定。",
                 "raw_keys": list(r.keys())[:8]}
 
     if act == "create":
@@ -5227,11 +5352,90 @@ async def cmd_ui(b, args):
                 out["saved"] = sv.get("saved")
         return out
 
-    # ---- ui-script get/save：UI 界面脚本（ScriptDev 组件）读写 CLI（P1-6）----
+    # ---- ui-script get/save/create/bind：UI 界面脚本（ScriptDev 组件）读写 CLI（P1-6）----
     if act == "ui-script":
         sub = getattr(args, "ui_script_cmd", None) or "get"
-        comps = await list_components(b)
         t_uiid = getattr(args, "uiid", None)
+        if sub in ("create", "bind"):
+            if not t_uiid:
+                return {"ok": False, "action": "ui-script", "ui_script_cmd": sub,
+                        "error": "ui-script %s 需要 --uiid <UI工程uiid>" % sub}
+            bind_sid = getattr(args, "script_id", None)
+            if sub == "bind" and not bind_sid:
+                return {"ok": False, "action": "ui-script", "ui_script_cmd": "bind",
+                        "error": "ui-script bind 需要 --script-id <ScriptDev组件id c...>"}
+            fpath = getattr(args, "file", None)
+            src, code, issues = "", None, []
+            if fpath:
+                src = os.path.abspath(os.path.expanduser(fpath))
+                if not os.path.isfile(src):
+                    return {"ok": False, "action": "ui-script", "ui_script_cmd": sub,
+                            "error": "找不到文件: %s" % fpath}
+                code = read_text(src)
+                issues = static_check_lua(code)
+                errs = [x for x in issues if x.get("severity") == "error"]
+                if errs and not getattr(args, "allow_static", False):
+                    return {"ok": False, "action": "ui-script", "ui_script_cmd": sub,
+                            "component_id": None, "file": src, "static_issues": issues,
+                            "error": "静态检查未通过：%s（确认要写就加 --allow-static）" % errs[0]["message"]}
+            try:
+                r_open = await b.call("ui_project", {"action": "open_editor", "uiid": t_uiid})
+            except ToolError as e:
+                return {"ok": False, "action": "ui-script", "ui_script_cmd": sub, "uiid": t_uiid,
+                        "error": "打开 UI 编辑器失败: %s" % e.message[:400]}
+            disp = getattr(args, "display_name", None) or "界面脚本"
+            lua_code = (UI_SCRIPT_BIND_LUA
+                        .replace("__UIID__", lua_str(t_uiid))
+                        .replace("__DISP__", lua_str(disp))
+                        .replace("__SID__", lua_str(bind_sid or ""))
+                        .replace("__FORCE__", "true" if getattr(args, "force", False) else "false"))
+            try:
+                raw = await b.lua(lua_code)
+            except ToolError as e:
+                return {"ok": False, "action": "ui-script", "ui_script_cmd": sub, "uiid": t_uiid,
+                        "error": "UI 脚本绑定调用失败: %s" % e.message[:500]}
+            parts = str(raw or "").strip().split("\t")
+            if parts and parts[0] == "EXISTS":
+                bound = [x for x in (parts[1].split(",") if len(parts) > 1 else []) if x]
+                return {"ok": True, "action": "ui-script", "ui_script_cmd": sub, "uiid": t_uiid,
+                        "component_id": bound[0] if bound else None, "existing": True, "created": False,
+                        "already_bound": True, "bound_scripts": bound,
+                        "opened_editor": r_open.get("opened_editor") or r_open.get("opened"),
+                        "hint": "该 UI 工程已绑定界面脚本；改代码用 `ui-script save --uiid <uiid> --file x.lua`，"
+                                "确实要再加一个用 --force。"}
+            if not parts or parts[0] != "OK":
+                return {"ok": False, "action": "ui-script", "ui_script_cmd": sub, "uiid": t_uiid,
+                        "error_kind": parts[1] if len(parts) > 1 else "unknown",
+                        "error": "；".join(parts[1:]) or str(raw)[:400]}
+            sid = parts[1]
+            created = len(parts) > 2 and parts[2] == "true"
+            already_bound = len(parts) > 3 and parts[3] == "true"
+            save_detail = parts[4] if len(parts) > 4 else ""
+            try:
+                comps2 = await list_components(b)
+            except Exception:
+                comps2 = []
+            comp2 = next((c for c in comps2 if c.get("uiid") == sid), None)
+            out = {"ok": True, "action": "ui-script", "ui_script_cmd": sub, "uiid": t_uiid,
+                   "component_id": sid, "display_name": comp2.get("display_name") if comp2 else disp,
+                   "created": created, "already_bound": already_bound, "existing": not created,
+                   "bound": True, "listed": comp2 is not None, "save": save_detail,
+                   "opened_editor": r_open.get("opened_editor") or r_open.get("opened")}
+            if code is not None:
+                out.update({"file": src, "bytes": len(code.encode("utf-8")), "static_issues": issues})
+                try:
+                    r = await b.call("component_code", {"action": "save", "component_id": sid,
+                                                        "content": code,
+                                                        "check": not getattr(args, "no_check", False)})
+                except ToolError as e:
+                    out["ok"] = False
+                    out["error"] = "组件已创建并绑定，但写代码失败: %s" % e.message[:500]
+                    return out
+                res = r.get("result") if isinstance(r, dict) else r
+                out["saved"] = r.get("saved", True) if isinstance(r, dict) else True
+                out["result"] = res if isinstance(res, str) else json.dumps(r, ensure_ascii=False)[:400]
+            return out
+        comps = await list_components(b)
         s_id = getattr(args, "script_id", None)
         comp, how = await _find_ui_script_component(b, comps, t_uiid, s_id)
         if comp is None:
@@ -6507,7 +6711,7 @@ def add_run_args(p):
 
 
 def _add_ui_script_parsers(p_parent):
-    """给 `ui ui-script` 和顶层 `ui-script` 共用：get / save 两个子命令。"""
+    """给 `ui ui-script` 和顶层 `ui-script` 共用：get / save / create / bind 子命令。"""
     uiss = p_parent.add_subparsers(dest="ui_script_cmd")
     uisg = uiss.add_parser("get", help="读界面脚本源码：--uiid <UI工程uiid> [--file out.lua]")
     uisg.add_argument("--uiid", default=None, help="UI 工程 uiid（如 7720...-9800）；配合 --script-id 可省")
@@ -6521,6 +6725,22 @@ def _add_ui_script_parsers(p_parent):
     uissv.add_argument("--no-check", dest="no_check", action="store_true", help="不传 check:true（默认会传，让游戏做语法检查）")
     uissv.add_argument("--allow-static", dest="allow_static", action="store_true", help="忽略 Python 静态检查错误")
     add_out(uissv)
+    uisc = uiss.add_parser("create", help="建一个 ScriptDev 并绑定到 UI 工程（官方数据路径，不点顶栏「脚本」按钮）")
+    uisc.add_argument("--uiid", required=True, help="UI 工程 uiid")
+    uisc.add_argument("--display-name", dest="display_name", default=None, help="组件显示名（默认 界面脚本）")
+    uisc.add_argument("--file", default=None, help="可选：创建后立即写入这段界面脚本代码（.lua）")
+    uisc.add_argument("--force", action="store_true", help="工程已有绑定脚本时仍强制新建一个")
+    uisc.add_argument("--no-check", dest="no_check", action="store_true", help="写代码时不传 check:true")
+    uisc.add_argument("--allow-static", dest="allow_static", action="store_true", help="忽略 Python 静态检查错误")
+    add_out(uisc)
+    uisb = uiss.add_parser("bind", help="把已有 ScriptDev 组件绑定到 UI 工程并保存")
+    uisb.add_argument("--uiid", required=True, help="UI 工程 uiid")
+    uisb.add_argument("--script-id", dest="script_id", required=True, help="已有 ScriptDev 组件 id（c...）")
+    uisb.add_argument("--display-name", dest="display_name", default=None, help="（仅新建时用，bind 忽略）")
+    uisb.add_argument("--file", default=None, help="可选：绑定后立即写入这段界面脚本代码（.lua）")
+    uisb.add_argument("--no-check", dest="no_check", action="store_true", help="写代码时不传 check:true")
+    uisb.add_argument("--allow-static", dest="allow_static", action="store_true", help="忽略 Python 静态检查错误")
+    add_out(uisb)
     return p_parent
 
 
@@ -7010,7 +7230,7 @@ def build_parser():
     add_out(ugo)
 
     # ---- ui-script：UI 工程的「界面脚本」（ScriptDev 组件）读写 CLI（P1-6）----
-    uis = us.add_parser("ui-script", help="UI 界面脚本（ScriptDev 组件）读写：get / save")
+    uis = us.add_parser("ui-script", help="UI 界面脚本（ScriptDev 组件）：get / save / create / bind")
     _add_ui_script_parsers(uis)
 
     # ---- ui test-open：试玩中直接给玩家开 UI（P1-11 钩子）----
@@ -7042,7 +7262,7 @@ def build_parser():
     add_out(ui_img)
 
     # 顶层别名：`modgen ui-script get/save ...`（= `modgen ui ui-script get/save ...`）
-    _add_ui_script_parsers(sub.add_parser("ui-script", help="UI 界面脚本（ScriptDev 组件）读写：get / save（顶层别名，同 ui ui-script）"))
+    _add_ui_script_parsers(sub.add_parser("ui-script", help="UI 界面脚本（ScriptDev 组件）：get / save / create / bind（顶层别名，同 ui ui-script）"))
 
     # ---- base：v0 底座（离线 manifest/selftest + 会话信息 + 内置动作执行）----
     bap = sub.add_parser("base", help="底座 v0：能力清单 / 会话信息 / 离线自检 / 内置动作执行")
@@ -7204,6 +7424,14 @@ def _modgen_summary(args, out):
         if uss == "get":
             return "读界面脚本 %s「%s」→ %s 行 %sB" % (out.get("component_id"), out.get("display_name"),
                                                     out.get("lines"), out.get("bytes"))
+        if uss in ("create", "bind"):
+            if not out.get("ok"):
+                return "UI 脚本%s失败：%s" % ("新建" if uss == "create" else "绑定", str(out.get("error") or "")[:120])
+            return "%s界面脚本 %s「%s」→ 已绑定%s%s" % (
+                "新建并绑定" if out.get("created") else ("绑定" if uss == "bind" else "复用"),
+                out.get("component_id"), out.get("display_name"),
+                "，代码已写入" if out.get("saved") else "",
+                ("（%sB）" % out.get("bytes")) if out.get("bytes") else "")
         return "写界面脚本 %s「%s」→ saved=%s %sB" % (out.get("component_id"), out.get("display_name"),
                                                    out.get("saved"), out.get("bytes"))
 
@@ -7244,6 +7472,14 @@ def _modgen_summary(args, out):
             if uss == "get":
                 return "读界面脚本 %s「%s」→ %s 行 %sB" % (out.get("component_id"), out.get("display_name"),
                                                         out.get("lines"), out.get("bytes"))
+            if uss in ("create", "bind"):
+                if not out.get("ok"):
+                    return "UI 脚本%s失败：%s" % ("新建" if uss == "create" else "绑定", str(out.get("error") or "")[:120])
+                return "%s界面脚本 %s「%s」→ 已绑定%s%s" % (
+                    "新建并绑定" if out.get("created") else ("绑定" if uss == "bind" else "复用"),
+                    out.get("component_id"), out.get("display_name"),
+                    "，代码已写入" if out.get("saved") else "",
+                    ("（%sB）" % out.get("bytes")) if out.get("bytes") else "")
             return "写界面脚本 %s「%s」→ saved=%s %sB" % (out.get("component_id"), out.get("display_name"),
                                                        out.get("saved"), out.get("bytes"))
         if sub == "test-open":

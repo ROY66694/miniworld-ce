@@ -319,6 +319,13 @@ $mg = '<PKG>\modgen\modgen.py'
 7. **2027-01-01 Windows 真机验收（清单 1–7 全过）顺手修掉 8 处**：① `runlog.close_round` 在 Windows 上删仍打开中的 `current.txt` 被 PermissionError 吞掉 → 句柄外再删；② 监视窗会话字段读 `state.json.session_id`（回退 `agent.json.session`）；③ `vdesk.py _send_queue` 读完 `resp\<id>.txt` 即删；④ 监视窗 `Send-AgentCmd` 同样删 resp；⑤ 监视窗接管联锁加 1.7s 自回声窗口（`OwnEchoUntil`），自己连点不再被自己刚发的命令误判「AI 正在操作」；⑥ agent 进程不在（子会话断连/被杀）→ 监视窗立刻写 `<round>\agent_dead` + emit `[vdesk/agent][warn]`，判定立刻红字「卡住：agent … 不在了」不等 30/60s；⑦ `runlog.py status_info` 读 `agent_dead` 立刻判 stuck（末事件去重）；⑧ `vdesk.py viewer` 用 `CREATE_NO_WINDOW` 拉起，不再挂住调用方 shell。单测 `tests\test_runlog.py` 增至 9 项全过。详见 `references\NOTES.md` ㉖⑧。
 8. 安装包：`dist\MWCE-Setup-1.3.0.exe`（3.03 MB，2027-01-01 含上述修复重建；构建会打印 SHA256，具体值记在该次 git 提交说明里——因为文档本身进包，写进 README 会自指对不上）；已静默覆盖安装到本机，安装后文件与仓库哈希一致、`config.local.json` 保留（`vdesk_blank_password=true` 等），并用新装文件 `restart → status → stop` 冒烟通过（session 6 起来又注销、轮次 closed、current.txt 清除、无残留游戏进程）。
 
+## 2027-01-02 更新（㊵：1.13.x 未发版 — UI 界面脚本数据绑定打通 + `ui_click` 回调端到端真机验收）
+
+1. **数据绑定路径**：`UIObjectMgr._uiProjects[uiid]:CreateComponent(scriptId)` + `SetUICmpRef` + `OnSaveEditData(uiid)` + `pUIProject:Save()`；ScriptDev 由 `GetInst("UGCCommon"):CreateTriggerScriptID()` → `ComponentsMgr:AddMapScriptInfo(..., ComponentSourceType.ScriptDev, {ObjType.UI}, displayName)` → `CreateScriptDefalutFile(...)` 创建，全程不点 UI 编辑器顶栏「脚本」按钮（P0 红线仅保留为禁止项）。
+2. **新增命令**：`modgen ui-script create --uiid U [--display-name N] [--file x.lua] [--force]`（新建 ScriptDev + 绑定 + 落盘 + 可选写代码；已有绑定默认复用）、`modgen ui-script bind --uiid U --script-id c... [--file x.lua]`；`ui list` 增加 `bound_script_components` / `bound_uiids`；`ui-script get/save --uiid` 优先按实际绑定匹配（`matched_by:"bound"`）。
+3. **真机验收**：`modgen_test` 中手工路径与 CLI 路径均端到端通过；`ui create --template dialog_panel` → `ui-script create --file ...` → `modgen run --open-ui` 见 `ONSTART`/`REG ok=true` → `env new --preset empty_room --overrides '{"actions":[{"type":"ui_click",...expect_log...}]}'` 命中按钮并收到 `eventType=UI.Button.NewClick` 回调日志（`sample` 含 `[MWCEB2] HIT`），`env delete` 清场 `cleanup.cleared=194/verified=true/player_returned=true`；临时 UI 与 ScriptDev 已删除。
+4. **测试**：新增 `tests/test_ui_script_bind.py` 10 项，全量 `discover` **277 tests OK**（约 28.7s）。文档：`SKILL.md` §2/§F/§I/§6 与 `references/NOTES.md` ㊵；未升版本号/未重建安装包（本项为 v1.13.x 开发分支增量）。
+
 ## 2027-01-02 更新（㊴：1.13.0 — 测试环境内置预设与边界矩阵验收）
 
 1. **内置预设**：新增 `modgen/mwce_testenv/builtin_presets.py`，随包提供 4 套稀疏内置预设：`empty_room`（5×4×5 石房，自动补光 12、锁刷怪）、`click_block`（3×3×3 石房 + `target_block` 自动点击）、`mob_cage`（5×4×5 石房 + 鸡 `chick` 玻璃限制笼 + 玩家角落看向鸡）、`action_pipeline`（3×3×3 石房 + `wait → click → wait → shot`）。记录带 `source:"builtin"`、`title/description`，每次返回深拷贝，不写入用户 `presets.json`。

@@ -1,6 +1,6 @@
 ---
 name: miniworld-ce
-description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
+description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script create/bind/get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
 # 迷你造物引擎 MWCE（miniworld-ce）v1.13.0 — 迷你世界 AI 模组生成工具链
@@ -70,6 +70,13 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 - **v1.1 P0-2**：`start.ps1` 发现 11460 被占时会打印占用者（pid / 进程名 / 路径）并比对是否属于本安装目录；若不是（旧版或别处的 mwrc）→ **默认自动结束它并用本目录的 mwrc 重启**（`-KeepForeign` 可禁用）。换安装目录/升级后旧 mwrc 残留占端口 → 注入后 `minigameapp` 闪退的坑由此避免。
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
+
+> **v1.13.x 新增（2027-01-02 UI 界面脚本数据绑定打通：不点 UI 顶栏「脚本」按钮）**
+> - 新命令 `modgen ui-script create --uiid <U> [--display-name 名称] [--file 回调.lua] [--force]`：走官方数据路径新建 ScriptDev → `UIObjectMgr._uiProjects[uiid]:CreateComponent(scriptId)` → `SetUICmpRef` → `OnSaveEditData(uiid)` + `pUIProject:Save()` 落盘；可同时写入回调代码（默认同样做静态检查与 `component_code save check:true`）。工程已有绑定脚本时默认复用返回 `existing:true`（要再加一个才 `--force`）。
+> - `modgen ui-script bind --uiid <U> --script-id c... [--file 回调.lua]`：把已有 ScriptDev 组件绑定到 UI 工程并保存。
+> - `modgen ui list` 现在优先读场景树节点实际绑定关系：`projects[].bound_script_components` / `script_components`，顶层 `ui_script_components[].bound_uiids`；`ui-script get/save --uiid <U>` 不带 `--script-id` 时若实际已绑定，`matched_by:"bound"`（即使脚本 id 与 uiid 不同前缀、源码没写 uiid 也能找到）。
+> - 真机已验证（`modgen_test`）：`ui create --template dialog_panel` → `ui-script create --uiid ... --file ...` → `modgen run --open-ui` 日志出 `ONSTART`/`REG ok=true` → `env new --preset empty_room --overrides '{"actions":[{"type":"ui_click","target":"name:<uiid>_5","expect_log":["...HIT"],"wait":0.3}]}'` 点击后 `matched_logs[].hit=true`、`sample` 含 `eventType=UI.Button.NewClick`；`env delete` 清场验证，临时 UI 与 ScriptDev 已删除。离线新增 `tests/test_ui_script_bind.py` 10 项、全量 **277 tests OK**。
+> - ⛔ 仍然不要点 UI 编辑器顶栏「脚本」按钮（会拉起 VisualCode 卡死）；创建/绑定只用 `ui-script create/bind`。
 
 > **v1.13.0 新增（2027-01-02 测试环境内置预设 + 边界矩阵验收）**
 > - `modgen env preset list/show/instantiate`、`env validate/plan/new --preset` 现在自动包含 4 套内置预设（随包分发，不写入用户 `presets.json`）：`empty_room`（5×4×5 石房，自动补光 12、锁刷怪）、`click_block`（3×3×3 石房 + 命名 `target_block` 自动点击）、`mob_cage`（5×4×5 石房 + 鸡 `chick` 玻璃限制笼 + 玩家角落看向鸡）、`action_pipeline`（3×3×3 石房 + `wait → click → wait → shot` 四步流水线）。内置预设每次返回深拷贝，`save-preset`/`PRESET_FIELDS` 已补 `actions` 字段可保留流水线；同名用户预设优先展示/实例化，内置预设不可删除，删掉同名用户预设后内置重新可见。
@@ -250,7 +257,7 @@ world set X Y Z id [--data D] [--owid N] 设一格（id 可为数值 / prefab UU
 world fill X0 Y0 Z0 X1 Y1 Z1 id [--replace] [--dry-run] [--owid N]
                                         填区域（id 同 set；每批自动回退自定义写入，journal 记录每批）
 world restore --op OP                  按 operation_id 还原（自动识别自定义方块 journal；支持 conflict 检测）
-ui list [--include-templates]           自定义 UI：列世界里的 UI 工程（uiid/name/nodecount/script_components；顶层另有 ui_script_components）
+ui list [--include-templates]           自定义 UI：列世界里的 UI 工程（uiid/name/nodecount/script_components/bound_script_components；顶层另有 ui_script_components[].bound_uiids）
 ui templates | types | images [--name-contains S]   内置模板名 / 14 种元素类型 / 官方图库(1279 张)
 ui create --name N [--template dialog_panel|hud_status_panel|shop_panel|evaluation_panel|quest_tracker|inventory_panel|skill_bar|scoreboard_panel|status_panel|tutorial_popup|simple]
           [--open-editor] [--keep-open] [--no-bind]      建 UI 工程（默认 bind_to_scene）
@@ -291,7 +298,9 @@ ui getopt --uiid U                       只读：把全部工程开关读一遍
 ui test-open --uiid U [--close] [--no-shot]   试玩中直接 Player:OpenUIView / HideUIView 打开/关掉这个 UI（编辑器态不行，要先 run --keep-playing）
 ui-script get --uiid U [--script-id c...] [--file out.lua]    读 UI 工程的「界面脚本」（独立 ScriptDev 组件，不挂世界、list 看不到）
 ui-script save --uiid U --file in.lua [--no-check] [--allow-static]   写回界面脚本（默认 check:true + Python 静态检查；error 会拦）
-                                          ← 顶层别名，等价于 `ui ui-script get|save ...`；组件匹配顺序：--script-id → id 前缀 c<uiid> → 源码里含 uiid → 唯一候选
+ui-script create --uiid U [--display-name N] [--file in.lua] [--force]   v1.13.x：走官方数据路径新建 ScriptDev + 绑定 UI 工程 + 保存落盘（可同时写代码；已有绑定默认复用）
+ui-script bind --uiid U --script-id c... [--file in.lua]                 v1.13.x：把已有 ScriptDev 绑定到 UI 工程并保存
+                                          ← 顶层别名，等价于 `ui ui-script get|save|create|bind ...`；组件匹配顺序：--script-id → 实际绑定(bound) → id 前缀 c<uiid> → 源码里含 uiid → 唯一候选
 ui img-list                             地图图片库（本地导入图 + 官方图）→ id / name / resId(8_<id>)
 ui img-import --png F [--name N] [--uiid U --node N] [--no-save]
                                         本地 PNG/GIF → 地图图片资源（= 编辑器「上传图片→本地选图」同一条通道，无弹窗）；给 --uiid/--node 顺手 SetIcon + save
@@ -506,7 +515,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 ### F. 自定义 UI（界面工程，`modgen ui`）
 
 > **⛔ P0 红线（v1.5.0 实测）：不要点 UI 编辑器顶栏「脚本」按钮！**
-> 一点会拉起 VisualCode，`minigameapp` 直接未响应、`mwrc` 断开，只能强杀游戏重进世界重新注入。**界面脚本默认且只走 CLI**：`modgen ui-script get/save`（稳定）；`ui-script save` 已带语法检查 + 静态检查。若还没有 ScriptDev 界面脚本组件，先不要用顶栏按钮创建，避免把整个编辑器卡死。
+> 一点会拉起 VisualCode，`minigameapp` 直接未响应、`mwrc` 断开，只能强杀游戏重进世界重新注入。**界面脚本只用 CLI**：`modgen ui-script create/bind/get/save`（稳定）；`ui-script create/bind` 走 `UIObjectMgr._uiProjects[uiid]:CreateComponent(scriptId)` + `OnSaveEditData(uiid)` 官方数据路径并落盘（v1.13.x 真机验证），完全不需要点顶栏按钮。
 
 1. 建：`ui create --name my_hud --template hud_status_panel` → 记下 uiid（**空白工程不能直接 add，一定先套模板**）
 2. 看：`ui tree --uiid <U>`（缩进树：类型 / name / id / x y 宽 高 / text / resId）
@@ -529,14 +538,17 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
    - 工程开关：`ui opt --uiid <U> --open-show-mouse on --level 2`
    - 自定义贴图（本地图，不用云上传）：`ui img-import --png 我的图.png --name my_icon --uiid <U> --node <texture节点>` → 返回 `resId`（`8_<id>`）已写进节点并 save；看已有图 `ui img-list`。⚠ 导入后资源表 id 约 1s 才从 logicId 稳定成正式 id，命令内部已轮询等（`idSettled:true` 才算稳）
    - 进模组包：`modpack create --name … --prefab <uiid 或工程名>`（`_resolve_prefab_arg` 已认 UI 工程）
-8. 界面脚本（UI 的「ScriptDev 组件」，不挂世界、世界 `list` 看不到；2026-12-27 ⑳ 节，P1-6）：
-   - 读：`modgen ui-script get --uiid <U> [--script-id c...] [--file out.lua]` → `component_id` / `matched_by`(script-id|id-prefix|code-ref|only-one) / `lines` / `static_issues`
+8. 界面脚本（UI 的「ScriptDev 组件」，不挂世界、世界 `list` 看不到；2026-12-27 ⑳ 节，P1-6；v1.13.x 数据绑定打通）：
+   - 新建并绑定：`modgen ui-script create --uiid <U> [--display-name 名称] [--file 回调.lua]`（自动打开 UI 编辑器 → 生成 ScriptDev 默认模板 → `CreateComponent` 绑定到 `UIObjectMgr._uiProjects[uiid]` → 保存 `project.proj`/场景 prefab；已有绑定默认复用返回 `existing:true`，`--force` 才新建第二个）→ 成功返回 `component_id`/`created`/`already_bound`/`save:"tree=true,scene=true,proj=true"`。
+   - 绑定已有组件：`modgen ui-script bind --uiid <U> --script-id c... [--file 回调.lua]`。
+   - 读：`modgen ui-script get --uiid <U> [--script-id c...] [--file out.lua]` → `component_id` / `matched_by`(script-id|bound|id-prefix|code-ref|only-one) / `lines` / `static_issues`
    - 写：`modgen ui-script save --uiid <U> --file in.lua`（默认带 `check:true`；Python 静态检查 error 会拦下，`--allow-static` 放行，`--no-check` 不传 check）
-   - 找组件：`ui list` 的 `projects[].script_components` 与顶层 `ui_script_components`（按 id 前缀 `c<uiid 数字段>` 配；配不上走 code-ref：读候选源码找含 uiid 的那个）
+   - 找组件：`ui list` 的 `projects[].script_components` 优先取实际绑定（另有 `bound_script_components`），顶层 `ui_script_components[].bound_uiids`；`ui-script get/save --uiid` 也会先查实际绑定（`matched_by:"bound"`），不再依赖 id 前缀或源码含 uiid
    - 试玩中看效果：`modgen run ... --keep-playing --open-ui <U>`，或已在试玩里直接 `modgen ui test-open --uiid <U> [--close] [--no-shot]`
+   - 事件回调：官方模式 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick, "<uiid>_节点序号")`，试玩打开该 UI 后自动 `OnStart` → `ui_click`/fgui 点击按钮 → 回调事件表字段 `CoustomUI`/`CustomUI`/`btnelenemt`/`eventType=UI.Button.NewClick`/`eventobjid`；用 `expect_log` 断言回调里的 `print` 标记即可端到端验收。
    - 界面脚本发事件→世界脚本也守同一条：`live = self` + `live:PushCustomEvent(...)`（`Script:...` 静默失败）；`run` 会把界面脚本的报错放进 `other_component_errors` / `all_errors`
 9. 运行期改属性（试玩里 Lua，`CustomUI` 表）：`CustomUI:SetText(uin, UIID, NODE, "…")` / `SetPosition/SetSize/SetColor/SetFontSize/SetTexture/SetAlpha/HideElement/ShowElement/RotateElement/...`，uin=`Player:GetHostUin()`（**没有 `GetSize`**，小写 `getSize` 才在导出表里）。运行时 fgui 节点名会被生成成 `<uiid>_N`，不是编辑器里的 name
-10. ⚠ 还差一处**没打通**（别当已可用）：① 按钮点击 → Lua 回调：`AddTriggerEvent(TriggerEvent.UIButtonClick/UIBtnClick/UIButtonTouchBegin)` 注册 ok，但 fgui `emit`/`click`/`hit` 模拟都不触发（UI 在 BACKGROUND 层，被试玩工具条 `miniui.Window` 和 `InMapSetMainAutoGen` 挡住 hit；原生派发未证实）。（② 自定义 UI 贴图导入 ✅ 已通：`ui img-import` 走 `UGCMapResourceImport` 本地导入通道，见上文第 1 条）
+10. ✅ 缺口已收口（v1.13.x）：① 按钮点击 → Lua 回调已通过 `ui-script create/bind` 官方数据绑定打通，并由 `env new ... actions:[ui_click + expect_log]` 真机验证；② 自定义 UI 贴图导入 ✅ 已通：`ui img-import` 走 `UGCMapResourceImport` 本地导入通道，见上文第 1 条。
 - 细节 & 实测：`references/NOTES.md` ⑯ ⑰ ⑳ 节
 
 ### G. 自动化测试规范（v1.2.0）：少看图 —— 先日志断言，再固定 ROI OCR，最后才看整屏截图
@@ -581,7 +593,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 5. ⚠ 脚本 print 的日志分组是 `cmp_name=cmpid="system"` → `modgen run` 按组件 id 过滤抓不到；**加 `--log-tag MWTEST`** 让它回退到 system 组按标签匹配（`pick_component_entries`），不加会误报 `no_output`；跨组件日志仍用 `modgen logs --grep`
 6. ⚠ 光标态（`mwctl info` state=`play_cursor` / captured=False）：`Player:GetAimPos` 是 nil、`world aim` 转不动视角、光标态点方块不触发 `PlayerClickBlock` → **`mwctl key esc` 回准星态**（captured=True / state=play），再 aim / click-block
 7. 模组命令（**1.10.0 调试控制台**）：`ping` / `time <h>` / `weather <id>` / `moblock on|off` / `tp <x> <y> <z>` / `sky [size] [alt] [block]`（已有同类平台返回 `reused=~N` 可复用）/ `echo <token>` / `block x y z`（读方块）/ `place <blockid> x y z`（放方块并回读 `was/now`）/ `fill <blockid> x1 y1 z1 x2 y2 z2`（闭区间，体积上限 512）/ `param set <k> <v> | get <k> | list | clear`（mwtest 自己的调试参数表，数值 `~` 编码）；改完世界状态记得改回（weather 1、moblock off，或直接 `testenv --restore` / `workbench down`）
-8. **UI 按钮回调**（缺口2 已证实，但 v1.5.0 起有 P0 红线）：要让按钮点击进 Lua，必须用 **官方绑定的界面脚本**。**⛔ 不要点 UI 编辑器顶栏「脚本」按钮**（会拉起 VisualCode → `minigameapp` 未响应 / `mwrc` 断开，只能强杀重启）。已有 ScriptDev「界面组件N」时直接用 `modgen ui-script get/save --uiid <U> [--script-id c...] --file x.lua` 写入 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick)` → `modgen run ... --keep-playing --fresh-ui --open-ui <U> --log-tag MWTEST` 应见 `UIBOOT`/`UIREG` → `fgui find text=确认` 拿按钮 ref → `fgui act op=click target={"ref":"..."}` → 日志出 `[MWTEST] EV UIButtonClick ... uielement=<uiid>_4`。MCP `create_component(component_scope="ui")` 建的 ScriptDev **不绑定 UI、打开不运行**。若没有官方绑定脚本，应先用其他稳定路径创建/复用，不要点顶栏按钮。
+8. **UI 按钮回调**（v1.13.x 已打通；仍守 P0 红线）：要让按钮点击进 Lua，用 **官方绑定的界面脚本**。**⛔ 不要点 UI 编辑器顶栏「脚本」按钮**（会拉起 VisualCode → `minigameapp` 未响应 / `mwrc` 断开，只能强杀重启）。新工程直接 `modgen ui create --name ... --template dialog_panel` → `modgen ui tree --uiid <U> --json` 找按钮节点 id（形如 `<uiid>_5`）→ 写回调 `OnStart` 里 `self:AddTriggerEvent(TriggerEvent.UIButtonClick, self.OnUIButtonClick, "<uiid>_5")` → `modgen ui-script create --uiid <U> --display-name 名称 --file 回调.lua` 一步完成新建 ScriptDev + 绑定 + 写代码；已有脚本改代码用 `modgen ui-script save --uiid <U> --file x.lua`。验证：`modgen run --script testmod.lua --name mwtest --keep-playing --open-ui <U> --timeout 12 --log-tag MWTEST` 日志应见 `ONSTART`/`REG ok=true`；再用 `modgen env new --preset empty_room --overrides '{"actions":[{"type":"ui_click","target":"name:<uiid>_5","expect_log":["...HIT"],"wait":0.3}]}'` 得到 `matched_logs[].hit=true`、`sample` 含 `eventType=UI.Button.NewClick`。MCP `create_component(component_scope="ui")` 建的 ScriptDev **不绑定 UI、打开不运行**；绑定只走 `ui-script create/bind`。
 9. **v1.9.2 声明式测试工位 + TEST_PARAMS（工作日 backlog 落地，已在真实游戏 `modgen_test` 世界跑通）**：
    - `modgen workbench list` / `show click_block` / `run click_block --dry-run`（离线）；实际执行 `modgen workbench run click_block --param block=100 --param fill=2 --param alt=150 --param time=23 --param moblock=true [--test-param fuelNeed=1] [--expect-log "[MWTEST] EV PlayerClickBlock"] [--shot workbench_run]`：`up` 自动在当前位置正上方 `alt` 造 `size×size` 高空平台 + 目标方块（`target_offset [0,0,2]`，v1.9.2 起放在平台顶面同层，避免被前方平台格挡）+ 先锁刷怪再设定时间/天气/开 UI/传站位/写 TEST_PARAMS → `ensure-play` → 复用 `world click-block` 点目标并断言日志/截图 → 默认 `down` 撤回原位、关预开 UI、清参数；`--keep` 可保留现场，之后手动 `modgen workbench down`；失败输出带 `error_kind/error/hint`。预设参数定义见 `tools\env_presets\click_block.json`（`block/fill/ground/size/alt/time/weather/moblock/ui`；`size` 必须奇数）与 `empty_sky.json`（仅空中平台，无 target）。
    - `TEST_PARAMS`：脚本侧用 `modgen\test_params.lua` 的 `local TP = MWCE_TestParams({ fuelNeed = 3 })`，在 `OnStart` 里 `TP:attach(self)`（可复制进主控脚本，或按同样契约自己实现 `mwp` 聊天解析并在 `[TEST]` 标签下拉 `param`）；AI 侧 `modgen workbench ... --test-param fuelNeed=1` 或单独 `modgen testparams set fuelNeed 1` / `list` / `clear fuelNeed` / `--seq N`（`--dry-run` 离线看聊天编码）。**v1.9.1 起 `--test-param` 发 `mwp <seq> set k v` 并等 `[TEST] RSP`：被测脚本必须已内嵌 `test_params.lua` 且 `TP:attach(self)`，否则 `workbench up/run` 明确失败 `testparams_no_response`+hint，不会假装已放宽**；`workbench down` 同时 `param clear`（mwtest 调试表）和 `mwp clear`（被测脚本 TP）。`testmod.lua` 自带 `param set/get/list/clear` 仅作 mwtest 自己的全局调试表，业务脚本的 TEST_PARAMS 用 `test_params.lua`。v1.9.2 真机修复 `TP:set` 成功返回 `old, nil`（之前返回新值被当成错误，永远 `ERR 1`）。
@@ -605,7 +617,7 @@ python <PKG>\tools\vdesk\vdesk.py viewer       # v1.3.0：打开虚拟桌面监�
 - **别删 `%LOCALAPPDATA%\MWCE\logs\rounds`**（运行档案长期保留；用户要清理自己删）
 - **别手工往 `%TEMP%\mwce_vdesk\req` 塞命令**（队列只给 `vdesk.py` 和监视窗用）
 - 别重启 / 杀 `minigameapp.exe`（会要重新注入）
-- **⛔ 别点 UI 编辑器顶栏「脚本」按钮**（v1.5.0 P0 实测）：会拉起 VisualCode 导致 minigameapp 未响应/mwrc 断开；界面脚本只用 `modgen ui-script get/save` CLI
+- **⛔ 别点 UI 编辑器顶栏「脚本」按钮**（v1.5.0 P0 实测）：会拉起 VisualCode 导致 minigameapp 未响应/mwrc 断开；界面脚本只用 `modgen ui-script create/bind/get/save` CLI
 - 别臆造没验证过的 Lua API
 - UI 工程别直接写盘（`customui\userdefault\<uiid>\project.proj` 是 `\xe7MWE` 魔数的加密私有二进制）→ 一律走 `modgen ui`；试玩回编辑器后 `ui list` 可能少工程、`get_ui_tree` 可能报 C++ exception → `ui tree` 内部会自动 `open_editor` 兜底
 - `--expect` 用纯 ASCII 大写标记
