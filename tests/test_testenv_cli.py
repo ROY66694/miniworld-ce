@@ -439,6 +439,84 @@ class TestEnvParserWiring(unittest.TestCase):
                 else:
                     sys.modules[k] = v
 
+    def test_ui_click_confirm_required_error_and_confirm_true(self):
+        """fgui 对受保护节点抛 CONFIRM_REQUIRED 时应映射为 action_ui_confirm_required；confirm:true 透传并成功。"""
+        mcp = types.ModuleType("mcp")
+        mcp.ClientSession = object
+        client = types.ModuleType("mcp.client")
+        sh = types.ModuleType("mcp.client.streamable_http")
+        sh.streamablehttp_client = object
+        saved = {k: sys.modules.get(k) for k in ("mcp", "mcp.client", "mcp.client.streamable_http")}
+        sys.modules["mcp"] = mcp
+        sys.modules["mcp.client"] = client
+        sys.modules["mcp.client.streamable_http"] = sh
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("modgen_under_test_ui_confirm", MODGEN_DIR / "modgen.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            button = {
+                "ref": "2", "path": "0/4/0/0/0/4", "name": "guarded_btn",
+                "cls": "miniui.GButton", "text": "购买", "visible": True,
+                "touchable": True, "children": 0,
+                "click_ref": "2", "click_path": "0/4/0/0/0/4",
+                "click_target": {"ref": "2", "path": "0/4/0/0/0/4", "cls": "miniui.GButton"},
+            }
+
+            class GuardedBridge:
+                def __init__(self):
+                    self.calls = []
+
+                async def fgui(self, **kw):
+                    self.calls.append(("fgui", dict(kw)))
+                    if kw.get("action") == "find":
+                        return {"matches": [button]}
+                    if kw.get("action") == "act":
+                        if kw.get("confirm") is True:
+                            return {"success": True, "result": "ok", "via": "InputProcessor:simulateClick"}
+                        raise mod.ToolError(
+                            "fgui", "TOOL_ERROR",
+                            "fgui [CONFIRM_REQUIRED] target matches a guarded action ('购买'); pass confirm=true",
+                        )
+                    return {}
+
+                async def call(self, name, args):
+                    self.calls.append((name, dict(args)))
+                    if "clear" in args:
+                        return {"entries": []}
+                    return {"entries": [{
+                        "cmp_name": "system", "cmpid": "system", "script_type": "script",
+                        "entries": [{"message": "[TEST] PROTECTED_HIT", "level": "print"}],
+                    }]}
+
+            import asyncio
+            fb1 = GuardedBridge()
+            act1 = {"type": "ui_click", "target": "name:guarded_btn", "wait": 0}
+            out1 = asyncio.run(mod._env_ui_click(fb1, act1))
+            self.assertFalse(out1["ok"])
+            self.assertEqual(out1["stage"], "ui_click")
+            self.assertEqual(out1["error_kind"], "action_ui_confirm_required")
+            self.assertIn("confirm", out1["hint"])
+            act_calls1 = [a for n, a in fb1.calls if n == "fgui" and a.get("action") == "act"]
+            self.assertEqual(len(act_calls1), 1)
+            self.assertNotIn("confirm", act_calls1[0])
+
+            fb2 = GuardedBridge()
+            act2 = {"type": "ui_click", "target": "name:guarded_btn", "confirm": True, "wait": 0}
+            out2 = asyncio.run(mod._env_ui_click(fb2, act2))
+            self.assertTrue(out2["ok"], out2)
+            self.assertNotIn("error_kind", out2)
+            self.assertEqual(out2.get("ui_result", {}).get("via"), "InputProcessor:simulateClick")
+            act_calls2 = [a for n, a in fb2.calls if n == "fgui" and a.get("action") == "act"]
+            self.assertEqual(len(act_calls2), 1)
+            self.assertTrue(act_calls2[0].get("confirm"))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

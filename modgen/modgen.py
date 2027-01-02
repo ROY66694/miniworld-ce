@@ -8146,6 +8146,21 @@ async def _env_ui_click(b, action):
         if action.get("confirm"):
             kw["confirm"] = True
         ar = await b.fgui(**kw)
+    except ToolError as exc:
+        if "CONFIRM_REQUIRED" in str(exc):
+            out.update({
+                "stage": "ui_click", "error_kind": "action_ui_confirm_required",
+                "error": "该 UI 节点受保护，需要显式 confirm:true",
+                "hint": "确认可以操作该按钮后，在步骤里加 \"confirm\": true",
+                "ui_result": {"raw": str(exc)[:300], "code": getattr(exc, "code", None)},
+            })
+            return out
+        out.update({
+            "stage": "ui_click", "error_kind": "action_ui_click_failed",
+            "error": "fgui 点击失败: %s: %s" % (type(exc).__name__, str(exc)[:240]),
+            "hint": "确认节点仍可见且未被新弹窗遮挡；必要时加 confirm:true 或重新 find",
+        })
+        return out
     except Exception as exc:
         out.update({
             "stage": "ui_click", "error_kind": "action_ui_click_failed",
@@ -8155,7 +8170,9 @@ async def _env_ui_click(b, action):
         return out
     out["ui_result"] = ar if isinstance(ar, dict) else {"raw": str(ar)[:300]}
     if isinstance(ar, dict):
-        if ar.get("confirm_required"):
+        ar_err = ar.get("error")
+        ar_err_code = ar_err.get("code") if isinstance(ar_err, dict) else None
+        if ar.get("confirm_required") or ar_err_code == "CONFIRM_REQUIRED" or "CONFIRM_REQUIRED" in str(ar_err or ""):
             out.update({
                 "stage": "ui_click", "error_kind": "action_ui_confirm_required",
                 "error": "该 UI 节点受保护，需要显式 confirm:true",
