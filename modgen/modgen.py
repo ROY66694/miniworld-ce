@@ -8372,7 +8372,8 @@ async def _env_action_executor(ctx):
     支持：
     - click / spawn_egg：复用 world click-block（click 可带 wait/expect_log/shot）
     - ui_click：fgui find + act simulateClick（可带 wait/expect_log/shot）
-    - use_item：可选 Backpack:AddItem 后右键使用当前手持物品（可带 wait/expect_log/shot）
+    - use_item：可选 Backpack:AddItem 后右键使用当前手持物品（可带 wait/expect_log/shot）；
+      v1.14.1 默认校验物品消耗数量与环境外包盒新生成生物差集，可设 verify:false 关闭
     - wait / expect_log / shot：独立步骤
     """
     action = ctx.get("action") or {}

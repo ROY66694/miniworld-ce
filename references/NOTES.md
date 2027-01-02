@@ -2324,3 +2324,27 @@ mwctl key `                # 手动切光标态（同 cursor release 的效果�
 7. **版本与交付**：版本升 **1.14.0**（`installer\build.ps1`/`installer\mwce.iss`/`tools\runlog.py`/`tools\vdesk_viewer.ps1`/`modgen\testmod.lua`/`modgen\test_params.lua`/`SKILL.md`/`README.md` 同步，测试断言改 1.14.0）；重建安装包 `dist\MWCE-Setup-1.14.0.exe`：3,428,268 字节（约 3.27 MB），SHA256 `66A3B6C7791730964E0600AD640BF66C67889570034D1276ED78DE81202F99B2`，ProductVersion/FileVersion=1.14.0。
 8. **未验证/下一步**：`use_item` 对墙无消耗/无生成但返回 ok=true 的行为仍按既有口径不校验；experimental 字段、长时/性能测试、ui_click `confirm:true` 受保护节点场景未在本轮复测。
 
+## ㊶ 1.14.1 `use_item` 结果校验 + 真机对墙/对地验收（2027-01-02）
+
+1. **目标**：补掉 `use_item`「对墙右键也返回 ok=true」的假阳性。声明 `modgen/mwce_testenv/spec.py` 的 `use_item` 新增 `verify: bool = True`（仅 `use_item` 可带；非布尔 `invalid_type`；其它动作带 `verify` 报 `invalid_param`；`to_dict()` 对 `use_item` 输出 `verify`）。
+2. **执行器**（`modgen/modgen.py`）：
+   - `_env_item_count(b, item)`：UGC `Backpack:GetItemNum(u, item, false)` → `CNT ok=true num=N`，读不到返回错误。
+   - `_env_shortcut_place_item(b, item, count)`：扫描 `BackpackBeginIndex.Shortcut + 0..7`（1000..1007），`GetGridItemID` 为 0/nil 时 `Backpack:SetGridItem(u, slot, item, count)` 兜底，返回 `PLACE ok=true ret=true slot=N`。
+   - `_env_use_item(b, action, outer_world=None)`：有 `item` 时记录 `item_count_baseline` → `AddItem` → `ret<=0`/`ERR`/`ok=false` 判 `action_use_item_give_failed` → 等 0.4s 读 `item_count_before`；若未高于基线走快捷栏兜底（写 `give_fallback={"mode":"set_grid_item","slot":N}`）后再等 0.4s 复查，仍不增判 `action_use_item_give_failed`。右键前记录 `area_creatures_before`；点击后读 `item_count_after`、`consumed=max(0,before-after)`、`area_creatures_after`、`spawned`、`spawned_objids` 并写 `verified`（`consumed>0` 或 `spawned>0` 为 true；任一信号可读且全 0 为 false；都不可读为 None）。`verify=true` 时 False 报 `action_use_item_no_effect`（`stage:"verify"`）、None 报 `action_use_item_unverifiable`；`verify=false` 保留旧行为。`spawned_objids` 继续由 runtime 收集到 `action_spawned_objids`，`env end/delete` 自动 despawn。
+3. **真机过程（`modgen_test`，2027-01-02）**：
+   - 初次 `env new p0_floor` 失败：`action_use_item_no_effect`（baseline=0, before=1, after=1, consumed=0, spawned=0, clicked=true, fallback slot=1000），截图视角仍正对石墙且快捷栏仍显示原方块；`modgen state` 为 `editor:true`、`mwctl info` 为 `world (世界编辑视图·光标模式)` / `captured=False`。`modgen world aim 232 150 806` 在该态返回 `hit:false`。
+   - 结束当前环境后执行 `modgen play --shot p0_play_ready` → `mwctl info` 变 `play (试玩中·准星模式)` / `captured=True`、`modgen state` `editor:false`。新建 `p0_floor`（5×4×5 石室，origin `[230,150,803]`，玩家 `[232,151,805]`）首次自动动作仍因朝向未对准失败（同样 `action_use_item_no_effect`，环境保持 active）。
+   - `modgen world aim 232 150 806` 闭环 3 轮 `hit:true`（`aim_block_id=104`、`yaw=-158.001`、`pitch=54.424`）→ `modgen env act p0_floor` 成功：`ok=true, verified=true, consumed=1, spawned=1, spawned_objids=[4296692419], item_count_baseline=1, before=2, after=1, area_creatures_before=0, area_creatures_after=1`；截图 `modgen/logs/snaps/20270102_170214_p0_floor_ok.png`（石室内可见生成的生物、快捷栏第 1 格余 1 个蛋）。
+   - 之前对墙 `p0_wall` 复测结果：`error_kind=action_use_item_no_effect`、`consumed=0/spawned=0/verified=false`、`baseline=1/before=2/after=2`、`clicked=true`、`give_fallback={"mode":"set_grid_item","slot":1000}`（说明 AddItem 返回 1 但未实际入包，兜底成功把蛋写入快捷栏 1000）。
+   - `env end p0_floor`：`cleanup.cleared=195, already_air=99, total=294, verified=true, player_returned=true`；`entity_cleanup.status=applied, requested=1, objid 4296692419 despawned, tracked_objids=[4296692419]`，`area_scan before=1 / after=0`。
+   - 收尾：用 `tools/lua_ugc.py` 恢复快捷栏槽 1000 为原物品 `104`×1（原测试蛋 13400 已被第 1 次消耗，剩 1 个未用）；执行后 `after1000=104, after0=0, egg=0`（SetGridItem 槽 0 空槽返回 false，读回仍 0），仓库版 `env list` 无 active 实例。
+4. **真机探测接口事实**：
+   - `Backpack:GetItemNum(u, item, false)` 可读指定物品总数；快捷栏查询正确签名为 `Backpack:GetItemNumByBackpackBar(u, BackpackType.Shortcut, itemid)`（漏第三参返回 nil）。
+   - `BackpackBeginIndex.Shortcut=1000`（Inventory=0, Equip=8000, ExtBackpack=58000）；`BackpackType.Shortcut=1`（Inventory=2, Equip=3, Extend=4）。
+   - `Backpack:SetGridItem(u, slot, item, count)` 可写快捷栏并返回 true；`GetGridItemID(u, slot)` 空槽返回 0；`RemoveGridItem(u, slot, count)` 可清槽；`GetBackpackBarEmptyGridList` 探测不稳定（nil/非 table/长度 0），未采用。
+   - `AddItem` 在当前游戏状态多次返回 1/ret=1 却未实际增加背包数量，故 `SetGridItem` 兜底是实测必要项；`give_detail` 保留 `ADD ok=true ret=1`。
+   - 实测确认 `use_item` 依赖试玩捕获态：编辑器光标态下 `editor:true`、`captured=False`，`world aim` 不转视角、中心右键不会真正使用道具；`modgen play` 进入试玩并捕获后正常。`player.look_at/yaw/pitch` 仍只在 `apply_player_pose` 记录 `pending_real_game`，未自动落实。
+5. **离线测试**：`tests/test_testenv_core.py` 增加 `verify` 默认/序列化/`verify:false`/非法类型/非 `use_item` 限制用例（40 tests OK）；新增 `tests/test_testenv_use_item_verify.py` 8 项（消耗+生成、仅消耗、AddItem 静默失败后 SetGridItem 兜底、无空槽提前失败、ret=0 提前失败、无信号 `action_use_item_unverifiable`、`verify:false` 保留旧行为、对墙无效果默认失败）全部通过；全量 `discover` **285 tests OK**（约 28s）。
+6. **版本与交付**：版本升 **1.14.1**（`installer\build.ps1`、`installer\mwce.iss`、`tools\runlog.py`、`tools\vdesk_viewer.ps1`、`modgen\testmod.lua`、`modgen\test_params.lua`、`SKILL.md`、`README.md`、测试断言同步）。安装包 `dist\MWCE-Setup-1.14.1.exe` 重建，大小与 SHA256 记在本次 release 提交说明。
+7. **未接通 / 下一步**：`env new` 不自动进试玩、不落实 `look_at/yaw/pitch`；调用方需先 `modgen play`/`mwctl ensure-play`，必要时 `world aim`，再 `env act` 重跑。后续 P1：测试环境长时/边界真机收口（`lighting.auto` 目标 12 刷怪观测、跨会话光照备份恢复、`>512` 格分块、`ui_click confirm:true` 受保护节点）。
+

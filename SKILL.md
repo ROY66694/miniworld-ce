@@ -3,7 +3,7 @@ name: miniworld-ce
 description: 用命令行远程操控 Windows 上的《迷你世界》PC 版（1.61 / 开发 3.0）并自动生成模组：通过 mwrc + miniworld-mcp 的 Lua 注入通道直接读写 UGC 3.0 编辑器（不靠鼠标点击）——建/更新/删除脚本组件、试玩并读调试日志自诊断（modgen run/heal）、导入贴图建自定义方块 prefab、建道具 prefab（道具/食物/装备/枪械…）、建模组包(.mod)、放官方蓝图、触发器、自定义 UI 工程（modgen ui：建工程/套模板/加节点/改属性/挪节点/保存/删除；界面脚本 ScriptDev 组件 ui-script create/bind/get/save；试玩中 --open-ui / ui test-open 打开）、用 minidive 读写世界方块、UGC 闭环瞄准/点方块（modgen world aim / click-block）；也保留 mwctl.py 的 OCR 读屏点击兜底（cursor release / fixwin / captured 保护；固定 ROI OCR 断言 ocr-roi、回归截图 snap）。当用户要求为迷你世界生成模组/地图/道具/方块/贴图/自定义UI界面、写或改 Lua 脚本、试玩校验、看日志、自动化测试（少截图/日志断言）、打包模组（正式发布由用户手工完成）、或直接操控迷你世界时使用。
 ---
 
-# 迷你造物引擎 MWCE（miniworld-ce）v1.14.0 — 迷你世界 AI 模组生成工具链
+# 迷你造物引擎 MWCE（miniworld-ce）v1.14.1 — 迷你世界 AI 模组生成工具链
 
 一句话 → Lua 脚本 / 贴图 / 自定义方块 prefab / 模组包（.mod）/ 触发器 / 蓝图建筑 / 世界方块写入 → 进游戏试玩 → 读日志断言 → 自修 → 打包成品（.mod 等）→ **把成品位置告诉用户，由用户在游戏里手工发布**。
 
@@ -51,7 +51,7 @@ notepad <PKG>\config.local.json      # 填 owid / game_dir / minidive_root / vde
 
 （`scripts\mwctl.py` 也会读同一个 `config.local.json` 的 `game_dir`；模板见 `<PKG>\config.example.json`）
 
-> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.14.0.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
+> **最省事**：让用户跑 Windows 安装包 `MWCE-Setup-1.14.1.exe`（`installer\mwce.iss` + `installer\build.ps1` 构建）—— 向导会配好 `game_dir` / `owid` / `vdesk` / `show_actlog` / 随机 mwrc token / 注入目录 / venv，并可用 DPAPI 保存 vdesk 密码；卸载时弹窗勾选保留或删除数据。`installer\install_config.ps1` 就是它的后台配置脚本（也可手动带参数跑）。
 
 ## 1. 开工前：确认链路活着（3 步）
 
@@ -71,6 +71,12 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 
 ## 2. modgen.py 子命令速查（全部输出 JSON 到 stdout；都可加 `--out FILE` 存盘）
 
+> **v1.14.1 修复（2027-01-02 `use_item` 结果校验：不再把“右键没反应”当成功）**
+> - `use_item` 新增可选 `verify`（默认 `true`；仅 `use_item` 可带，非布尔 `invalid_type`，其它动作带 `verify` 报 `invalid_param`）。有 `item` 时先记 `Backpack:GetItemNum(u,item,false)` 基线 → `AddItem` 后复核数量；返回 `ret<=0`/`ERR`/数量没增加报 `action_use_item_give_failed`。当前游戏版本 `AddItem` 偶发返回 1 但未入包，执行器会扫描快捷栏 `1000..1007` 空格用 `SetGridItem` 兜底（结果 `give_fallback`）；仍不增加才失败。
+> - 右键前后对比物品总数（`item_count_baseline/before/after`、`consumed`）+ 环境外包盒生物 id 差集（`area_creatures_before/after`、`spawned`、`spawned_objids`）；`consumed>0` 或 `spawned>0` 才 `verified=true`，否则报 `action_use_item_no_effect`（`stage:"verify"`）；两个信号都不可读报 `action_use_item_unverifiable`；`verify:false` 保留旧行为（仅当日志/自定义效果断言时用）。生成的生物 objid 照旧进入 `env end/delete` 自动清扫。
+> - 真机已验证（`modgen_test`）：试玩捕获态下对墙 `env act` → `action_use_item_no_effect`、`consumed=0/spawned=0/verified=false`；`world aim` 对准地面后 `env act` → `ok=true, verified=true, consumed=1, spawned=1`，`env end` `despawned` 该生物且外包盒 `1→0`、清块 `cleared=195/verified=true`。离线新增 `tests/test_testenv_use_item_verify.py` 8 项，全量 **285 tests OK**。
+> - ⚠ `env new` 仍不会自动切试玩或落实 `player.look_at`（`pending_real_game`）：跑 `use_item` 前先 `modgen play` 或 `mwctl ensure-play` 进入试玩捕获态，必要时 `modgen world aim X Y Z` 对准，再用 `env act` 重跑。
+
 > **v1.14.0 新增（2027-01-02 UI 界面脚本数据绑定打通：不点 UI 顶栏「脚本」按钮）**
 > - 新命令 `modgen ui-script create --uiid <U> [--display-name 名称] [--file 回调.lua] [--force]`：走官方数据路径新建 ScriptDev → `UIObjectMgr._uiProjects[uiid]:CreateComponent(scriptId)` → `SetUICmpRef` → `OnSaveEditData(uiid)` + `pUIProject:Save()` 落盘；可同时写入回调代码（默认同样做静态检查与 `component_code save check:true`）。工程已有绑定脚本时默认复用返回 `existing:true`（要再加一个才 `--force`）。
 > - `modgen ui-script bind --uiid <U> --script-id c... [--file 回调.lua]`：把已有 ScriptDev 组件绑定到 UI 工程并保存。
@@ -87,7 +93,7 @@ powershell -ExecutionPolicy Bypass -File <PKG>\mwrc\start.ps1   # 起 mwrc（114
 > - 环境声明支持 `actions: [...]`（1..64 步，与单步 `action` 互斥；旧 `action` 兼容保留）。步骤类型：`click` / `ui_click` / `spawn_egg` / `use_item` / `wait` / `expect_log` / `shot` / `none`；字段：`target`、`button`、`wait`、`timeout`、`expect_log`（字符串或字符串数组）、`shot`（截图标签）、`spawn_egg_pad`、`item`、`count`（1..64）、`confirm`。`click`/`ui_click` 必填 `target`，`expect_log` 步骤必填 `expect_log`，`shot` 步骤必填 `shot`；`item`/`count` 仅 `use_item`，`confirm` 仅 `ui_click`，`spawn_egg_pad` 仅 `spawn_egg`。
 > - 流水线语义：按顺序逐步执行，任一步失败立即停（后续步骤不执行），环境保持 active；返回 `steps` / `total_steps` / `completed_steps` / `failed_step_index` / `failed_step` / `pipeline`；CLI 失败信封 `error.kind` 取失败步 `error_kind`、`stage:"action"`，`error.detail.action` 含同样诊断；环境仍 active，可 `modgen env act [环境ID]` 重跑。单步/旧 `action` 保持旧结果形状；`type:"none"` 跳过执行器。每个 `spawn_egg` 步骤可独立解析 `spawn_egg_pad`，同一地板格不同材质报 `conflict`，相同材质共用。
 > - `ui_click`：`target` 选择器默认按节点名，支持 `name:` / `text:` / `cls:` / `id:` / `path:`（含 `/` 或 `path:` 走 fgui snapshot）；优先真实 GButton/可点击目标（避免选中带聚合文本的父容器），走 `fgui act op=click`（simulateClick，不占真实鼠标）；受保护节点需 `confirm:true`；失败 `action_ui_not_found` / `action_ui_click_failed` / `action_ui_confirm_required`。声明 `expect_log` 时点击前清调试日志缓冲。
-> - `use_item`：`item` 可给 itemdef 数字 id（如 13400 嘟嘟鸟蛋）或名称字符串，`count` 1..64；有 `item` 时先 UGC `Backpack:AddItem` 放入快捷栏，再在屏幕中心右键使用当前手持物（默认 right）；不校验手持/触发结果，建议配 `expect_log` 断言；声明 `expect_log` 时点击前清日志缓冲。
+> - `use_item`：`item` 可给 itemdef 数字 id（如 13400 嘟嘟鸟蛋）或名称字符串，`count` 1..64；有 `item` 时先 UGC `Backpack:AddItem` 放入快捷栏，再在屏幕中心右键使用当前手持物（默认 right）；v1.14.1 起默认校验消耗/新生成生物，见上方 1.14.1 说明；`verify:false` 可退回旧口径并建议配 `expect_log` 断言；声明 `expect_log` 时点击前清日志缓冲。
 > - `wait` 独立等待 `wait` 秒（默认 0.5）；`expect_log` 独立轮询当前调试日志缓冲（不预先清空，默认 timeout 8s）；`shot` 独立走 `mwctl snap`；`ui_click`/`use_item` 可内嵌 `wait`/`expect_log`/`shot`。
 > - 真机已验证（`modgen_test`）：`wait → shot → expect_log` 三步流水线；`use_item` 发蛋+右键生成 1 只生物并 `env end` 连同生物清理；`ui_click` 命中真实 GButton；失败流水线第 2 步失败即停、第 3 步未执行、保留 active、错误信封含 `failed_step_index=2`/`failed_step`。离线 `test_testenv*.py` 129 项、全量 **264 项通过**。
 
@@ -325,6 +331,9 @@ env preset list | show <名> | save <名> <spec.json> [--include a,b | --exclude
                                         v1.12.0：actions[] 多步流水线支持 click/ui_click/spawn_egg/use_item/wait/expect_log/shot/none；
                                         任一步失败即停并保留 active，错误信封带 failed_step_index/failed_step/steps；单步/旧 action 兼容。
                                         new 会自动执行声明的动作；可用 env act 重跑；spawn_egg 生成的新生物会登记进实例并在 end/delete 时自动清理。
+                                        v1.14.1：use_item 支持 verify（默认 true）：校验物品消耗数量 + 环境外包盒新生成生物差集，
+                                        失败 action_use_item_no_effect / unverifiable / give_failed；AddItem 未入包时快捷栏空格 SetGridItem 兜底。
+                                        跑 use_item 前须在试玩捕获态（modgen play / mwctl ensure-play），look_at 仍不会自动落实。
                                         v1.11.1：env use 回读并补建缺失的 entities 生物（spawn_egg 生物存活保留，缺失提示 env act）；
                                         env end（非 keep）/delete 清场前先清外包盒全部生物（含未登记），残留则失败保留方块供重试。
 workbench list | show <preset> | up <preset> | run <preset> | down
